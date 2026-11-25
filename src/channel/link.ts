@@ -1,7 +1,7 @@
 import { DaemonError } from "../errors.js";
-import { OfferId } from "../protocol/common.js";
+import { OfferId, PeerName } from "../protocol/common.js";
 import { fromBase64Url, toBase64Url } from "./bytes.js";
-import { hkdfText } from "./crypto.js";
+import { hkdfText, isCanonicalX25519 } from "./crypto.js";
 
 /** Everything a viewer needs to pair, carried in a link's URL fragment (wire 5.2). */
 export interface PairLink {
@@ -24,13 +24,26 @@ const invalid = (message: string): DaemonError => new DaemonError("daemon.invali
 const WS_URL = /^wss?:\/\/[^\s#]+$/;
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/; // RFC 7230 tchar
 
+const hasUserinfo = (url: string): boolean => {
+  try {
+    const parsed = new URL(url);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return true;
+  }
+};
+
 function validate(link: PairLink): void {
-  if (link.daemonPublicKey.byteLength !== 32) throw invalid("k must be a 32-byte X25519 public key.");
+  if (!isCanonicalX25519(link.daemonPublicKey)) throw invalid("k must be a canonical 32-byte X25519 public key.");
   if (link.secret.byteLength !== 32) throw invalid("s must be 32 bytes.");
   if (!OfferId.safeParse(link.offerId).success) throw invalid("o must be an off_<ulid> offer id.");
   if (!link.relayUrl && !link.directUrl) throw invalid("A link needs at least one target: r or d.");
   if (link.relayUrl !== undefined && !WS_URL.test(link.relayUrl)) throw invalid("r must be a ws:// or wss:// URL.");
   if (link.directUrl !== undefined && !WS_URL.test(link.directUrl)) throw invalid("d must be a ws:// or wss:// URL.");
+  if ([link.relayUrl, link.directUrl].some((u) => u !== undefined && hasUserinfo(u)))
+    throw invalid("r and d must be ws:// or wss:// URLs without credentials.");
+  if (link.name !== undefined && !PeerName.safeParse(link.name).success)
+    throw invalid("n must be at most 128 characters with no control or bidi characters.");
   if (link.relayToken !== undefined && !link.relayUrl) throw invalid("t is only meaningful with r.");
   if (link.relayToken !== undefined && !TOKEN.test(link.relayToken))
     throw invalid("t must be RFC 7230 token characters.");

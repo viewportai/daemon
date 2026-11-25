@@ -105,10 +105,25 @@ export async function exportPrivate(pair: KeyPair): Promise<Uint8Array> {
   return pkcs8.slice(PKCS8_X25519_PREFIX.byteLength);
 }
 
-/** X25519(private, public). WebCrypto rejects all-zero results (low-order points). */
+/**
+ * True for the canonical encoding of an X25519 public key: 32 bytes, little endian, u < 2^255 - 19 (so bit 255
+ * is clear). X25519 ignores bit 255, so without this one key has two encodings and two fingerprints.
+ */
+export function isCanonicalX25519(publicKey: Uint8Array): boolean {
+  if (publicKey.byteLength !== DH_LEN) return false;
+  if ((publicKey[31]! & 0x80) !== 0) return false;
+  // u >= p only when bytes 1..30 are 0xff, byte 31 is 0x7f and byte 0 is >= 0xed.
+  if (publicKey[31] !== 0x7f || publicKey[0]! < 0xed) return true;
+  for (let i = 1; i < 31; i++) if (publicKey[i] !== 0xff) return true;
+  return false;
+}
+
+/** X25519(private, public). Non-canonical keys are refused; WebCrypto rejects low-order points (all-zero result). */
 export async function dh(privateKey: CryptoKey, publicKey: Uint8Array): Promise<Uint8Array> {
   if (publicKey.byteLength !== DH_LEN)
     throw new DaemonError("channel.protocol_error", "X25519 public keys are 32 bytes.");
+  if (!isCanonicalX25519(publicKey))
+    throw new DaemonError("channel.protocol_error", "X25519 public key is not canonically encoded.");
   const peer = await subtle().importKey("raw", buf(publicKey), X25519, true, []);
   try {
     return new Uint8Array(await subtle().deriveBits({ name: "X25519", public: peer }, privateKey, 256));

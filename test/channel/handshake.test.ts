@@ -2,11 +2,10 @@ import { describe, expect, test, vi } from "vitest";
 import { utf8 } from "../../src/channel/bytes.js";
 import { decodeFrame, encodeFrame } from "../../src/channel/frames.js";
 import { type AcceptHooks, acceptChannel, openChannel } from "../../src/channel/handshake.js";
-import { createIdentity, daemonIdOf, type Identity } from "../../src/channel/identity.js";
+import { createIdentity, daemonIdOf, type Identity, peerIdOf } from "../../src/channel/identity.js";
 import { derivePairPsk } from "../../src/channel/link.js";
 import { CipherState } from "../../src/channel/noise.js";
 import { memoryPipePair } from "../../src/channel/pipe.js";
-import { sasCode } from "../../src/channel/sas.js";
 import { SecureChannel } from "../../src/channel/secure-channel.js";
 import { MAX_MESSAGE_BYTES } from "../../src/protocol/constants.js";
 import { mitm } from "./helpers.js";
@@ -68,7 +67,10 @@ describe("session mode", () => {
       openChannel(v, { identity: viewer, daemonPublicKey: daemon.publicKey, payload: client }),
       acceptChannel(d, hooksFor(daemon, daemonId, { admit })),
     ]);
-    expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "daemon.peer_unknown" } });
+    expect(results[0]).toMatchObject({
+      status: "rejected",
+      reason: { code: "daemon.peer_unknown", details: { advisory: true } },
+    });
     expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "daemon.peer_unknown" } });
   });
 
@@ -153,7 +155,7 @@ describe("session mode", () => {
     d3.send(encodeFrame("reject", utf8.encode('{"code":"relay.something","message":"no"}')));
     await expect(opening3).rejects.toMatchObject({
       code: "channel.protocol_error",
-      details: { reject: { code: "relay.something" } },
+      details: { reject: { code: "relay.something" }, advisory: true },
     });
   });
 });
@@ -161,7 +163,7 @@ describe("session mode", () => {
 describe("pair mode (IKpsk1)", () => {
   const secret = new Uint8Array(32).fill(5);
 
-  test("a holder of the secret pairs, and both sides compute the same SAS", async () => {
+  test("a holder of the secret pairs, and both sides see the same full fingerprints", async () => {
     const { daemon, viewer, daemonId } = await setup();
     const psk = await derivePairPsk(secret, OFFER);
     const [v, d] = memoryPipePair();
@@ -176,12 +178,15 @@ describe("pair mode (IKpsk1)", () => {
     ]);
     expect(accepted.preamble).toEqual({ v: 1, mode: "pair", offer_id: OFFER });
     expect(accepted.payload.name).toBe("phone");
-    expect(await sasCode(opened.channel.handshakeHash)).toBe(await sasCode(accepted.channel.handshakeHash));
+    // Confirmation compares full fingerprints (wire 5.3), never a short code.
+    expect(accepted.peerId).toBe(await peerIdOf(viewer.publicKey));
+    expect(opened.daemon.peer_id).toBe(accepted.peerId);
+    expect(await daemonIdOf(opened.channel.remoteStatic)).toBe(daemonId);
   });
 
-  test("a wrong psk is a failed attempt and a pair_offer_invalid reject", async () => {
+  test("a wrong psk is a pair_offer_invalid reject, and nothing is committed", async () => {
     const { daemon, viewer, daemonId } = await setup();
-    const onPairAttemptFailed = vi.fn();
+    const established = vi.fn(async () => {});
     const [v, d] = memoryPipePair();
     const results = await Promise.allSettled([
       openChannel(v, {
@@ -190,11 +195,94 @@ describe("pair mode (IKpsk1)", () => {
         payload: client,
         pair: { offerId: OFFER, psk: await derivePairPsk(new Uint8Array(32), OFFER) },
       }),
-      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: () => derivePairPsk(secret, OFFER), onPairAttemptFailed })),
+      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: () => derivePairPsk(secret, OFFER), established })),
     ]);
-    expect(onPairAttemptFailed).toHaveBeenCalledWith(OFFER);
+    expect(established).not.toHaveBeenCalled();
     expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
     expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
+  });
+
+  test("admission commits only after the first transport message decrypts, before it is delivered", async () => {
+    const { daemon, viewer, daemonId } = await setup();
+    const order: string[] = [];
+    const admit = vi.fn(async ({ peerId }: { peerId: string }) => {
+      order.push("admit");
+      return { daemon: { id: daemonId, name: "box", version: "0.32.0" }, role: "controller" as const, peer_id: peerId };
+    });
+    const established = vi.fn(async () => {
+      order.push("established");
+    });
+    const [v, d] = memoryPipePair();
+    const [opened, accepted] = await Promise.all([
+      openChannel(v, {
+        identity: viewer,
+        daemonPublicKey: daemon.publicKey,
+        payload: client,
+        pair: { offerId: OFFER, psk: await derivePairPsk(secret, OFFER) },
+      }),
+      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: () => derivePairPsk(secret, OFFER), admit, established })),
+    ]);
+    expect(established).not.toHaveBeenCalled();
+    void opened.channel.send("one");
+    void opened.channel.send("two");
+    expect(await accepted.channel.receive()).toBe("one");
+    expect(order).toEqual(["admit", "established"]);
+    expect(established).toHaveBeenCalledWith(
+      expect.objectContaining({ peerId: accepted.peerId, reply: expect.objectContaining({ role: "controller" }) }),
+    );
+    expect(await accepted.channel.receive()).toBe("two");
+    expect(established).toHaveBeenCalledTimes(1);
+  });
+
+  test("a replayed message 1 is admitted at most to message 2 and never commits", async () => {
+    const { daemon, viewer, daemonId } = await setup();
+    const psk = await derivePairPsk(secret, OFFER);
+    const captured: Uint8Array[] = [];
+    const [v, d] = mitm((m, dir) => {
+      if (dir === "up") captured.push(m);
+      return [m];
+    });
+    const established = vi.fn(async () => {});
+    const hooks = hooksFor(daemon, daemonId, { pskFor: async () => psk, established });
+    await Promise.all([
+      openChannel(v, {
+        identity: viewer,
+        daemonPublicKey: daemon.publicKey,
+        payload: client,
+        pair: { offerId: OFFER, psk },
+      }),
+      acceptChannel(d, hooks),
+    ]);
+    // An observer replays preamble and message 1 to the daemon, then sends anything it likes.
+    const [attacker, replayed] = memoryPipePair();
+    attacker.send(captured[0]!);
+    attacker.send(captured[1]!);
+    const accepted = await acceptChannel(replayed, hooks);
+    attacker.send(encodeFrame("transport", new Uint8Array(32)));
+    await expect(accepted.channel.receive()).rejects.toMatchObject({ code: "channel.decrypt_failed" });
+    expect(established).not.toHaveBeenCalled();
+  });
+
+  test("a failing commit closes the channel and withholds the message", async () => {
+    const { daemon, viewer, daemonId } = await setup();
+    const psk = await derivePairPsk(secret, OFFER);
+    const { DaemonError } = await import("../../src/errors.js");
+    const established = async () => {
+      throw new DaemonError("daemon.pair_offer_invalid", "Offer already used.");
+    };
+    const [v, d] = memoryPipePair();
+    const [opened, accepted] = await Promise.all([
+      openChannel(v, {
+        identity: viewer,
+        daemonPublicKey: daemon.publicKey,
+        payload: client,
+        pair: { offerId: OFFER, psk },
+      }),
+      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: async () => psk, established })),
+    ]);
+    void opened.channel.send("hello");
+    await expect(accepted.channel.receive()).rejects.toMatchObject({ code: "daemon.pair_offer_invalid" });
+    expect(accepted.channel.closed).toBe(true);
   });
 
   test("pair mode is refused when the daemon has no offers", async () => {

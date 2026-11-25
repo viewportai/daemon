@@ -19,13 +19,23 @@ export class SecureChannel {
   readonly #send: CipherState;
   readonly #receive: CipherState;
   readonly #limit: bigint;
+  #onFirstReceive: (() => Promise<void>) | undefined;
   /** Serializes encryption so counter nonces match send order. */
   #sending: Promise<void> = Promise.resolve();
   readonly handshakeHash: Uint8Array;
   readonly remoteStatic: Uint8Array;
 
-  constructor(pipe: FramePipe, transport: NoiseTransport, options: { maxMessages?: bigint } = {}) {
+  constructor(
+    pipe: FramePipe,
+    transport: NoiseTransport,
+    options: {
+      maxMessages?: bigint;
+      /** Runs once, after the first incoming message decrypts and before it is returned. Throwing closes. */
+      onFirstReceive?: () => Promise<void>;
+    } = {},
+  ) {
     this.#pipe = pipe;
+    this.#onFirstReceive = options.onFirstReceive;
     this.#send = transport.send;
     this.#receive = transport.receive;
     this.#limit = options.maxMessages ?? MAX_TRANSPORT_MESSAGES;
@@ -70,11 +80,24 @@ export class SecureChannel {
       if (plaintext.byteLength > MAX_MESSAGE_BYTES) {
         throw new DaemonError("channel.message_too_large", `L3 message is ${plaintext.byteLength} bytes.`);
       }
-      return fromUtf8(plaintext);
+      const text = fromUtf8(plaintext);
+      const first = this.#onFirstReceive;
+      if (first) {
+        this.#onFirstReceive = undefined;
+        await first().catch((cause: unknown) => {
+          throw isDaemonError(cause)
+            ? cause
+            : new DaemonError("channel.protocol_error", "Channel setup failed.", { cause });
+        });
+      }
+      return text;
     } catch (error) {
       const shape: ErrorShape = isDaemonError(error)
         ? error.toJSON()
-        : { code: "channel.protocol_error", message: "L3 message is not valid UTF-8." };
+        : {
+            code: "channel.protocol_error",
+            message: "L3 message is not valid UTF-8.",
+          };
       this.close(shape);
       throw isDaemonError(error) ? error : new DaemonError("channel.protocol_error", shape.message, { cause: error });
     }

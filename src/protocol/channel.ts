@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ErrorShape, OfferId, PeerId, Role } from "./common.js";
+import { ErrorShape, OfferId, PeerId, PeerName, Role } from "./common.js";
 import { ClientInfo, DaemonInfo } from "./info.js";
 
 /** wire 4.1. The first channel message, viewer to daemon. Its exact bytes are the Noise prologue. */
@@ -13,7 +13,7 @@ export type Preamble = z.infer<typeof Preamble>;
 
 /** Noise handshake message 1 payload (viewer). `name` is the peer display name, used in pair mode. */
 export const ClientHandshakePayload = z
-  .object({ client: ClientInfo, name: z.string().max(128).optional() })
+  .object({ client: ClientInfo, name: PeerName.optional() })
   .meta({ id: "ClientHandshakePayload" });
 export type ClientHandshakePayload = z.infer<typeof ClientHandshakePayload>;
 

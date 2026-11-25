@@ -80,9 +80,11 @@ export async function openChannel(pipe: FramePipe, options: OpenChannelOptions):
     pipe.send(encodeFrame("handshake", await hs.writeMessage(utf8.encode(JSON.stringify(options.payload)))));
     const frame = await nextFrame(pipe, "the daemon's handshake");
     if (frame.kind === "reject") {
+      // Unauthenticated: anyone on the path (a relay) can forge it. Report it, never act on it destructively
+      // (wire 4.1): no forgetting the daemon, no deleting keys or pairings.
       const reject = decodeReject(frame.body);
       const code = (KNOWN_REJECT_CODES.has(reject.code) ? reject.code : "channel.protocol_error") as DaemonErrorCode;
-      throw new DaemonError(code, reject.message, { details: { reject } });
+      throw new DaemonError(code, reject.message, { details: { reject, advisory: true } });
     }
     if (frame.kind !== "handshake") throw new DaemonError("channel.protocol_error", `Unexpected ${frame.kind} frame.`);
     const daemon = parsePayload(await hs.readMessage(frame.body), DaemonHandshakePayload);
@@ -93,20 +95,31 @@ export async function openChannel(pipe: FramePipe, options: OpenChannelOptions):
   }
 }
 
-/** What the daemon decides about an incoming channel. Throw a `DaemonError` to reject. */
+export interface AdmitRequest {
+  preamble: Preamble;
+  remoteStatic: Uint8Array;
+  peerId: string;
+  payload: ClientHandshakePayload;
+}
+
+/**
+ * What the daemon decides about an incoming channel. Throw a `DaemonError` to reject.
+ *
+ * Message 1 can be replayed by anyone who saw it, so nothing before `established` may change state: `pskFor` and
+ * `admit` only look things up. `established` runs once the viewer's first transport message decrypts, which proves
+ * a live holder of the ephemeral key (wire 5.3).
+ */
 export interface AcceptHooks {
   identity: KeyPair;
   /** Pair mode, before message 1 is read: the psk for this offer. Throw `daemon.pair_offer_invalid` to reject. */
   pskFor?(offerId: string): Promise<Uint8Array>;
-  /** Pair mode: message 1 failed to decrypt. Counts as a failed attempt on the offer (wire 5.2). */
-  onPairAttemptFailed?(offerId: string): void | Promise<void>;
-  /** After message 1: the payload of message 2 for this peer, or throw to reject (wire 4.3, 5.3). */
-  admit(request: {
-    preamble: Preamble;
-    remoteStatic: Uint8Array;
-    peerId: string;
-    payload: ClientHandshakePayload;
-  }): Promise<DaemonHandshakePayload>;
+  /** After message 1: the payload of message 2 for this peer, or throw to reject (wire 4.3, 5.3). No side effects. */
+  admit(request: AdmitRequest): Promise<DaemonHandshakePayload>;
+  /**
+   * The viewer's first transport message decrypted. Commit here: mark the offer used (compare and set) and store
+   * the peer. Throwing closes the channel with that error before the message is delivered.
+   */
+  established?(request: AdmitRequest & { reply: DaemonHandshakePayload }): Promise<void>;
   /** Test vectors only. */
   ephemeral?: KeyPair;
 }
@@ -155,7 +168,8 @@ export async function acceptChannel(pipe: FramePipe, hooks: AcceptHooks): Promis
     try {
       message1 = await hs.readMessage(second.body);
     } catch (error) {
-      if (preamble.mode === "pair") await hooks.onPairAttemptFailed?.(preamble.offer_id);
+      // No attempt counting or lockout: the secret is 256 bits, and the offer id is visible to the relay, so a
+      // lockout would only let an observer block pairing (wire 5.2).
       throw preamble.mode === "pair"
         ? new DaemonError("daemon.pair_offer_invalid", "Pairing failed.", { cause: error })
         : error;
@@ -163,9 +177,14 @@ export async function acceptChannel(pipe: FramePipe, hooks: AcceptHooks): Promis
     const payload = parsePayload(message1, ClientPayloadSchema);
     const remoteStatic = hs.remoteStatic!;
     const peerId = await peerIdOf(remoteStatic);
-    const reply = await hooks.admit({ preamble, remoteStatic, peerId, payload });
+    const request: AdmitRequest = { preamble, remoteStatic, peerId, payload };
+    const reply = await hooks.admit(request);
     pipe.send(encodeFrame("handshake", await hs.writeMessage(utf8.encode(JSON.stringify(reply)))));
-    return { channel: new SecureChannel(pipe, hs.transport), preamble, peerId, payload, role: reply.role };
+    const established = hooks.established;
+    const channel = new SecureChannel(pipe, hs.transport, {
+      ...(established ? { onFirstReceive: () => established({ ...request, reply }) } : {}),
+    });
+    return { channel, preamble, peerId, payload, role: reply.role };
   } catch (error) {
     return reject(
       isDaemonError(error) ? error : new DaemonError("channel.protocol_error", "Handshake failed.", { cause: error }),

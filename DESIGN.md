@@ -343,7 +343,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Carve: hosted modules removed (c9006a9); replaced 0.31 modules deleted; porting inputs kept in `legacy/` (see `legacy/README.md`)
 - [x] Tooling: pnpm via corepack, biome, tsup (one entry per subpath), vitest + coverage-v8, Makefile; `make lint types test build` green
 - [x] Protocol: zod schemas for every L3 message and event, JSON Schema in `spec/schemas/daemon` (stale check in `make types` and a test)
-- [x] Channel: Noise IK / IKpsk1 on WebCrypto with official vectors, frames, identity, pair links, SAS, handshake driver
+- [x] Channel: Noise IK / IKpsk1 on WebCrypto with official vectors, frames, identity, pair links, fingerprint confirmation, handshake driver
 - [x] Supervisor core: supervisor, session, approvals, events + `toTrajectory`, errors, clock, ids, env, stores (memory, file)
 - [x] Runner: `command` (PTY via node-pty, pipes fallback)
 - [x] Testing: fakeRunner + steps, createTestSupervisor, FakeClock, SequentialIds, vitest matchers

@@ -1,7 +1,7 @@
-import { createHash, createHmac, hkdfSync } from "node:crypto";
+import { createHash, hkdfSync } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import { fromBase64Url, fromHex, toBase32, toBase64Url, toHex } from "../../src/channel/bytes.js";
-import { hkdfSha256 } from "../../src/channel/crypto.js";
+import { dh, generateKeyPair, hkdfSha256, isCanonicalX25519 } from "../../src/channel/crypto.js";
 import {
   createIdentity,
   daemonIdOf,
@@ -10,7 +10,6 @@ import {
   peerIdOf,
   serializeIdentity,
 } from "../../src/channel/identity.js";
-import { sasCode } from "../../src/channel/sas.js";
 
 // RFC 7748 section 6.1 (Alice).
 const ALICE_PRIVATE = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
@@ -83,7 +82,7 @@ describe("bytes", () => {
   });
 });
 
-describe("kdf and sas", () => {
+describe("kdf", () => {
   test("hkdfSha256 matches node:crypto for empty and non-empty salt", async () => {
     const ikm = new Uint8Array(32).fill(3);
     for (const salt of [new Uint8Array(0), new TextEncoder().encode("viewport.daemon/v1 pair")]) {
@@ -95,18 +94,30 @@ describe("kdf and sas", () => {
     }
     await expect(hkdfSha256(ikm, ikm, ikm, 0)).rejects.toThrow(RangeError);
   });
+});
 
-  test("sas is uint32_be(HKDF(h, empty salt, info, 4)) mod 10^6, six digits", async () => {
-    const h = new Uint8Array(32).fill(0xab);
-    const okm = hkdfSync("sha256", h, new Uint8Array(0), "viewport.daemon/v1 sas", 4);
-    const expected = String(new DataView(okm).getUint32(0, false) % 1_000_000).padStart(6, "0");
-    expect(await sasCode(h)).toBe(expected);
-    expect(await sasCode(h)).toMatch(/^\d{6}$/);
-    // Independent HMAC construction (RFC 5869 by hand), not shared with the implementation under test.
-    const prk = createHmac("sha256", Buffer.alloc(32)).update(h).digest();
-    const t1 = createHmac("sha256", prk)
-      .update(Buffer.concat([Buffer.from("viewport.daemon/v1 sas"), Buffer.of(1)]))
-      .digest();
-    expect(String(t1.readUInt32BE(0) % 1_000_000).padStart(6, "0")).toBe(expected);
+describe("canonical X25519 keys", () => {
+  const P = "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";
+  const P_MINUS_1 = "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";
+
+  test("u < 2^255 - 19 with bit 255 clear", () => {
+    expect(isCanonicalX25519(fromHex(ALICE_PUBLIC))).toBe(true);
+    expect(isCanonicalX25519(fromHex(P_MINUS_1))).toBe(true);
+    expect(isCanonicalX25519(fromHex(P))).toBe(false);
+    expect(isCanonicalX25519(fromHex(`${"ff".repeat(31)}7f`))).toBe(false);
+    const alias = fromHex(ALICE_PUBLIC);
+    alias[31]! |= 0x80;
+    expect(isCanonicalX25519(alias)).toBe(false);
+    expect(isCanonicalX25519(new Uint8Array(31))).toBe(false);
+  });
+
+  test("one key cannot have two fingerprints: the high-bit alias is refused by dh and fingerprints", async () => {
+    const mine = await generateKeyPair();
+    const other = await generateKeyPair();
+    const alias = other.publicKey.slice();
+    alias[31]! |= 0x80;
+    await expect(dh(mine.privateKey, alias)).rejects.toMatchObject({ code: "channel.protocol_error" });
+    await expect(peerIdOf(alias)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
+    expect(await dh(mine.privateKey, other.publicKey)).toHaveLength(32);
   });
 });

@@ -85,3 +85,38 @@ describe("official Noise test vectors", () => {
     }
   });
 });
+
+describe("handshake state hygiene", () => {
+  test("a failed read poisons the state, so a retry cannot reuse half-mixed keys", async () => {
+    const { generateKeyPair } = await import("../../src/channel/crypto.js");
+    const d = await generateKeyPair();
+    const v = await generateKeyPair();
+    const prologue = new Uint8Array(0);
+    const initiator = await HandshakeState.create({ pattern: "IK", initiator: true, prologue, s: v, rs: d.publicKey });
+    const m1 = await initiator.writeMessage(new Uint8Array(0));
+    const responder = await HandshakeState.create({ pattern: "IK", initiator: false, prologue, s: d });
+    const bad = m1.slice();
+    bad[bad.length - 1]! ^= 1;
+    await expect(responder.readMessage(bad)).rejects.toBeDefined();
+    await expect(responder.readMessage(m1)).rejects.toMatchObject({ message: "Handshake already failed." });
+  });
+
+  test("an aliased (non-canonical) static key in message 1 is refused", async () => {
+    const { generateKeyPair } = await import("../../src/channel/crypto.js");
+    const d = await generateKeyPair();
+    const v = await generateKeyPair();
+    const alias = v.publicKey.slice();
+    alias[31]! |= 0x80;
+    const prologue = new Uint8Array(0);
+    const initiator = await HandshakeState.create({
+      pattern: "IK",
+      initiator: true,
+      prologue,
+      s: { publicKey: alias, privateKey: v.privateKey },
+      rs: d.publicKey,
+    });
+    const m1 = await initiator.writeMessage(new Uint8Array(0));
+    const responder = await HandshakeState.create({ pattern: "IK", initiator: false, prologue, s: d });
+    await expect(responder.readMessage(m1)).rejects.toMatchObject({ code: "channel.protocol_error" });
+  });
+});

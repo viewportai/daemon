@@ -1,6 +1,13 @@
 import { DaemonError } from "../errors.js";
 import { fromBase64Url, toBase32, toBase64Url } from "./bytes.js";
-import { exportPrivate, generateKeyPair, type KeyPair, keyPairFromPrivate, sha256 } from "./crypto.js";
+import {
+  exportPrivate,
+  generateKeyPair,
+  isCanonicalX25519,
+  type KeyPair,
+  keyPairFromPrivate,
+  sha256,
+} from "./crypto.js";
 
 /** An X25519 static identity: a daemon's or a viewer's (wire 5.1). */
 export interface Identity extends KeyPair {
@@ -58,6 +65,8 @@ export async function parseIdentity(record: unknown): Promise<Identity> {
 /** `<prefix>_` + the first 26 chars of lowercase base32(SHA-256(raw public key)): 130 bits (wire 5.1). */
 export async function fingerprint(prefix: "vpd" | "vpp", publicKey: Uint8Array): Promise<string> {
   if (publicKey.byteLength !== 32) throw new DaemonError("daemon.invalid_identity", "X25519 public keys are 32 bytes.");
+  if (!isCanonicalX25519(publicKey))
+    throw new DaemonError("daemon.invalid_identity", "X25519 public key is not canonically encoded.");
   return `${prefix}_${toBase32(await sha256(publicKey)).slice(0, 26)}`;
 }
 

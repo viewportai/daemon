@@ -23,5 +23,4 @@ export {
   PROTOCOL_NAMES,
 } from "./noise.js";
 export * from "./pipe.js";
-export * from "./sas.js";
 export * from "./secure-channel.js";

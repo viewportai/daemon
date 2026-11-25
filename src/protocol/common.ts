@@ -13,6 +13,15 @@ export const SessionId = z.string().regex(new RegExp(`^ses_${CROCKFORD}$`), "ses
 export const ApprovalId = z.string().regex(new RegExp(`^apr_${CROCKFORD}$`), "apr_<ulid>");
 export const OfferId = z.string().regex(new RegExp(`^off_${CROCKFORD}$`), "off_<ulid>");
 export const MessageId = z.string().min(1).max(128);
+/** A peer display name, shown in prompts and peer lists: no controls, no bidi or zero-width format characters. */
+export const PeerName = z
+  .string()
+  .max(128)
+  .regex(
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to refuse control characters.
+    /^[^\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]*$/u,
+    "no control or bidi characters",
+  );
 export const DaemonId = z.string().regex(new RegExp(`^vpd_${BASE32_FINGERPRINT}$`), "vpd_<fingerprint>");
 export const PeerId = z.string().regex(new RegExp(`^vpp_${BASE32_FINGERPRINT}$`), "vpp_<fingerprint>");
 

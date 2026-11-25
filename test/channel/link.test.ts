@@ -36,6 +36,12 @@ describe("pair links", () => {
     ["http relay", { relayUrl: "https://relay.example.com" }],
     ["token without relay", { relayUrl: undefined }],
     ["token with spaces", { relayToken: "a b" }],
+    ["non-canonical key (bit 255 set)", { daemonPublicKey: new Uint8Array(32).fill(7).fill(0x87, 31) }],
+    ["credentials in the relay URL", { relayUrl: "wss://u:p@relay.example.com" }],
+    ["credentials in the direct URL", { directUrl: "ws://u@192.168.1.5:7070" }],
+    ["control characters in the name", { name: "\u001b[31mlaptop" }],
+    ["bidi override in the name", { name: "laptop\u202egpj.exe" }],
+    ["a name over 128 characters", { name: "A".repeat(129) }],
   ])("rejects %s", (_name, patch) => {
     const bad = Object.fromEntries(
       Object.entries({ ...link, ...patch }).filter(([, v]) => v !== undefined),

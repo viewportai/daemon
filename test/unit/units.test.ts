@@ -7,7 +7,7 @@ import { systemClock } from "../../src/clock.js";
 import { childEnv, MINIMAL_ENV_KEYS } from "../../src/env.js";
 import { DaemonError, isDaemonError, toErrorShape } from "../../src/errors.js";
 import { toTrajectory } from "../../src/events.js";
-import { readIdentityFile, writeIdentityFile } from "../../src/identity-file.js";
+import { loadOrCreateIdentityFile, readIdentityFile, writeIdentityFile } from "../../src/identity-file.js";
 import { encodeTime, ulidIds } from "../../src/ids.js";
 import { createSupervisor } from "../../src/index.js";
 import { silentLogger } from "../../src/logger.js";
@@ -255,6 +255,19 @@ describe("home", () => {
     }
   });
 
+  test("racing first loads all get the identity that is on disk", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-id-"));
+    try {
+      const file = path.join(dir, "identity.json");
+      const loaded = await Promise.all(Array.from({ length: 8 }, () => loadOrCreateIdentityFile(file)));
+      const disk = (await readIdentityFile(file))!;
+      for (const identity of loaded) expect(identity.publicKeyB64).toBe(disk.publicKeyB64);
+      expect((await fs.readdir(dir)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("identity files round trip and reject garbage", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-id-"));
     try {
@@ -268,6 +281,11 @@ describe("home", () => {
       await expect(readIdentityFile(file)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
       await fs.writeFile(file, "not json");
       await expect(readIdentityFile(file)).rejects.toThrow();
+      if (process.platform !== "win32") {
+        await writeIdentityFile(file, identity);
+        await fs.chmod(file, 0o644);
+        await expect(readIdentityFile(file)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
+      }
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

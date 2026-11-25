@@ -224,6 +224,10 @@ binary WebSocket message. Through a relay, each is the payload of one L1 `data` 
 
 Any other tag, a frame out of order, or a failed decryption closes the channel.
 
+`reject` is not authenticated: anyone on the path, including a relay, can send one. Viewers treat it as advisory.
+They show the code and may retry with backoff, but never act on it destructively: no forgetting the daemon, no
+deleting keys or pairings, no downgrade. Only a completed handshake tells the viewer anything about the daemon.
+
 ### 4.2 Noise
 
 - Suite: `Noise_IK_25519_AESGCM_SHA256` for `session` mode, `Noise_IKpsk1_25519_AESGCM_SHA256` for `pair`
@@ -258,10 +262,14 @@ No accounts and no hosted service. Identities are keys. The daemon is the root o
 
 ### 5.1 Identities
 
-- Daemon: an X25519 static key pair in `~/.viewport/daemon/identity.json` (0600, atomic write).
+- Daemon: an X25519 static key pair in `~/.viewport/daemon/identity.json` (0600, atomic write, created without
+  ever replacing an existing file; the daemon refuses to load it when other users can read or write it).
   `daemon_id` = `vpd_` + the first 26 characters of the lowercase base32 (RFC 4648, no padding) of
   SHA-256(public key), where the public key is the raw 32-byte X25519 public key. 130 bits. The relay hub id is
   this `daemon_id`, derived from `k`.
+- Public keys must be canonical: 32 bytes, little endian, u < 2^255 - 19 (bit 255 clear). X25519 ignores bit 255,
+  so without this one key would have two fingerprints. Both sides refuse non-canonical keys in links, handshakes
+  and fingerprints.
 - Viewer: an X25519 static key pair per device, generated and kept by the viewer (Console stores it in
   IndexedDB as a non-extractable key where the platform allows). `peer_id` = `vpp_` + the same encoding of its
   public key.
@@ -280,7 +288,8 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
 ```
 
   `k` is the raw 32-byte X25519 public key, base64url. `s` is 32 bytes, base64url. Values are
-  percent-encoded (`encodeURIComponent`). `r` and `d` are optional, but at least one is present. `t` is the relay
+  percent-encoded (`encodeURIComponent`). `r` and `d` are optional, but at least one is present, and neither carries credentials (`user:pass@`). `n`, like
+  the handshake `name`, is at most 128 characters with no control, bidi or zero-width format characters. `t` is the relay
   token a viewer presents to the relay, present when `r` is (unless the relay is open); it is an operator credential
   and grants no access to the daemon. The console base URL comes from config
   (`console_url`, default `http://127.0.0.1:7071`); `viewport://` is for native apps. The CLI prints the link and
@@ -288,7 +297,9 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
 - Before printing, the CLI probes every target (relay reachable and hub admitted, direct URL answering) with a 3
   second budget and prints only reachable ones. If none is reachable, no offer is created and the command fails
   with `daemon.pair_target_unreachable`.
-- Offers expire, are single use, and lock after 5 failed attempts.
+- Offers expire and are single use. There is no failed-attempt lockout: the secret is 256 bits, so guessing is
+  hopeless, and the `offer_id` travels in the clear in the preamble, so a lockout would let anyone who sees it (a
+  relay, a shoulder surfer) block pairing.
 
 ### 5.3 Pair handshake
 
@@ -297,18 +308,26 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
 3. The viewer runs `Noise_IKpsk1` with the daemon key `k` from the link. Message 1 is encrypted under a key that
    mixes the psk, so only a holder of the secret can produce it, and it carries the viewer's static key and
    `{ "client": { "name", "version" }, "name": "<peer display name>" }`.
-4. The daemon looks up the offer. Unknown, expired, used or locked offers get `reject` (`daemon.pair_offer_invalid`).
-   A message 1 that fails to decrypt counts as a failed attempt. On success the daemon marks the offer used with a
-   compare and set (so two racing redeems cannot both win), stores the peer `{ peer_id, public_key, name, role }`,
-   and sends message 2 with `{ daemon, role, peer_id }`.
-5. The channel is now an authenticated channel in that role, exactly as in session mode. Next time the viewer
+4. The daemon looks up the offer. Unknown, expired or used offers, and a message 1 that fails to decrypt, get
+   `reject` (`daemon.pair_offer_invalid`). Otherwise the daemon sends message 2 with `{ daemon, role, peer_id }`.
+   Up to here nothing changes state: message 1 can be replayed by anyone who saw it, and a replay must not burn
+   the offer or store anything.
+5. When the viewer's first transport message decrypts (which proves a live holder of the ephemeral key, not a
+   replay), the daemon marks the offer used with a compare and set (so two racing redeems cannot both win) and
+   stores the peer `{ peer_id, public_key, name, role }`, before it processes that message. If the compare and
+   set loses, the channel closes. Session mode follows the same rule: admission has no side effects until the
+   first transport message decrypts.
+6. The channel is now an authenticated channel in that role, exactly as in session mode. Next time the viewer
    connects in `session` mode with the same key.
 
 Why this is safe against a malicious relay: the viewer got the daemon's public key out of band (the link), so the
-relay cannot impersonate the daemon; and the relay never learns the secret, so it cannot pair itself. Optional
-confirmation: both sides can show a 6 digit code derived from the final handshake hash `h`:
-`uint32_be(HKDF-SHA256(ikm = h, salt = empty, info = "viewport.daemon/v1 sas", L = 4)) mod 10^6`, zero-padded to 6
-digits. `viewport-daemon pair --confirm` asks the operator to compare before the peer is stored.
+relay cannot impersonate the daemon; and the relay never learns the secret, so it cannot pair itself.
+
+Optional confirmation compares full fingerprints, never a short code. The viewer shows its own `peer_id` and the
+`daemon_id` of `k`; the daemon shows the `peer_id` it received and its own `daemon_id`. All 26 characters of each
+must match. `viewport-daemon pair --confirm` asks the operator to compare before the peer is stored. A short code
+derived from `h` is not used: whoever terminates a substituted handshake chooses message 2 and can grind `h` until a
+6 digit code collides, which takes about a million tries. A 130-bit fingerprint cannot be ground.
 
 Short typed codes (PAKE) are planned and not part of v1.
 
@@ -334,9 +353,19 @@ daemon -> relay   {"type":"register","daemon_key_b64":"<daemon static public key
 relay  -> daemon  {"type":"registered","hub":"<daemon_id>","relay":{"name","version"}}
 ```
 
-`proof = HMAC-SHA256(key = X25519(daemon_static, relay_ephemeral), msg = "viewport.relay/v1 register" || nonce || daemon_key)`.
-The relay computes the same DH with its ephemeral private key. This proves the daemon holds the private key for
-`daemon_id`, so nobody else can take its hub. A second registration for a live hub replaces the first only if
+```
+key   = HKDF-SHA256(ikm = X25519(daemon_static, relay_ephemeral), salt = "viewport.relay/v1 register",
+                    info = relay_origin, L = 32)
+proof = HMAC-SHA256(key, nonce || relay_key || daemon_key)
+```
+
+`relay_origin` is the origin of the relay URL the daemon dialed, serialized as in the WHATWG URL standard
+(`wss://relay.example`, lowercase, port only when not the default). The relay checks it against its own public
+origin (config `public_url`). `relay_key`, `nonce` and `daemon_key` are the raw 32-byte values. The relay computes
+the same DH with its ephemeral private key, which it uses for one challenge only. This proves the daemon holds the
+private key for `daemon_id`, so nobody else can take its hub. The origin binding stops a relay the daemon connects
+to from forwarding another relay's challenge and registering the daemon's hub there. The HKDF salt keeps this DH
+output from keying anything else. A second registration for a live hub replaces the first only if
 it proves the same key (a daemon restart); the old socket is closed with `relay.hub_replaced`.
 
 Data frames on the daemon socket: `op (1 byte) || conn (4 bytes, big endian) || body`.

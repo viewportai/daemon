@@ -9,6 +9,7 @@ import {
   generateKeyPair,
   HASH_LEN,
   hmacSha256,
+  isCanonicalX25519,
   type KeyPair,
   sha256,
   TAG_LEN,
@@ -156,7 +157,7 @@ export interface HandshakeOptions {
 
 /** The result of a completed handshake. */
 export interface NoiseTransport {
-  /** Final handshake hash `h`, for channel binding and the SAS code. */
+  /** Final handshake hash `h`, for channel binding. */
   readonly handshakeHash: Uint8Array;
   /** The peer's static public key. */
   readonly remoteStatic: Uint8Array;
@@ -186,6 +187,8 @@ export class HandshakeState {
   #rs: Uint8Array | undefined;
   #index = 0;
   #transport: NoiseTransport | undefined;
+  /** Set by any failed read or write: a half-processed state must never be used again. */
+  #failed = false;
 
   private constructor(options: HandshakeOptions, ss: SymmetricState) {
     this.#o = options;
@@ -233,6 +236,7 @@ export class HandshakeState {
   }
 
   #nextTokens(writing: boolean): readonly Token[] {
+    if (this.#failed) throw protocolError("Handshake already failed.");
     const tokens = this.#messages[this.#index];
     if (!tokens || this.#transport) throw protocolError("Handshake already complete.");
     if (this.#isMyTurn() !== writing) throw protocolError(writing ? "Not our turn to write." : "Not our turn to read.");
@@ -250,6 +254,25 @@ export class HandshakeState {
 
   async writeMessage(payload: Uint8Array): Promise<Uint8Array> {
     const tokens = this.#nextTokens(true);
+    try {
+      return await this.#write(tokens, payload);
+    } catch (error) {
+      this.#failed = true;
+      throw error;
+    }
+  }
+
+  async readMessage(message: Uint8Array): Promise<Uint8Array> {
+    const tokens = this.#nextTokens(false);
+    try {
+      return await this.#read(tokens, message);
+    } catch (error) {
+      this.#failed = true;
+      throw error;
+    }
+  }
+
+  async #write(tokens: readonly Token[], payload: Uint8Array): Promise<Uint8Array> {
     const psk = this.#o.pattern === "IKpsk1";
     const out: Uint8Array[] = [];
     for (const token of tokens) {
@@ -273,8 +296,7 @@ export class HandshakeState {
     return message;
   }
 
-  async readMessage(message: Uint8Array): Promise<Uint8Array> {
-    const tokens = this.#nextTokens(false);
+  async #read(tokens: readonly Token[], message: Uint8Array): Promise<Uint8Array> {
     if (message.byteLength > MAX_NOISE_MESSAGE) throw protocolError("Handshake message too large.");
     const psk = this.#o.pattern === "IKpsk1";
     let offset = 0;
@@ -287,11 +309,13 @@ export class HandshakeState {
     for (const token of tokens) {
       if (token === "e") {
         this.#re = take(DH_LEN).slice();
+        if (!isCanonicalX25519(this.#re)) throw protocolError("Ephemeral key is not canonically encoded.");
         await this.#ss.mixHash(this.#re);
         if (psk) await this.#ss.mixKey(this.#re);
       } else if (token === "s") {
         const length = this.#ss.cipher.hasKey() ? DH_LEN + TAG_LEN : DH_LEN;
         this.#rs = await this.#ss.decryptAndHash(take(length));
+        if (!isCanonicalX25519(this.#rs)) throw protocolError("Static key is not canonically encoded.");
       } else if (token === "psk") {
         await this.#ss.mixKeyAndHash(this.#o.psk!);
       } else {
