@@ -1,0 +1,416 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { connect, type DaemonClient, pair } from "../../src/client/index.js";
+import { REQUEST_TYPES } from "../../src/protocol/requests.js";
+import { allowed } from "../../src/server/connection.js";
+import { type DaemonServer, type ServeOptions, serve } from "../../src/server/index.js";
+import {
+  callTool,
+  createTestSupervisor,
+  exit,
+  type FakeStep,
+  fakeRunner,
+  output,
+  type TestSupervisor,
+  waitForInput,
+} from "../../src/testing/index.js";
+import { waitFor } from "../helpers.js";
+import { cleanup, LocalClient, tempHome, viewer } from "./helpers.js";
+
+const homes: string[] = [];
+const closers: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  for (const close of closers.splice(0).reverse()) await close();
+  for (const home of homes.splice(0)) await cleanup(home);
+});
+
+async function setup(
+  options: ServeOptions = {},
+  steps: FakeStep[] = [callTool("Bash", { command: "ls" }, { approval: true }), exit(0)],
+) {
+  const home = await tempHome();
+  homes.push(home);
+  const supervisor: TestSupervisor = createTestSupervisor({ runners: [fakeRunner("agent", steps)] });
+  const server: DaemonServer = await serve(supervisor, {
+    home,
+    direct: { port: 0 },
+    name: "box",
+    clock: supervisor.clock,
+    ...options,
+  });
+  closers.push(
+    () => supervisor.close(),
+    () => server.close(),
+  );
+  const owner = await LocalClient.owner(server, home);
+  closers.push(() => owner.close());
+  return { home, supervisor, server, owner };
+}
+
+async function paired(_server: DaemonServer, owner: LocalClient, role: "viewer" | "controller"): Promise<DaemonClient> {
+  const v = await viewer();
+  const { link } = await owner.ok("pair.offer", { role });
+  const client = await pair(link as string, { identity: v.identity, store: v.store });
+  closers.push(() => client.close());
+  return client;
+}
+
+describe("role table (wire 3.2)", () => {
+  test("the matrix", () => {
+    const off = { localApprovals: false, localPairing: true };
+    expect(REQUEST_TYPES.filter((t) => allowed("viewer", t, off))).toEqual([
+      "hello",
+      "sessions.list",
+      "session.subscribe",
+      "session.unsubscribe",
+      "session.events",
+      "approval.get",
+      "peer.leave",
+      "ping",
+    ]);
+    expect(allowed("controller", "approval.respond", off)).toBe(true);
+    expect(allowed("controller", "pair.offer", off)).toBe(false);
+    expect(allowed("owner", "approval.respond", off)).toBe(false);
+    expect(allowed("owner", "approval.respond", { ...off, localApprovals: true })).toBe(true);
+    expect(allowed("owner", "peer.leave", { ...off, localApprovals: true })).toBe(false);
+    expect(allowed("owner", "pair.offer", { ...off, localPairing: false })).toBe(false);
+    expect(allowed("owner", "peers.revoke", off)).toBe(true);
+  });
+
+  test("the local token cannot answer approvals unless local_approvals is set", async () => {
+    const { owner, supervisor } = await setup();
+    await owner.ok("session.start", { runner: "agent", cwd: "/tmp" });
+    const pending = await owner.until(
+      (m) => m.type === "session.updated" && (m.session as { status: string }).status === "waiting_approval",
+    );
+    const approvalId = (pending.session as { pending_approvals: { approval_id: string }[] }).pending_approvals[0]!
+      .approval_id;
+    const result = await owner.request("approval.respond", { approval_id: approvalId, decision: "allow" });
+    expect(result.error).toMatchObject({ code: "daemon.forbidden" });
+    expect((await owner.request("peer.leave")).error).toMatchObject({ code: "daemon.forbidden" });
+    await supervisor.respond(approvalId, { decision: "deny" });
+  });
+
+  test("local_approvals: true lets the token answer as local", async () => {
+    const { owner } = await setup({ localApprovals: true });
+    await owner.ok("session.start", { runner: "agent", cwd: "/tmp" });
+    const pending = await owner.until(
+      (m) => m.type === "session.updated" && (m.session as { status: string }).status === "waiting_approval",
+    );
+    const approvalId = (pending.session as { pending_approvals: { approval_id: string }[] }).pending_approvals[0]!
+      .approval_id;
+    expect(await owner.ok("approval.respond", { approval_id: approvalId, decision: "allow" })).toEqual({
+      approval_id: approvalId,
+      decision: "allow",
+      resolved_by: "local",
+    });
+  });
+
+  test("local_pairing: false forbids pair.offer from the token", async () => {
+    const { owner, server } = await setup({ localPairing: false });
+    expect((await owner.request("pair.offer")).error).toMatchObject({ code: "daemon.forbidden" });
+    await expect(server.pair()).resolves.toMatchObject({ link: expect.stringContaining("#v=1") });
+  });
+
+  test("a viewer peer cannot start or answer; the connection stays open", async () => {
+    const { server, owner } = await setup();
+    const client = await paired(server, owner, "viewer");
+    await expect(client.request("session.start", { runner: "agent", cwd: "/tmp" })).rejects.toMatchObject({
+      code: "daemon.forbidden",
+    });
+    await expect(client.request("peers.list", {})).rejects.toMatchObject({ code: "daemon.forbidden" });
+    expect(await client.request("ping", {})).toHaveProperty("at");
+  });
+});
+
+describe("requests", () => {
+  test("hello picks the protocol or fails; unknown types and bad ids keep the connection", async () => {
+    const { owner, server } = await setup();
+    expect(await owner.ok("hello", { protocols: ["viewport.daemon/v1"] })).toMatchObject({
+      protocol: "viewport.daemon/v1",
+      daemon: server.daemon,
+      role: "owner",
+      child_isolation: "none",
+    });
+    expect((await owner.request("hello", { protocols: ["v9"] })).error).toMatchObject({
+      code: "daemon.invalid_request",
+    });
+    expect((await owner.request("nope")).error).toMatchObject({ code: "daemon.invalid_request" });
+    expect((await owner.request("session.subscribe", { session_id: "bad" })).error).toMatchObject({
+      code: "daemon.invalid_request",
+    });
+    owner.send("not json");
+    owner.send({ type: "ping" });
+    expect(await owner.ok("ping")).toHaveProperty("at");
+    expect(
+      (await owner.request("session.subscribe", { session_id: "ses_00000000000000000000000099" })).error,
+    ).toMatchObject({
+      code: "daemon.session_not_found",
+    });
+  });
+
+  test("session.start, subscribe replay then live, input, resize, interrupt, stop; session.updated pushes", async () => {
+    const { owner } = await setup({}, [output("hello\n"), waitForInput(), exit(0)]);
+    const { session } = await owner.ok("session.start", {
+      runner: "agent",
+      cwd: "/tmp",
+      tenant: "acme",
+      idempotency_key: "k1",
+    });
+    const id = (session as { id: string }).id;
+    expect(
+      (await owner.ok("session.start", { runner: "agent", cwd: "/tmp", tenant: "acme", idempotency_key: "k1" }))
+        .session,
+    ).toMatchObject({ id });
+    expect(
+      (await owner.request("session.start", { runner: "agent", cwd: "/tmp", idempotency_key: "k1" })).error,
+    ).toMatchObject({
+      code: "daemon.idempotency_conflict",
+    });
+    await owner.until(
+      (m) => m.type === "session.updated" && (m.session as { status: string }).status === "waiting_input",
+    );
+    const sub = await owner.ok("session.subscribe", { session_id: id, after_seq: 0 });
+    expect(sub).toMatchObject({ earliest_seq: 1, session: { id, tenant: "acme" } });
+    const subIndex = owner.messages.findIndex((m) => m.type === "result" && m.data === sub);
+    const firstEvent = owner.messages.findIndex((m) => m.type === "event" && m.session_id === id);
+    expect(firstEvent).toBeGreaterThan(subIndex);
+    await owner.ok("session.resize", { session_id: id, cols: 100, rows: 40 });
+    await owner.ok("session.interrupt", { session_id: id });
+    await owner.ok("session.input", { session_id: id, data_b64: Buffer.from("hi").toString("base64url") });
+    await owner.until((m) => m.type === "event" && (m.event as { type: string; status?: string }).status === "exited");
+    const seqs = owner.messages.filter((m) => m.type === "event").map((m) => m.seq);
+    expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+    const listed = await owner.ok("sessions.list", { tenant: "acme" });
+    expect(listed).toMatchObject({ sessions: [{ id, status: "exited" }], more: false });
+    expect((await owner.ok("session.stop", { session_id: id })).session).toMatchObject({ status: "exited" });
+    expect((await owner.request("session.input", { session_id: id, text: "x" })).error).toMatchObject({
+      code: "daemon.session_ended",
+    });
+    expect(await owner.ok("session.unsubscribe", { session_id: id })).toEqual({});
+  });
+
+  test("byte budgets: sessions.list and session.events stop before 60 KiB and set more", async () => {
+    const big = "x".repeat(25_000);
+    const { owner, supervisor } = await setup({}, [output(big), output(big), output(big), output(big), exit(0)]);
+    for (let i = 0; i < 5; i++) await owner.ok("session.start", { runner: "agent", cwd: "/tmp", name: big });
+    await waitFor(async () => (await supervisor.list({ status: ["exited"] })).length === 5);
+    const all = await owner.ok("sessions.list", { limit: 5 });
+    expect((all.sessions as unknown[]).length).toBe(2);
+    expect(all.more).toBe(true);
+    const exact = await owner.ok("sessions.list", { limit: 1 });
+    expect(exact.more).toBe(true);
+    const id = (all.sessions as { id: string }[])[0]!.id;
+    const page = await owner.ok("session.events", { session_id: id, after_seq: 0 });
+    expect(page.more).toBe(true);
+    const events = page.events as { seq: number }[];
+    const rest = await owner.ok("session.events", { session_id: id, after_seq: events.at(-1)!.seq, limit: 5000 });
+    expect((rest.events as unknown[]).length).toBeGreaterThan(0);
+    const tail = await owner.ok("session.events", { session_id: id, after_seq: 1000 });
+    expect(tail).toMatchObject({ events: [], more: false });
+  });
+
+  test("large actions are truncated on the wire and fetched with approval.get in 32 KiB chunks", async () => {
+    const blob = "y".repeat(40_000);
+    const { owner, server } = await setup({}, [callTool("Write", { content: blob }, { approval: true }), exit(0)]);
+    const client = await paired(server, owner, "controller");
+    const remote = await client.startSession({ runner: "agent", cwd: "/tmp" });
+    for await (const event of remote.events()) {
+      if (event.type !== "approval_requested") continue;
+      expect(event.action.args).toEqual({});
+      expect(event.args_truncated).toBe(true);
+      const first = await client.request("approval.get", { approval_id: event.approval_id });
+      expect(first).toMatchObject({ offset: 0, more: true });
+      expect(Buffer.from(first.chunk_b64, "base64url").byteLength).toBe(32 * 1024);
+      await expect(
+        client.request("approval.get", { approval_id: event.approval_id, offset: 10 ** 6 }),
+      ).rejects.toMatchObject({
+        code: "daemon.invalid_request",
+      });
+      const full = await remote.approval(event.approval_id);
+      expect(full.action.args).toEqual({ content: blob });
+      expect(full.actionDigest).toBe(event.action_digest);
+      await expect(remote.approve(event.approval_id)).rejects.toMatchObject({
+        code: "daemon.approval_action_mismatch",
+      });
+      await remote.approve(event.approval_id, { actionDigest: full.actionDigest });
+      // Resolved approvals stay readable while the session is stored.
+      expect((await remote.approval(event.approval_id)).actionDigest).toBe(event.action_digest);
+    }
+    await expect(
+      client.request("approval.get", { approval_id: "apr_00000000000000000000000099" }),
+    ).rejects.toMatchObject({
+      code: "daemon.approval_not_found",
+    });
+  });
+
+  test("client.watch yields the list and then session.updated", async () => {
+    const { owner, server } = await setup({}, [waitForInput(), exit(0)]);
+    const client = await paired(server, owner, "controller");
+    const controller = new AbortController();
+    const seen: string[] = [];
+    const watching = (async () => {
+      for await (const info of client.watch({ signal: controller.signal })) {
+        seen.push(info.status);
+        if (info.status === "waiting_input") controller.abort();
+      }
+    })();
+    await client.startSession({ runner: "agent", cwd: "/tmp" });
+    await watching;
+    expect(seen).toContain("waiting_input");
+  });
+});
+
+describe("pair.offer", () => {
+  test("probes targets and fails with pair_target_unreachable when none answers", async () => {
+    const { owner } = await setup({ direct: false });
+    expect((await owner.request("pair.offer")).error).toMatchObject({ code: "daemon.pair_target_unreachable" });
+    expect((await owner.request("pair.offer", { direct_url: "ws://127.0.0.1:1/v1/connect" })).error).toMatchObject({
+      code: "daemon.pair_target_unreachable",
+    });
+    // No relay link yet, so a relay target is never reachable by default.
+    expect((await owner.request("pair.offer", { relay_url: "wss://relay.example/v1/viewer" })).error).toMatchObject({
+      code: "daemon.pair_target_unreachable",
+    });
+    expect((await owner.request("pair.offer", { direct_url: "http://x" })).error).toMatchObject({
+      code: "daemon.invalid_request",
+    });
+  });
+
+  test("only reachable targets go in the link, with the relay token", async () => {
+    const { owner, server } = await setup({
+      relayToken: "tok",
+      consoleUrl: "https://console.example/",
+      probe: { relay: async () => true },
+    });
+    const { link, expires_at } = await owner.ok("pair.offer", {
+      relay_url: "wss://relay.example/v1/viewer",
+      ttl_ms: 30_000,
+      name: "laptop",
+    });
+    expect(link).toMatch(/^https:\/\/console\.example\/pair#v=1&/);
+    expect(link).toContain(`d=${encodeURIComponent(server.directUrl!)}`);
+    expect(link).toContain("t=tok");
+    expect(link).toContain("n=laptop");
+    expect(Date.parse(expires_at as string) - Date.parse("2026-01-01T00:00:00.000Z")).toBe(30_000);
+  });
+});
+
+describe("pair --confirm (wire 5.3)", () => {
+  test("a refusal closes with pair_not_confirmed and leaves the offer unused", async () => {
+    let answer = false;
+    const asked: string[] = [];
+    const { owner, server } = await setup({
+      confirmPair: (request) => {
+        asked.push(request.peerId);
+        expect(request.daemonId).toBe(server.daemon.id);
+        return answer;
+      },
+    });
+    const { link } = await owner.ok("pair.offer");
+    const v = await viewer();
+    await expect(pair(link as string, { identity: v.identity, store: v.store })).rejects.toMatchObject({
+      code: "channel.rejected",
+      details: { reject: { code: "daemon.pair_not_confirmed" } },
+    });
+    expect(server.peers()).toEqual([]);
+    expect(await v.store.list()).toEqual([]);
+    answer = true;
+    const client = await pair(link as string, { identity: v.identity, store: v.store });
+    expect(asked).toHaveLength(2);
+    expect(server.peers()).toHaveLength(1);
+    client.close();
+  });
+
+  test("no answer within 120 s closes the channel", async () => {
+    const { server, supervisor } = await setup({ confirmPair: () => new Promise<boolean>(() => {}) });
+    const offer = await server.pair();
+    const v = await viewer();
+    const attempt = pair(offer.link, { identity: v.identity, store: v.store });
+    await waitFor(() => supervisor.clock.pending > 0);
+    supervisor.clock.advance(120_000);
+    await expect(attempt).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
+    expect(server.peers()).toEqual([]);
+  });
+});
+
+describe("local socket (wire 1, 7)", () => {
+  test("requires the token and rejects any Origin header", async () => {
+    const { server, home } = await setup();
+    const token = (await fs.readFile(path.join(home, "token"), "utf8")).trim();
+    await expect(LocalClient.open(server.socketPath!, undefined)).rejects.toThrow("HTTP 401");
+    await expect(LocalClient.open(server.socketPath!, `${token}x`)).rejects.toThrow("HTTP 401");
+    await expect(LocalClient.open(server.socketPath!, token, { origin: "http://localhost" })).rejects.toThrow(
+      "HTTP 403",
+    );
+    expect((await fs.stat(path.join(home, "token"))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(home)).mode & 0o777).toBe(0o700);
+    expect((await fs.lstat(server.socketPath!)).isSocket()).toBe(true);
+  });
+
+  test("a second server on a live socket fails; a stale socket is replaced; a regular file is never removed", async () => {
+    const { home, supervisor, server } = await setup();
+    await expect(serve(supervisor, { home, direct: false })).rejects.toMatchObject({ code: "daemon.store_locked" });
+    await server.close();
+
+    // A daemon killed with SIGKILL leaves its socket file behind with nobody listening.
+    const socketPath = path.join(home, "daemon.sock");
+    const child = spawn(process.execPath, [
+      "-e",
+      `require("net").createServer().listen(${JSON.stringify(socketPath)})`,
+    ]);
+    await waitFor(async () => (await fs.lstat(socketPath).catch(() => undefined))?.isSocket() === true, 5_000);
+    child.kill("SIGKILL");
+    await new Promise((r) => child.once("exit", r));
+    expect((await fs.lstat(socketPath)).isSocket()).toBe(true);
+    const again = await serve(supervisor, { home, direct: false });
+    closers.push(() => again.close());
+    expect(again.socketPath).toBe(socketPath);
+    await again.close();
+
+    await fs.writeFile(socketPath, "not a socket");
+    await expect(serve(supervisor, { home, direct: false })).rejects.toMatchObject({ code: "daemon.store_locked" });
+    expect(await fs.readFile(socketPath, "utf8")).toBe("not a socket");
+  });
+
+  test("a binary frame closes the local connection; bye precedes server close", async () => {
+    const { server, owner, home } = await setup();
+    owner.ws.send(Buffer.from([1, 2, 3]));
+    await waitFor(() => owner.closeEvent !== undefined);
+    expect(owner.closeEvent).toMatchObject({ code: 4100, reason: "channel.protocol_error" });
+    const second = await LocalClient.owner(server, home);
+    await server.close();
+    await waitFor(() => second.closeEvent !== undefined);
+    expect(second.messages.at(-1)).toMatchObject({ type: "bye", reason: { code: "daemon.shutting_down" } });
+  });
+
+  test("the direct endpoint answers /v1/health and refuses other paths", async () => {
+    const { server } = await setup();
+    const base = server.directUrl!.replace("ws://", "http://").replace("/v1/connect", "");
+    expect(await (await fetch(`${base}/v1/health`)).json()).toEqual({ ok: true });
+    expect((await fetch(`${base}/nope`)).status).toBe(404);
+  });
+
+  test("serve without a home has no local socket; connect still works over direct", async () => {
+    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [exit(0)])] });
+    const server = await serve(supervisor, { direct: { port: 0 } });
+    closers.push(
+      () => supervisor.close(),
+      () => server.close(),
+    );
+    expect(server.socketPath).toBeUndefined();
+    const v = await viewer();
+    const offer = await server.pair();
+    const client = await pair(offer.link, { identity: v.identity, store: v.store });
+    client.close();
+    const again = await connect(server.daemon.id, { identity: v.identity, store: v.store });
+    expect(again.role).toBe("controller");
+    again.close();
+    await expect(serve(supervisor, { socket: "/tmp/x.sock", direct: false })).rejects.toMatchObject({
+      code: "daemon.invalid_request",
+    });
+  });
+});

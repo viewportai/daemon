@@ -1,0 +1,649 @@
+import fs from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+import { type AcceptHooks, acceptChannel } from "../channel/handshake.js";
+import { daemonIdOf } from "../channel/identity.js";
+import { DEFAULT_CONSOLE_PAIR_URL, encodePairLink } from "../channel/link.js";
+import type { FramePipe } from "../channel/pipe.js";
+import type { SecureChannel } from "../channel/secure-channel.js";
+import { CHANNEL_CLOSE_CODE, type WebSocketLike, webSocketPipe } from "../channel/ws-pipe.js";
+import { type Clock, systemClock } from "../clock.js";
+import { DaemonError, isDaemonError } from "../errors.js";
+import { ensurePrivateDir } from "../fs/atomic.js";
+import { type IdGenerator, ulidIds } from "../ids.js";
+import { type Logger, silentLogger } from "../logger.js";
+import { type ErrorShape, PeerName, type PeerRole } from "../protocol/common.js";
+import { MAX_PAIR_TTL_MS, MIN_PAIR_TTL_MS, PAIR_CONFIRM_TIMEOUT_MS } from "../protocol/constants.js";
+import type { DaemonInfo, PeerInfo } from "../protocol/info.js";
+import type { RequestOf } from "../protocol/requests.js";
+import type { ResultDataOf } from "../protocol/results.js";
+import type { Supervisor } from "../supervisor.js";
+import { deferred } from "../util/queue.js";
+import { Connection, type Hub } from "./connection.js";
+import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
+import type { L3Sink } from "./outbound.js";
+import { PeerStore, peerInfoOf } from "./peers.js";
+import { bearerMatches, loadOrCreateToken } from "./token.js";
+import { shapeInfo } from "./wire.js";
+
+/** The daemon version reported in `hello` and handshake message 2. */
+export const DAEMON_VERSION = "0.32.0-dev";
+
+/** What `pair --confirm` shows the operator (wire 5.3): both full fingerprints, compared in groups of 4. */
+export interface PairConfirmRequest {
+  offerId: string;
+  peerId: string;
+  daemonId: string;
+  role: PeerRole;
+  name?: string;
+}
+
+/** Return true to store the peer. Refusing, throwing or running out of time closes with `daemon.pair_not_confirmed`. */
+export type ConfirmPair = (request: PairConfirmRequest, context: { signal: AbortSignal }) => boolean | Promise<boolean>;
+
+export interface ServeOptions {
+  /** Daemon home: `daemon.sock`, `token`, `peers.json`. Default: the supervisor's `home`. */
+  home?: string;
+  /** Local socket path, or `false` for none. Default `<home>/daemon.sock` when there is a home. */
+  socket?: string | false;
+  /** Direct channel endpoint, or `false` for none. Default `127.0.0.1:7070`; port 0 picks a free one. */
+  direct?: { host?: string; port?: number } | false;
+  /** Display name in `hello`, message 2 and links. Default: the host name. */
+  name?: string;
+  /** `local_approvals`: the local token may answer approvals. Default false (wire 3.2). */
+  localApprovals?: boolean;
+  /** `local_pairing`: the local token may call `pair.offer`. Default true (wire 5.2). */
+  localPairing?: boolean;
+  /** `console_url`: base of pair links. Default `http://127.0.0.1:7071`. */
+  consoleUrl?: string;
+  /** The viewer relay token put in links as `t`, when a relay target is offered. */
+  relayToken?: string;
+  /** `pair --confirm` (wire 5.3). Without it, pairing does not ask. */
+  confirmPair?: ConfirmPair;
+  /** Target probes for `pair.offer` (wire 5.2, 3 s). Default: direct opens a WebSocket; relay is unreachable until `connectRelay` exists. */
+  probe?: {
+    direct?(url: string, signal: AbortSignal): Promise<boolean>;
+    relay?(url: string, signal: AbortSignal): Promise<boolean>;
+  };
+  /** Reported by `hello`. `"none"` until child isolation (W9) enforces `"home"`. */
+  childIsolation?: "home" | "none";
+  clock?: Clock;
+  ids?: IdGenerator;
+  logger?: Logger;
+}
+
+export interface PairOffer {
+  offerId: string;
+  link: string;
+  expiresAt: string;
+  /** Resolves with the peer once a viewer redeems the offer. Never rejects; pending until then. */
+  paired: Promise<PeerInfo>;
+}
+
+export interface DaemonServer {
+  /** `ws://host:port/v1/connect`, when the direct endpoint is on. */
+  readonly directUrl: string | undefined;
+  /** The local socket path, when it is on. */
+  readonly socketPath: string | undefined;
+  readonly daemon: DaemonInfo;
+  /** A pairing offer, exactly as `pair.offer` creates one (targets probed). */
+  pair(options?: {
+    role?: PeerRole;
+    ttlMs?: number;
+    relayUrl?: string;
+    directUrl?: string;
+    name?: string;
+  }): Promise<PairOffer>;
+  peers(): PeerInfo[];
+  /** Remove a peer and close its channels. */
+  revoke(peerId: string): Promise<void>;
+  /**
+   * Accept one channel on any `FramePipe` (the relay client and tests use it). `buffered` reports bytes the
+   * transport holds but has not written, for backpressure (wire 3.5).
+   */
+  acceptPipe(pipe: FramePipe, options?: { buffered?: () => number }): Promise<void>;
+  /** `bye`, close every connection and endpoint, remove the socket. Does not close the supervisor. */
+  close(): Promise<void>;
+}
+
+const PROBE_BUDGET_MS = 3_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+/** One channel message is at most a tag plus one Noise message. */
+const MAX_WS_PAYLOAD = 65_536 + 64;
+const WS_TARGET = /^wss?:\/\/[^\s#]+$/;
+
+const unreachable = (): DaemonError =>
+  new DaemonError("daemon.pair_target_unreachable", "No pairing target answered within 3 seconds.");
+
+/** Start the local socket and the direct channel for a supervisor (DESIGN 3). */
+export async function serve(supervisor: Supervisor, options: ServeOptions = {}): Promise<DaemonServer> {
+  const server = new Server(supervisor, options);
+  try {
+    await server.start();
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
+  return server;
+}
+
+/** Open a WebSocket to `url` and report whether it answered. */
+export function probeWebSocket(url: string, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url, { handshakeTimeout: PROBE_BUDGET_MS });
+    } catch {
+      resolve(false);
+      return;
+    }
+    const done = (ok: boolean) => {
+      signal.removeEventListener("abort", abort);
+      resolve(ok);
+      socket.terminate();
+    };
+    const abort = () => done(false);
+    signal.addEventListener("abort", abort, { once: true });
+    socket.once("open", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+class Server implements DaemonServer {
+  readonly #supervisor: Supervisor;
+  readonly #o: ServeOptions;
+  readonly #clock: Clock;
+  readonly #logger: Logger;
+  readonly #home: string | undefined;
+  readonly #connections = new Set<Connection>();
+  readonly #pending = new Map<string, { resolve(peer: PeerInfo): void }>();
+  readonly #watch = new AbortController();
+  readonly #http: http.Server[] = [];
+  readonly #sockets = new Set<{ terminate(): void }>();
+  #offers!: OfferStore;
+  #peers!: PeerStore;
+  #hub!: Hub;
+  #daemon!: DaemonInfo;
+  #hooks!: AcceptHooks;
+  #token: string | undefined;
+  directUrl: string | undefined;
+  socketPath: string | undefined;
+  #closed = false;
+
+  constructor(supervisor: Supervisor, options: ServeOptions) {
+    this.#supervisor = supervisor;
+    this.#o = options;
+    this.#clock = options.clock ?? systemClock;
+    this.#logger = options.logger ?? silentLogger;
+    this.#home = options.home ?? supervisor.home;
+  }
+
+  get daemon(): DaemonInfo {
+    return this.#daemon;
+  }
+
+  async start(): Promise<void> {
+    const identity = await this.#supervisor.identity();
+    const name = this.#o.name ?? os.hostname();
+    if (!PeerName.safeParse(name).success) {
+      throw new DaemonError("daemon.invalid_request", "The daemon name has unsafe characters or is too long.");
+    }
+    this.#daemon = { id: await daemonIdOf(identity.publicKey), name, version: DAEMON_VERSION };
+    if (this.#home) await ensurePrivateDir(this.#home);
+    this.#offers = new OfferStore({
+      clock: this.#clock,
+      ids: this.#o.ids ?? ulidIds(this.#clock),
+      ...(this.#home ? { dir: this.#home } : {}),
+    });
+    this.#peers = new PeerStore({ clock: this.#clock, ...(this.#home ? { dir: this.#home } : {}) });
+    await Promise.all([this.#offers.open(), this.#peers.open()]);
+    this.#hub = {
+      supervisor: this.#supervisor,
+      daemon: this.#daemon,
+      childIsolation: this.#o.childIsolation ?? "none",
+      localApprovals: this.#o.localApprovals ?? false,
+      localPairing: this.#o.localPairing ?? true,
+      logger: this.#logger,
+      clock: this.#clock,
+      offer: (request) => this.#offerRequest(request),
+      peers: () => this.#peers.list(),
+      revoke: (peerId, o) => this.#revoke(peerId, o?.keep),
+    };
+    this.#hooks = this.#acceptHooks(identity);
+    void this.#broadcastUpdates();
+
+    const socket = this.#o.socket ?? (this.#home ? path.join(this.#home, "daemon.sock") : false);
+    if (socket !== false) {
+      if (!this.#home) throw new DaemonError("daemon.invalid_request", "The local socket needs a home for its token.");
+      this.#token = await loadOrCreateToken(path.join(this.#home, "token"));
+      await this.#listenLocal(socket);
+    }
+    if (this.#o.direct !== false) await this.#listenDirect(this.#o.direct ?? {});
+  }
+
+  // ---- session.updated -------------------------------------------------------------------------------------
+
+  /** wire 3.4: on create, status change, or pending_approvals change, to every authenticated connection. */
+  async #broadcastUpdates(): Promise<void> {
+    const seen = new Map<string, string>();
+    const key = (s: { status: string; pending_approvals: { approval_id: string }[] }) =>
+      `${s.status}|${s.pending_approvals.map((p) => p.approval_id).join(",")}`;
+    try {
+      for await (const info of this.#supervisor.watch({ signal: this.#watch.signal })) {
+        const k = key(info);
+        if (seen.get(info.id) === k) continue;
+        seen.set(info.id, k);
+        const push = { type: "session.updated" as const, session: shapeInfo(info) };
+        for (const connection of this.#connections) connection.push(push);
+      }
+    } catch (error) {
+      this.#logger.warn("session watch ended", { error: String(error) });
+    }
+  }
+
+  // ---- pairing ---------------------------------------------------------------------------------------------
+
+  #acceptHooks(identity: AcceptHooks["identity"]): AcceptHooks {
+    return {
+      identity,
+      pskFor: async (offerId) => this.#offers.psk(offerId),
+      admit: async ({ preamble, peerId }) => {
+        if (preamble.mode === "session") {
+          const peer = this.#peers.get(peerId);
+          if (!peer) throw new DaemonError("daemon.peer_unknown", "This key is not paired with this daemon.");
+          return { daemon: this.#daemon, role: peer.role, peer_id: peerId };
+        }
+        return { daemon: this.#daemon, role: this.#offers.get(preamble.offer_id).role, peer_id: peerId };
+      },
+      established: async ({ preamble, peerId, remoteStatic, payload }) => {
+        if (preamble.mode === "session") {
+          if (!(await this.#peers.touch(peerId))) {
+            throw new DaemonError("daemon.peer_unknown", "This key is not paired with this daemon.");
+          }
+          return;
+        }
+        const offer = this.#offers.get(preamble.offer_id);
+        const name = payload.name;
+        if (this.#o.confirmPair) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) });
+        await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
+        const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+        this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
+        this.#pending.get(offer.offerId)?.resolve(peerInfoOf(peer));
+        this.#pending.delete(offer.offerId);
+      },
+    };
+  }
+
+  async #confirm(offer: Offer, peer: { peerId: string; name?: string }): Promise<void> {
+    const confirm = this.#o.confirmPair!;
+    const controller = new AbortController();
+    const budget = Math.min(PAIR_CONFIRM_TIMEOUT_MS, offer.expiresAt - this.#clock.now());
+    let timer: ReturnType<Clock["setTimeout"]> | undefined;
+    const timeout = new Promise<false>((resolve) => {
+      timer = this.#clock.setTimeout(
+        () => {
+          controller.abort();
+          resolve(false);
+        },
+        Math.max(0, budget),
+      );
+    });
+    let ok = false;
+    try {
+      ok = await Promise.race([
+        Promise.resolve(
+          confirm(
+            {
+              offerId: offer.offerId,
+              peerId: peer.peerId,
+              daemonId: this.#daemon.id,
+              role: offer.role,
+              ...(peer.name ? { name: peer.name } : {}),
+            },
+            { signal: controller.signal },
+          ),
+        ).then((v) => v === true),
+        timeout,
+      ]);
+    } catch {
+      ok = false;
+    } finally {
+      if (timer) this.#clock.clearTimeout(timer);
+    }
+    if (!ok) throw new DaemonError("daemon.pair_not_confirmed", "The operator did not confirm this pairing.");
+  }
+
+  #offerRequest(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">> {
+    return this.pair({
+      ...(request.role ? { role: request.role } : {}),
+      ...(request.ttl_ms ? { ttlMs: request.ttl_ms } : {}),
+      ...(request.relay_url ? { relayUrl: request.relay_url } : {}),
+      ...(request.direct_url ? { directUrl: request.direct_url } : {}),
+      ...(request.name !== undefined ? { name: request.name } : {}),
+    }).then(({ offerId, link, expiresAt }) => ({ offer_id: offerId, link, expires_at: expiresAt }));
+  }
+
+  async pair(
+    options: { role?: PeerRole; ttlMs?: number; relayUrl?: string; directUrl?: string; name?: string } = {},
+  ): Promise<PairOffer> {
+    const name = options.name ?? this.#daemon.name;
+    if (!PeerName.safeParse(name).success) {
+      throw new DaemonError(
+        "daemon.invalid_request",
+        "name must be at most 128 characters with no control or bidi characters.",
+      );
+    }
+    const directUrl = options.directUrl ?? this.directUrl;
+    const targets = { relay: options.relayUrl, direct: directUrl };
+    for (const url of [targets.relay, targets.direct]) {
+      if (url !== undefined && (!WS_TARGET.test(url) || hasUserinfo(url))) {
+        throw new DaemonError("daemon.invalid_request", "Targets are ws:// or wss:// URLs without credentials.");
+      }
+    }
+    if (!targets.relay && !targets.direct) throw unreachable();
+    // Validate the ttl before probing, so a bad request fails fast and creates nothing.
+    if (options.ttlMs !== undefined && !(options.ttlMs >= MIN_PAIR_TTL_MS && options.ttlMs <= MAX_PAIR_TTL_MS)) {
+      throw new DaemonError("daemon.invalid_request", `ttl_ms must be ${MIN_PAIR_TTL_MS} to ${MAX_PAIR_TTL_MS}.`);
+    }
+
+    const signal = AbortSignal.timeout(PROBE_BUDGET_MS);
+    const probe = async (kind: "relay" | "direct", url: string | undefined): Promise<string | undefined> => {
+      if (url === undefined) return undefined;
+      const fn =
+        kind === "direct" ? (this.#o.probe?.direct ?? probeWebSocket) : (this.#o.probe?.relay ?? (async () => false));
+      const ok = await Promise.race([
+        fn(url, signal).catch(() => false),
+        new Promise<false>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true })),
+      ]);
+      return ok ? url : undefined;
+    };
+    const [relayUrl, reachableDirect] = await Promise.all([
+      probe("relay", targets.relay),
+      probe("direct", targets.direct),
+    ]);
+    if (!relayUrl && !reachableDirect) throw unreachable();
+
+    const offer = this.#offers.create({
+      ...(options.role ? { role: options.role } : {}),
+      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+    });
+    const identity = await this.#supervisor.identity();
+    let link: string;
+    try {
+      link = encodePairLink(
+        {
+          daemonPublicKey: identity.publicKey,
+          offerId: offer.offerId,
+          secret: offer.secret,
+          ...(relayUrl ? { relayUrl } : {}),
+          ...(relayUrl && this.#o.relayToken ? { relayToken: this.#o.relayToken } : {}),
+          ...(reachableDirect ? { directUrl: reachableDirect } : {}),
+          name,
+        },
+        this.#o.consoleUrl ? `${this.#o.consoleUrl.replace(/\/+$/, "")}/pair` : DEFAULT_CONSOLE_PAIR_URL,
+      );
+    } catch (error) {
+      this.#offers.cancel(offer.offerId);
+      throw new DaemonError("daemon.invalid_request", (error as Error).message, { cause: error });
+    }
+    const paired = deferred<PeerInfo>();
+    this.#pending.set(offer.offerId, paired);
+    return { offerId: offer.offerId, link, expiresAt: offerExpiresAt(offer), paired: paired.promise };
+  }
+
+  peers(): PeerInfo[] {
+    return this.#peers.list();
+  }
+
+  revoke(peerId: string): Promise<void> {
+    return this.#revoke(peerId);
+  }
+
+  async #revoke(peerId: string, keep?: Connection): Promise<void> {
+    // Idempotent: requests are retried at least once (wire 3.3), so an unknown peer is not an error.
+    await this.#peers.remove(peerId);
+    for (const connection of [...this.#connections]) {
+      if (connection.peerId === peerId && connection !== keep) {
+        connection.close({ code: "daemon.peer_unknown", message: "This peer was revoked." }, { bye: true });
+      }
+    }
+  }
+
+  // ---- connections -----------------------------------------------------------------------------------------
+
+  #track(connection: Connection): void {
+    this.#connections.add(connection);
+  }
+
+  #untrack(connection: Connection): void {
+    this.#connections.delete(connection);
+  }
+
+  async acceptPipe(pipe: FramePipe, options: { buffered?: () => number } = {}): Promise<void> {
+    if (this.#closed) {
+      pipe.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." });
+      return;
+    }
+    const timer = setTimeout(
+      () => pipe.close({ code: "channel.protocol_error", message: "Handshake timed out." }),
+      HANDSHAKE_TIMEOUT_MS,
+    );
+    timer.unref();
+    let accepted: Awaited<ReturnType<typeof acceptChannel>>;
+    try {
+      accepted = await acceptChannel(pipe, this.#hooks);
+    } catch (error) {
+      clearTimeout(timer);
+      this.#logger.debug("channel refused", { code: isDaemonError(error) ? error.code : String(error) });
+      return;
+    }
+    const { channel, peerId, role } = accepted;
+    let connection: Connection | undefined;
+    try {
+      // The first message runs `established` (the commit) before it is returned; held during --confirm.
+      const first = await channel.receive();
+      clearTimeout(timer);
+      if (first === undefined) return;
+      if (this.#closed) {
+        channel.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." });
+        return;
+      }
+      connection = new Connection(this.#hub, channelSink(channel, options.buffered), { role, peerId });
+      this.#track(connection);
+      connection.receive(first);
+      for (;;) {
+        const text = await channel.receive();
+        if (text === undefined) break;
+        connection.receive(text);
+      }
+    } catch (error) {
+      clearTimeout(timer);
+      this.#logger.debug("channel closed", { code: isDaemonError(error) ? error.code : String(error) });
+    } finally {
+      if (connection) {
+        connection.close();
+        this.#untrack(connection);
+      }
+    }
+  }
+
+  async #listenDirect(config: { host?: string; port?: number }): Promise<void> {
+    const host = config.host ?? "127.0.0.1";
+    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+    const httpServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+      } else res.writeHead(404).end();
+    });
+    httpServer.on("upgrade", (req, socket, head) => {
+      if (pathOf(req.url) !== "/v1/connect") return refuse(socket, 404);
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        this.#sockets.add(ws);
+        ws.once("close", () => this.#sockets.delete(ws));
+        void this.acceptPipe(webSocketPipe(ws as unknown as WebSocketLike), { buffered: () => ws.bufferedAmount });
+      });
+    });
+    await listen(httpServer, { host, port: config.port ?? 7070 });
+    this.#http.push(httpServer);
+    const address = httpServer.address() as net.AddressInfo;
+    const shown = address.family === "IPv6" ? `[${address.address}]` : address.address;
+    this.directUrl = `ws://${shown}:${address.port}/v1/connect`;
+  }
+
+  async #listenLocal(socketPath: string): Promise<void> {
+    await ensurePrivateDir(path.dirname(socketPath));
+    await clearStaleSocket(socketPath);
+    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
+    const httpServer = http.createServer((_req, res) => res.writeHead(404).end());
+    httpServer.on("upgrade", (req, socket, head) => {
+      // Browsers always send Origin; the local socket is for same-user tools only (wire 7).
+      if (req.headers.origin !== undefined) return refuse(socket, 403);
+      if (pathOf(req.url) !== "/v1/ws") return refuse(socket, 404);
+      if (!bearerMatches(req.headers.authorization, this.#token!)) return refuse(socket, 401);
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        this.#sockets.add(ws);
+        this.#acceptLocal(ws);
+      });
+    });
+    await listen(httpServer, { path: socketPath });
+    await fs.chmod(socketPath, 0o600);
+    this.#http.push(httpServer);
+    this.socketPath = socketPath;
+  }
+
+  #acceptLocal(ws: WebSocket): void {
+    if (this.#closed) {
+      ws.close(CHANNEL_CLOSE_CODE, "daemon.shutting_down");
+      return;
+    }
+    const connection = new Connection(this.#hub, localSink(ws), { role: "owner" });
+    this.#track(connection);
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) {
+        connection.close({ code: "channel.protocol_error", message: "The local socket carries text frames." });
+        return;
+      }
+      connection.receive(data.toString());
+    });
+    ws.once("close", () => {
+      this.#sockets.delete(ws);
+      connection.close();
+      this.#untrack(connection);
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#watch.abort();
+    for (const connection of [...this.#connections]) {
+      connection.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." }, { bye: true });
+    }
+    this.#connections.clear();
+    // Give close frames a moment to leave, then drop whatever is left.
+    await new Promise((r) => setTimeout(r, 10));
+    for (const socket of this.#sockets) socket.terminate();
+    await Promise.all(
+      this.#http.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          }),
+      ),
+    );
+    if (this.socketPath) await fs.rm(this.socketPath, { force: true });
+  }
+}
+
+function channelSink(channel: SecureChannel, transportBuffered: () => number = () => 0): L3Sink {
+  let inflight = 0;
+  return {
+    send(text) {
+      const bytes = Buffer.byteLength(text, "utf8");
+      inflight += bytes;
+      channel.send(text).then(
+        () => {
+          inflight -= bytes;
+        },
+        () => {
+          inflight -= bytes;
+        },
+      );
+    },
+    buffered: () => inflight + transportBuffered(),
+    close(reason?: ErrorShape) {
+      channel.close(reason);
+    },
+  };
+}
+
+function localSink(ws: WebSocket): L3Sink {
+  return {
+    send(text) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(text);
+    },
+    buffered: () => ws.bufferedAmount,
+    close(reason?: ErrorShape) {
+      if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return;
+      if (reason) ws.close(CHANNEL_CLOSE_CODE, reason.code.slice(0, 123));
+      else ws.close(1000);
+    },
+  };
+}
+
+const pathOf = (url: string | undefined): string => (url ?? "").split("?")[0] ?? "";
+
+function refuse(socket: { write(s: string): void; destroy(): void }, status: number): void {
+  socket.write(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+const hasUserinfo = (url: string): boolean => {
+  try {
+    const parsed = new URL(url);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return true;
+  }
+};
+
+function listen(server: http.Server, target: { host: string; port: number } | { path: string }): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(target, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
+/**
+ * A socket file left by a daemon that died is removed; a live one means another daemon serves this home, and
+ * anything that is not a socket is never deleted.
+ */
+async function clearStaleSocket(socketPath: string): Promise<void> {
+  let stat: import("node:fs").Stats;
+  try {
+    stat = await fs.lstat(socketPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!stat.isSocket()) {
+    throw new DaemonError("daemon.store_locked", `${socketPath} exists and is not a socket; refusing to replace it.`);
+  }
+  const live = await new Promise<boolean>((resolve) => {
+    const probe = net.connect(socketPath);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", () => resolve(false));
+  });
+  if (live) throw new DaemonError("daemon.store_locked", `Another daemon is serving ${socketPath}.`);
+  await fs.rm(socketPath, { force: true });
+}

@@ -47,6 +47,7 @@ export { fileStore } from "./store/file.js";
 export { memoryStore } from "./store/memory.js";
 export type { CreateResult, EventPage, IdempotencyIntent, ListQuery, Store } from "./store/types.js";
 export {
+  type ApprovalRecord,
   createSupervisor,
   type ListFilter,
   type StartOptions,

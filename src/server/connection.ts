@@ -1,0 +1,371 @@
+import { type Clock, isoNow } from "../clock.js";
+import { DaemonError, isDaemonError } from "../errors.js";
+import type { Logger } from "../logger.js";
+import type { ErrorShape, Role } from "../protocol/common.js";
+import {
+  APPROVAL_CHUNK_BYTES,
+  DEFAULT_EVENTS_LIMIT,
+  DEFAULT_LIST_LIMIT,
+  DEFAULT_STOP_GRACE_MS,
+  MAX_MESSAGE_BYTES,
+  PROTOCOL_ID,
+} from "../protocol/constants.js";
+import type { DaemonInfo, PeerInfo, SessionInfo } from "../protocol/info.js";
+import { canonicalAction } from "../protocol/jcs.js";
+import { parseRequest, utf8Length } from "../protocol/parse.js";
+import type { Push } from "../protocol/pushes.js";
+import type { Request, RequestOf, RequestType } from "../protocol/requests.js";
+import type { ResultDataOf } from "../protocol/results.js";
+import type { Session } from "../session.js";
+import type { Supervisor } from "../supervisor.js";
+import { type EventMeta, type L3Sink, Outbound } from "./outbound.js";
+import { eventRecord, fitItems, shapeInfo } from "./wire.js";
+
+/** What every connection shares: the server's state and policy. */
+export interface Hub {
+  supervisor: Supervisor;
+  daemon: DaemonInfo;
+  childIsolation: "home" | "none";
+  localApprovals: boolean;
+  localPairing: boolean;
+  logger: Logger;
+  clock: Clock;
+  offer(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">>;
+  peers(): PeerInfo[];
+  /** Remove a peer and close its channels, except `keep` (closed by its caller after the result). */
+  revoke(peerId: string, options?: { keep?: Connection }): Promise<void>;
+}
+
+const VIEWER: readonly RequestType[] = [
+  "hello",
+  "sessions.list",
+  "session.subscribe",
+  "session.unsubscribe",
+  "session.events",
+  "approval.get",
+  "peer.leave",
+  "ping",
+];
+const CONTROLLER: readonly RequestType[] = [
+  ...VIEWER,
+  "session.start",
+  "session.input",
+  "session.resize",
+  "session.interrupt",
+  "session.stop",
+  "approval.respond",
+];
+const OWNER: readonly RequestType[] = [
+  ...CONTROLLER.filter((t) => t !== "approval.respond" && t !== "peer.leave"),
+  "pair.offer",
+  "peers.list",
+  "peers.revoke",
+];
+
+/** wire 3.2, with the daemon's config switches (`local_approvals`, `local_pairing`). */
+export function allowed(role: Role, type: RequestType, hub: Pick<Hub, "localApprovals" | "localPairing">): boolean {
+  if (role === "owner") {
+    if (type === "approval.respond") return hub.localApprovals;
+    if (type === "pair.offer") return hub.localPairing;
+    return OWNER.includes(type);
+  }
+  return (role === "controller" ? CONTROLLER : VIEWER).includes(type);
+}
+
+const forbidden = (type: string, role: Role): DaemonError =>
+  new DaemonError("daemon.forbidden", `A ${role} connection may not send ${type}.`, { details: { type, role } });
+
+const notFound = (id: string): DaemonError =>
+  new DaemonError("daemon.session_not_found", `No session ${id}.`, { details: { session_id: id } });
+
+const errorShapeOf = (error: unknown): ErrorShape =>
+  isDaemonError(error) ? error.toJSON() : { code: "daemon.invalid_request", message: "The request failed." };
+
+/**
+ * One authenticated L3 connection (wire 3): requests in, results and pushes out. Requests run concurrently; results
+ * may arrive out of order (wire 3.1). `role` is fixed at authentication (wire 3.2).
+ */
+export class Connection {
+  readonly role: Role;
+  /** The paired peer behind a channel; undefined for the local token. */
+  readonly peerId: string | undefined;
+  readonly #hub: Hub;
+  readonly #out: Outbound;
+  readonly #sink: L3Sink;
+  readonly #subscriptions = new Map<string, AbortController>();
+  #closed = false;
+
+  constructor(hub: Hub, sink: L3Sink, auth: { role: Role; peerId?: string }) {
+    this.#hub = hub;
+    this.#sink = sink;
+    this.role = auth.role;
+    this.peerId = auth.peerId;
+    this.#out = new Outbound(sink);
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /** Handle one incoming L3 message. Never throws. */
+  receive(text: string): void {
+    const parsed = parseRequest(text);
+    if (!parsed.ok) {
+      if (parsed.error.code === "channel.message_too_large") {
+        this.close(parsed.error);
+        return;
+      }
+      // Without an id there is nothing to answer (wire 3.1); the connection stays open (wire 9).
+      if (parsed.id !== undefined) this.#result(parsed.id, { error: parsed.error });
+      else this.#hub.logger.debug("unanswerable L3 message dropped", { error: parsed.error.code });
+      return;
+    }
+    void this.#handle(parsed.value);
+  }
+
+  async #handle(request: Request): Promise<void> {
+    try {
+      if (!allowed(this.role, request.type, this.#hub)) throw forbidden(request.type, this.role);
+      const data = await this.#dispatch(request);
+      if (data !== undefined) this.#result(request.id, { data });
+    } catch (error) {
+      if (!isDaemonError(error)) this.#hub.logger.warn("request failed", { type: request.type, error: String(error) });
+      this.#result(request.id, { error: errorShapeOf(error) });
+    }
+  }
+
+  #result(id: string, outcome: { data: unknown } | { error: ErrorShape }): void {
+    const message =
+      "data" in outcome
+        ? { type: "result", id, ok: true, data: outcome.data }
+        : { type: "result", id, ok: false, error: outcome.error };
+    const text = JSON.stringify(message);
+    if (utf8Length(text) > MAX_MESSAGE_BYTES) {
+      // Every result is budgeted below the limit; this guards against a bug rather than a client.
+      this.#send(
+        JSON.stringify({
+          type: "result",
+          id,
+          ok: false,
+          error: { code: "channel.message_too_large", message: "The result would exceed one L3 message." },
+        }),
+      );
+      return;
+    }
+    this.#send(text);
+  }
+
+  /** Send a push (`session.updated`, `bye`, ...). */
+  push(push: Push, event?: EventMeta): void {
+    this.#send(JSON.stringify(push), event);
+  }
+
+  #send(text: string, event?: EventMeta): void {
+    if (this.#closed) return;
+    this.#out.send(text, event);
+  }
+
+  /** `bye` (when given a reason) then close. Ends every subscription. */
+  close(reason?: ErrorShape, options: { bye?: boolean } = {}): void {
+    if (this.#closed) return;
+    if (reason && options.bye) this.push({ type: "bye", reason });
+    this.#closed = true;
+    for (const controller of this.#subscriptions.values()) controller.abort();
+    this.#subscriptions.clear();
+    this.#out.close();
+    this.#sink.close(reason);
+  }
+
+  async #session(id: string): Promise<Session> {
+    const session = await this.#hub.supervisor.get(id);
+    if (!session) throw notFound(id);
+    return session;
+  }
+
+  async #dispatch(request: Request): Promise<unknown> {
+    const supervisor = this.#hub.supervisor;
+    switch (request.type) {
+      case "hello":
+        return this.#hello(request);
+      case "ping":
+        return { at: isoNow(this.#hub.clock) };
+      case "sessions.list":
+        return this.#list(request);
+      case "session.subscribe":
+        return this.#subscribe(request);
+      case "session.unsubscribe":
+        this.#subscriptions.get(request.session_id)?.abort();
+        this.#subscriptions.delete(request.session_id);
+        return {};
+      case "session.events":
+        return this.#events(request);
+      case "session.start":
+        return { session: shapeInfo((await this.#start(request)).info) };
+      case "session.input": {
+        const session = await this.#session(request.session_id);
+        await session.input(request.text ?? Uint8Array.from(Buffer.from(request.data_b64 ?? "", "base64url")));
+        return {};
+      }
+      case "session.resize":
+        await (await this.#session(request.session_id)).resize(request.cols, request.rows);
+        return {};
+      case "session.interrupt":
+        await (await this.#session(request.session_id)).interrupt();
+        return {};
+      case "session.stop": {
+        const session = await this.#session(request.session_id);
+        return { session: shapeInfo(await session.stop({ graceMs: request.grace_ms ?? DEFAULT_STOP_GRACE_MS })) };
+      }
+      case "approval.respond":
+        return supervisor.respond(request.approval_id, {
+          decision: request.decision,
+          resolvedBy: this.peerId ? `peer:${this.peerId}` : "local",
+          ...(request.reason === undefined ? {} : { reason: request.reason }),
+          ...(request.updated_input === undefined ? {} : { updatedInput: request.updated_input }),
+          ...(request.actor === undefined ? {} : { actor: request.actor }),
+          ...(request.action_digest === undefined ? {} : { actionDigest: request.action_digest }),
+        });
+      case "approval.get":
+        return this.#approval(request);
+      case "pair.offer":
+        return this.#hub.offer(request);
+      case "peers.list":
+        return { peers: this.#hub.peers() };
+      case "peers.revoke":
+        await this.#hub.revoke(request.peer_id);
+        return {};
+      case "peer.leave": {
+        // The result first, then the removal closes every channel of this peer, this one included (wire 3.3).
+        const peerId = this.peerId!;
+        this.#result(request.id, { data: {} });
+        await this.#hub.revoke(peerId, { keep: this });
+        this.close({ code: "daemon.peer_unknown", message: "This peer left." }, { bye: true });
+        return undefined;
+      }
+    }
+  }
+
+  async #hello(request: RequestOf<"hello">): Promise<ResultDataOf<"hello">> {
+    if (!request.protocols.includes(PROTOCOL_ID)) {
+      throw new DaemonError("daemon.invalid_request", `This daemon speaks ${PROTOCOL_ID} only.`, {
+        details: { protocols: [PROTOCOL_ID] },
+      });
+    }
+    return {
+      protocol: PROTOCOL_ID,
+      daemon: this.#hub.daemon,
+      role: this.role,
+      runners: await this.#hub.supervisor.runners(),
+      child_isolation: this.#hub.childIsolation,
+    };
+  }
+
+  async #list(request: RequestOf<"sessions.list">): Promise<ResultDataOf<"sessions.list">> {
+    const filter = {
+      ...(request.status ? { status: request.status } : {}),
+      ...(request.pending_approvals ? { pendingApprovals: true } : {}),
+      ...(request.tenant ? { tenant: request.tenant } : {}),
+    };
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const page = await this.#hub.supervisor.list({
+      ...filter,
+      limit,
+      ...(request.before ? { before: request.before } : {}),
+    });
+    const shaped = page.map(shapeInfo);
+    const sessions = fitItems((items: SessionInfo[]) => this.#envelope({ sessions: items, more: false }), shaped);
+    let more = sessions.length < shaped.length;
+    if (!more && page.length === limit && page.length > 0) {
+      more = (await this.#hub.supervisor.list({ ...filter, limit: 1, before: page.at(-1)!.id })).length > 0;
+    }
+    if (sessions.length === 0 && shaped.length > 0) throw tooLarge("session", shaped[0]!.id);
+    return { sessions, more };
+  }
+
+  #envelope(data: unknown): unknown {
+    return { type: "result", id: "x".repeat(64), ok: true, data };
+  }
+
+  async #events(request: RequestOf<"session.events">): Promise<ResultDataOf<"session.events">> {
+    const session = await this.#session(request.session_id);
+    const page = await session.page(request.after_seq, request.limit ?? DEFAULT_EVENTS_LIMIT);
+    const records = page.events.map((e) => eventRecord(session.id, e));
+    const base = { earliest_seq: page.earliestSeq, latest_seq: page.latestSeq, more: false };
+    const events = fitItems((items: typeof records) => this.#envelope({ events: items, ...base }), records);
+    if (events.length === 0 && records.length > 0) throw tooLarge("event", records[0]!.seq);
+    const last = events.at(-1)?.seq ?? request.after_seq;
+    return { events: events as ResultDataOf<"session.events">["events"], ...base, more: last < page.latestSeq };
+  }
+
+  async #subscribe(request: RequestOf<"session.subscribe">): Promise<undefined> {
+    const session = await this.#session(request.session_id);
+    const after = request.after_seq ?? 0;
+    const head = await session.page(after, 1);
+    this.#subscriptions.get(session.id)?.abort();
+    const controller = new AbortController();
+    this.#subscriptions.set(session.id, controller);
+    // The result goes out before any event of this subscription (wire 3.1).
+    this.#result(request.id, {
+      data: { session: shapeInfo(session.info), earliest_seq: head.earliestSeq, latest_seq: head.latestSeq },
+    });
+    void this.#pump(session, after, controller.signal);
+    return undefined;
+  }
+
+  async #pump(session: Session, after: number, signal: AbortSignal): Promise<void> {
+    try {
+      for await (const event of session.events({ afterSeq: after, signal })) {
+        if (signal.aborted || this.#closed) return;
+        const text = JSON.stringify({ type: "event", ...eventRecord(session.id, event) });
+        if (utf8Length(text) > MAX_MESSAGE_BYTES) {
+          // wire 3.3 says a single event never exceeds the budget; only unsplit runner payloads can. Skip it
+          // rather than break the channel; the viewer can still see its seq is missing.
+          this.#hub.logger.warn("event too large for one L3 message", { session_id: session.id, seq: event.seq });
+          continue;
+        }
+        this.#send(text, { sessionId: session.id, seq: event.seq, output: event.type === "output" });
+      }
+    } catch (error) {
+      this.#hub.logger.warn("subscription ended", { session_id: session.id, error: String(error) });
+    }
+  }
+
+  async #start(request: RequestOf<"session.start">): Promise<Session> {
+    const { type: _t, id: _i, runner, idempotency_key, ...rest } = request;
+    const options: Record<string, unknown> = Object.fromEntries(
+      Object.entries({ ...rest, idempotencyKey: idempotency_key }).filter(([, v]) => v !== undefined),
+    );
+    // biome-ignore lint/suspicious/noExplicitAny: the runner name is only known at runtime
+    return this.#hub.supervisor.start(runner as any, options as any);
+  }
+
+  async #approval(request: RequestOf<"approval.get">): Promise<ResultDataOf<"approval.get">> {
+    const record = await this.#hub.supervisor.approval(request.approval_id);
+    if (!record) {
+      throw new DaemonError("daemon.approval_not_found", `No approval ${request.approval_id}.`, {
+        details: { approval_id: request.approval_id },
+      });
+    }
+    const bytes = Buffer.from(canonicalAction(record.action), "utf8");
+    const offset = request.offset ?? 0;
+    if (offset > bytes.byteLength) {
+      throw new DaemonError("daemon.invalid_request", `offset is past the end (${bytes.byteLength} bytes).`, {
+        details: { total_bytes: bytes.byteLength },
+      });
+    }
+    const chunk = bytes.subarray(offset, offset + APPROVAL_CHUNK_BYTES);
+    return {
+      approval_id: request.approval_id,
+      action_digest: record.actionDigest,
+      total_bytes: bytes.byteLength,
+      offset,
+      chunk_b64: chunk.toString("base64url"),
+      more: offset + chunk.byteLength < bytes.byteLength,
+    };
+  }
+}
+
+const tooLarge = (what: string, id: string | number): DaemonError =>
+  new DaemonError("channel.message_too_large", `The ${what} ${id} does not fit in one L3 message.`, {
+    details: { [what === "event" ? "seq" : "session_id"]: id },
+  });

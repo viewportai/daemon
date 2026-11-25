@@ -1,0 +1,217 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { createIdentity, peerIdOf } from "../../src/channel/identity.js";
+import { webSocketPipe } from "../../src/channel/ws-pipe.js";
+import { memoryPairedDaemonStore } from "../../src/client/index.js";
+import { OfferStore, PeerStore } from "../../src/server/index.js";
+import { bearerMatches, loadOrCreateToken } from "../../src/server/token.js";
+import { FakeClock, SequentialIds } from "../../src/testing/index.js";
+import { cleanup, tempHome } from "./helpers.js";
+
+const homes: string[] = [];
+const home = async () => {
+  const dir = await tempHome();
+  homes.push(dir);
+  return dir;
+};
+afterEach(async () => {
+  for (const dir of homes.splice(0)) await cleanup(dir);
+});
+
+describe("OfferStore (wire 5.2)", () => {
+  const make = (dir?: string, clock = new FakeClock()) =>
+    new OfferStore({ clock, ids: new SequentialIds(), ...(dir ? { dir } : {}) });
+
+  test("defaults, limits, and a 32-byte secret", () => {
+    const store = make();
+    const offer = store.create();
+    expect(offer).toMatchObject({ offerId: expect.stringMatching(/^off_/), role: "controller" });
+    expect(offer.secret.byteLength).toBe(32);
+    expect(offer.expiresAt - offer.createdAt).toBe(600_000);
+    expect(() => store.create({ ttlMs: 29_999 })).toThrow(expect.objectContaining({ code: "daemon.invalid_request" }));
+    expect(() => store.create({ ttlMs: 3_600_001 })).toThrow(
+      expect.objectContaining({ code: "daemon.invalid_request" }),
+    );
+    expect(store.create({ role: "viewer", ttlMs: 30_000 }).role).toBe("viewer");
+    expect(() =>
+      new OfferStore({ clock: new FakeClock(), ids: new SequentialIds(), random: () => new Uint8Array(3) }).create(),
+    ).toThrow();
+  });
+
+  test("expired and unknown offers are invalid; get and psk change nothing", async () => {
+    const clock = new FakeClock();
+    const store = make(undefined, clock);
+    const offer = store.create({ ttlMs: 30_000 });
+    expect(await store.psk(offer.offerId)).toHaveLength(32);
+    expect(store.get(offer.offerId).offerId).toBe(offer.offerId);
+    expect(store.isUsed(offer.offerId)).toBe(false);
+    clock.advance(30_000);
+    expect(() => store.get(offer.offerId)).toThrow(expect.objectContaining({ code: "daemon.pair_offer_invalid" }));
+    expect(() => store.get("off_00000000000000000000000099")).toThrow(
+      expect.objectContaining({ code: "daemon.pair_offer_invalid" }),
+    );
+  });
+
+  test("redeem is a compare and set: exactly one of two racing redeems wins", async () => {
+    const store = make();
+    const offer = store.create();
+    const results = await Promise.allSettled([store.redeem(offer.offerId), store.redeem(offer.offerId)]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(store.isUsed(offer.offerId)).toBe(true);
+  });
+
+  test("the used state is durable: a restored offer cannot be redeemed after a restart", async () => {
+    const dir = await home();
+    const store = make(dir);
+    await store.open();
+    const offer = store.create();
+    await store.redeem(offer.offerId);
+    expect((await fs.stat(path.join(dir, "offers-used.json"))).mode & 0o777).toBe(0o600);
+
+    const restarted = make(dir);
+    await restarted.open();
+    restarted.restore(offer);
+    expect(() => restarted.get(offer.offerId)).toThrow(expect.objectContaining({ code: "daemon.pair_offer_invalid" }));
+    const fresh = restarted.create();
+    restarted.cancel(fresh.offerId);
+    expect(() => restarted.get(fresh.offerId)).toThrow();
+  });
+
+  test("a corrupt used-offer record is refused", async () => {
+    const dir = await home();
+    await fs.writeFile(path.join(dir, "offers-used.json"), '{"v":2}');
+    await expect(make(dir).open()).rejects.toMatchObject({ code: "daemon.store_corrupt" });
+  });
+});
+
+describe("PeerStore", () => {
+  test("add, touch, list, remove, persisted 0600 and reloaded", async () => {
+    const dir = await home();
+    const clock = new FakeClock();
+    const store = new PeerStore({ clock, dir });
+    await store.open();
+    const key = await createIdentity();
+    const added = await store.add({ publicKey: key.publicKey, role: "viewer", name: "phone" });
+    expect(added.peer_id).toBe(await peerIdOf(key.publicKey));
+    clock.advance(1000);
+    expect(await store.touch(added.peer_id)).toBe(true);
+    expect(await store.touch("vpp_aaaaaaaaaaaaaaaaaaaaaaaaaa")).toBe(false);
+    expect((await fs.stat(path.join(dir, "peers.json"))).mode & 0o777).toBe(0o600);
+
+    const reloaded = new PeerStore({ clock, dir });
+    await reloaded.open();
+    expect(reloaded.list()).toEqual([
+      {
+        peer_id: added.peer_id,
+        name: "phone",
+        role: "viewer",
+        paired_at: "2026-01-01T00:00:00.000Z",
+        last_seen_at: "2026-01-01T00:00:01.000Z",
+      },
+    ]);
+    expect(await reloaded.remove(added.peer_id)).toBe(true);
+    expect(await reloaded.remove(added.peer_id)).toBe(false);
+    expect(reloaded.get(added.peer_id)).toBeUndefined();
+  });
+
+  test("unsafe names are dropped; a record whose key does not match its id is refused", async () => {
+    const dir = await home();
+    const store = new PeerStore({ clock: new FakeClock(), dir });
+    const key = await createIdentity();
+    const added = await store.add({ publicKey: key.publicKey, role: "controller", name: "a‮b" });
+    expect(added.name).toBeUndefined();
+    const other = await createIdentity();
+    await fs.writeFile(
+      path.join(dir, "peers.json"),
+      JSON.stringify({ v: 1, peers: [{ ...added, public_key_b64: other.publicKeyB64 }] }),
+    );
+    await expect(new PeerStore({ clock: new FakeClock(), dir }).open()).rejects.toMatchObject({
+      code: "daemon.store_corrupt",
+    });
+    await fs.writeFile(path.join(dir, "peers.json"), "{}");
+    await expect(new PeerStore({ clock: new FakeClock(), dir }).open()).rejects.toMatchObject({
+      code: "daemon.store_corrupt",
+    });
+  });
+});
+
+describe("token", () => {
+  test("created 0600 once, reused, and refused when others can read it", async () => {
+    const dir = await home();
+    const file = path.join(dir, "token");
+    const token = await loadOrCreateToken(file);
+    expect(await loadOrCreateToken(file)).toBe(token);
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    expect(bearerMatches(`Bearer ${token}`, token)).toBe(true);
+    expect(bearerMatches(`Bearer ${token.slice(1)}`, token)).toBe(false);
+    expect(bearerMatches(undefined, token)).toBe(false);
+    await fs.chmod(file, 0o644);
+    await expect(loadOrCreateToken(file)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
+    await fs.chmod(file, 0o600);
+    await fs.writeFile(file, "short");
+    await expect(loadOrCreateToken(file)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
+  });
+});
+
+describe("webSocketPipe", () => {
+  class FakeSocket {
+    binaryType = "blob";
+    readyState = 1;
+    sent: Uint8Array[] = [];
+    closed: [number?, string?] | undefined;
+    listeners: Record<string, ((e: never) => void)[]> = {};
+    send(data: Uint8Array) {
+      this.sent.push(data);
+    }
+    close(code?: number, reason?: string) {
+      this.closed = [code, reason];
+    }
+    addEventListener(type: string, listener: (e: never) => void) {
+      this.listeners[type] = [...(this.listeners[type] ?? []), listener];
+    }
+    emit(type: string, event: unknown) {
+      for (const l of this.listeners[type] ?? []) l(event as never);
+    }
+  }
+
+  test("binary in, text closes, reasons are clipped and reported", async () => {
+    const socket = new FakeSocket();
+    const pipe = webSocketPipe(socket);
+    expect(socket.binaryType).toBe("arraybuffer");
+    socket.emit("message", { data: new Uint8Array([1, 2]).buffer });
+    socket.emit("message", { data: new Uint8Array([3]) });
+    expect(await pipe.receive()).toEqual(new Uint8Array([1, 2]));
+    expect(await pipe.receive()).toEqual(new Uint8Array([3]));
+    pipe.send(new Uint8Array([9]));
+    expect(socket.sent).toHaveLength(1);
+    socket.emit("message", { data: "text" });
+    expect(pipe.closed).toBe(true);
+    expect(socket.closed).toEqual([4100, "channel.protocol_error"]);
+    expect(await pipe.receive()).toBeUndefined();
+
+    const other = new FakeSocket();
+    const second = webSocketPipe(other);
+    const waiting = second.receive();
+    other.emit("close", { code: 4100, reason: "daemon.peer_unknown" });
+    expect(await waiting).toBeUndefined();
+    expect(second.closeReason).toMatchObject({ code: "daemon.peer_unknown" });
+
+    const third = new FakeSocket();
+    webSocketPipe(third).close({ code: "é".repeat(100), message: "" });
+    expect(new TextEncoder().encode(third.closed![1]).byteLength).toBeLessThanOrEqual(123);
+    const fourth = new FakeSocket();
+    const p4 = webSocketPipe(fourth);
+    fourth.emit("error", {});
+    expect(p4.closed).toBe(true);
+  });
+});
+
+test("memoryPairedDaemonStore", async () => {
+  const store = memoryPairedDaemonStore([{ daemon_id: "vpd_a", public_key_b64: "k", role: "viewer" }]);
+  expect(await store.list()).toHaveLength(1);
+  await store.set({ daemon_id: "vpd_b", public_key_b64: "k", role: "controller" });
+  await store.delete("vpd_a");
+  expect((await store.list()).map((r) => r.daemon_id)).toEqual(["vpd_b"]);
+  expect(await store.get("vpd_a")).toBeUndefined();
+});

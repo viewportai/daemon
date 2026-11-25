@@ -7,7 +7,7 @@ import { DaemonError, toErrorShape } from "./errors.js";
 import { loadOrCreateIdentityFile } from "./identity-file.js";
 import { type IdGenerator, ulidIds } from "./ids.js";
 import { type Logger, silentLogger } from "./logger.js";
-import { type Status, Tenant } from "./protocol/common.js";
+import { type Action, type Status, Tenant } from "./protocol/common.js";
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_LIST_LIMIT,
@@ -61,6 +61,8 @@ export interface SupervisorOptions {
 export type StartOptions<R extends keyof RunnerOptions> = RunnerOptions[R] & CommonStartOptions;
 
 export interface Supervisor {
+  /** The home directory given in the options, if any. `serve()` keeps the local socket, token and peers there. */
+  readonly home: string | undefined;
   /** The daemon's static identity (from `home`, or ephemeral). */
   identity(): Promise<Identity>;
   start<R extends keyof RunnerOptions>(runner: R, options: StartOptions<R>): Promise<Session>;
@@ -85,8 +87,20 @@ export interface Supervisor {
       actionDigest?: string;
     },
   ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }>;
+  /**
+   * An approval's session and full action (`approval.get`): open approvals, and resolved ones whose session is
+   * still stored. `undefined` when unknown.
+   */
+  approval(approvalId: string): Promise<ApprovalRecord | undefined>;
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
+}
+
+/** What `Supervisor.approval` finds: the full action as the runner asked for it. */
+export interface ApprovalRecord {
+  sessionId: string;
+  action: Action;
+  actionDigest: string;
 }
 
 /** `sessions.list` filters (wire 3.3). */
@@ -155,8 +169,52 @@ class SupervisorImpl implements Supervisor, SessionControl {
       : createIdentity();
   }
 
+  get home(): string | undefined {
+    return this.options.home;
+  }
+
   identity(): Promise<Identity> {
     return this.#ready;
+  }
+
+  async approval(approvalId: string): Promise<ApprovalRecord | undefined> {
+    await this.#ready;
+    const known = this.#broker.lookup(approvalId);
+    if (known?.action && known.actionDigest) {
+      return { sessionId: known.sessionId, action: known.action, actionDigest: known.actionDigest };
+    }
+    // Resolved (or from before a restart): the full action is in the stored approval_requested event.
+    const candidates = known ? [known.sessionId] : await this.#allSessionIds();
+    for (const sessionId of candidates) {
+      const found = await this.#findRequest(sessionId, approvalId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  async #allSessionIds(): Promise<string[]> {
+    const ids: string[] = [];
+    for (let before: string | undefined; ; ) {
+      const page = await this.#store.listSessions({ limit: MAX_LIST_LIMIT, ...(before ? { before } : {}) });
+      ids.push(...page.map((s) => s.id));
+      if (page.length < MAX_LIST_LIMIT) return ids;
+      before = page.at(-1)!.id;
+    }
+  }
+
+  async #findRequest(sessionId: string, approvalId: string): Promise<ApprovalRecord | undefined> {
+    if (!(await this.#store.getSession(sessionId))) return undefined;
+    for (let after = 0; ; ) {
+      const page = await this.#store.readEvents(sessionId, { afterSeq: after, limit: 5_000 });
+      for (const event of page.events) {
+        if (event.type === "approval_requested" && event.approval_id === approvalId) {
+          return { sessionId, action: event.action, actionDigest: event.action_digest };
+        }
+      }
+      const last = page.events.at(-1);
+      if (!last || page.events.length < 5_000) return undefined;
+      after = last.seq;
+    }
   }
 
   async runners(): Promise<RunnerInfo[]> {

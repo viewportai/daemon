@@ -1,0 +1,106 @@
+import type { ErrorShape } from "../protocol/common.js";
+import type { FramePipe } from "./pipe.js";
+
+/**
+ * The part of the WHATWG `WebSocket` a direct channel needs. Browsers, Node's global `WebSocket` and the `ws`
+ * package all fit, so this file stays browser-safe.
+ */
+export interface WebSocketLike {
+  binaryType: string;
+  readonly readyState: number;
+  send(data: Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+  addEventListener(type: "close", listener: (event: { code: number; reason: string }) => void): void;
+  addEventListener(type: "error", listener: (event: unknown) => void): void;
+}
+
+/** wire 6.4: a deliberate channel close by the daemon; the reason text carries the `daemon.*` code. */
+export const CHANNEL_CLOSE_CODE = 4100;
+const OPEN = 1;
+/** WebSocket close reasons are at most 123 bytes of UTF-8. */
+const MAX_REASON_BYTES = 123;
+
+const clip = (reason: string): string => {
+  const bytes = new TextEncoder().encode(reason);
+  if (bytes.byteLength <= MAX_REASON_BYTES) return reason;
+  return new TextDecoder().decode(bytes.subarray(0, MAX_REASON_BYTES)).replace(/�$/, "");
+};
+
+const toBytes = (data: unknown): Uint8Array | undefined => {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  return undefined;
+};
+
+/**
+ * One channel message per binary WebSocket message (wire 4.1). A text message is a protocol violation and closes
+ * the pipe. `close(reason)` closes with 4100 and the code as the reason text; the other side's close reason comes
+ * back as `closeReason` (advisory, wire 4.1).
+ */
+export function webSocketPipe(socket: WebSocketLike): FramePipe {
+  socket.binaryType = "arraybuffer";
+  const inbox: Uint8Array[] = [];
+  let waiter: ((value: Uint8Array | undefined) => void) | undefined;
+  let closed = false;
+  let closeReason: ErrorShape | undefined;
+
+  const finish = (reason?: ErrorShape) => {
+    if (closed) return;
+    closed = true;
+    closeReason ??= reason;
+    const w = waiter;
+    waiter = undefined;
+    w?.(undefined);
+  };
+
+  const pipe: FramePipe = {
+    get closed() {
+      return closed;
+    },
+    get closeReason() {
+      return closeReason;
+    },
+    send(message) {
+      if (closed || socket.readyState !== OPEN) return;
+      socket.send(message);
+    },
+    receive() {
+      const next = inbox.shift();
+      if (next) return Promise.resolve(next);
+      if (closed) return Promise.resolve(undefined);
+      return new Promise((resolve) => {
+        waiter = resolve;
+      });
+    },
+    close(reason) {
+      if (closed) return;
+      try {
+        if (reason) socket.close(CHANNEL_CLOSE_CODE, clip(reason.code));
+        else socket.close(1000);
+      } catch {
+        // already closing
+      }
+      finish(reason);
+    },
+  };
+
+  socket.addEventListener("message", (event) => {
+    if (closed) return;
+    const bytes = toBytes(event.data);
+    if (!bytes) {
+      pipe.close({ code: "channel.protocol_error", message: "Text frames are not channel messages." });
+      return;
+    }
+    const w = waiter;
+    if (w) {
+      waiter = undefined;
+      w(bytes);
+    } else inbox.push(bytes);
+  });
+  socket.addEventListener("close", (event) => {
+    finish(event.reason ? { code: event.reason, message: `Closed by the other side (${event.code}).` } : undefined);
+  });
+  socket.addEventListener("error", () => finish());
+  return pipe;
+}

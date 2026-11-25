@@ -4,6 +4,7 @@ import { type Action, isTerminalStatus, type Status } from "./protocol/common.js
 import type { MessageEvent, SessionEvent } from "./protocol/events.js";
 import type { SessionInfo } from "./protocol/info.js";
 import type { SessionCore } from "./session-core.js";
+import type { EventPage } from "./store/types.js";
 import { AsyncQueue } from "./util/queue.js";
 
 const PAGE = 500;
@@ -60,6 +61,11 @@ export class Session implements AsyncIterable<SessionEvent> {
   /** The latest persisted SessionInfo. */
   get info(): SessionInfo {
     return this.#core.info;
+  }
+
+  /** One page of stored events with `seq > afterSeq` (wire 3.3 `session.events`). */
+  page(afterSeq: number, limit: number): Promise<EventPage> {
+    return this.#core.readEvents(afterSeq, limit);
   }
 
   [Symbol.asyncIterator](): AsyncIterator<SessionEvent> {

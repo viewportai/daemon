@@ -409,12 +409,18 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
 - [ ] Runners: codex, gemini-cli (inputs in `legacy/src/adapters`)
 - [x] Wire contract v1 closed with Console requests W1-W12 (3.3): schemas, broker digest/actor/retry, tenant, list filters
-- [ ] Server: `serve()` local socket on `~/.viewport/daemon/daemon.sock` (token, Origin rejection) + direct channel on `acceptChannel`; pairing offers and peer store;
-  byte budgets and `more`, `approval.get` chunks, args truncation, `peer.leave`, W10 role rule, `local_pairing`, `pair --confirm`
+- [x] Server: `serve()` local socket on `<home>/daemon.sock` (`/v1/ws`, token 0600, Origin rejected, stale socket
+  replaced, never a non-socket) + direct channel (`/v1/connect`, `acceptChannel`, `/v1/health`); offer store (single
+  use by compare and set in `established`, durable used record) and peer store (`peers.json` 0600); L3 router with the
+  3.2 role table, `local_approvals`, `local_pairing`; byte budgets and `more`, `approval.get` chunks, args truncation,
+  `peer.leave`, `peers.revoke`, `session.updated`, `pair.offer` probes (3 s), `pair --confirm` hook (120 s)
 - [ ] Child isolation (W9): `sandbox-exec` / `bwrap` wrappers for every runner spawn (key-store read deny incl. browser
   profiles, write allowlist, `--unshare-pid`, realpath), fail closed, `hello.child_isolation`
-- [ ] Client: `parsePairLink`, `fingerprint` from `./client`, `./trajectory` subpath, connection-state hook, explicit identity and store
-- [ ] Relay client (`connectRelay`), in-process relay stand-in for tests, viewer client (`connect`, `pair`, RemoteSession), `pairedViewer()`
+- [x] Client: `parsePairLink`, `fingerprint` from `./client`, `pair()` / `connect()` over direct with explicit
+  identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
+  seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)
+- [ ] `./trajectory` subpath (C3)
+- [ ] Relay client (`connectRelay`), relay `ViewerTransport`, in-process relay stand-in for tests, client auto-reconnect, `pairedViewer()`
 - [ ] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
 - [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)

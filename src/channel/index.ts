@@ -24,3 +24,4 @@ export {
 } from "./noise.js";
 export * from "./pipe.js";
 export * from "./secure-channel.js";
+export * from "./ws-pipe.js";

@@ -114,7 +114,7 @@ export class ApprovalBroker {
   /** Decisions already taken, for `daemon.approval_already_resolved` details. */
   readonly #resolved = new Map<
     string,
-    { decision: Decision; resolved_by: ResolvedBy; answerKey: string; result: ApprovalOutcome }
+    { decision: Decision; resolved_by: ResolvedBy; answerKey: string; result: ApprovalOutcome; sessionId: string }
   >();
 
   constructor(options: ApprovalBrokerOptions) {
@@ -131,6 +131,20 @@ export class ApprovalBroker {
 
   sessionOf(approvalId: string): string | undefined {
     return this.#pending.get(approvalId)?.sessionId;
+  }
+
+  /** The session of an open or remembered resolved approval, and the full action when it is still open. */
+  lookup(approvalId: string): { sessionId: string; action?: Action; actionDigest?: string } | undefined {
+    const pending = this.#pending.get(approvalId);
+    if (pending) {
+      return {
+        sessionId: pending.sessionId,
+        action: structuredClone(pending.info.action),
+        actionDigest: pending.info.action_digest,
+      };
+    }
+    const resolved = this.#resolved.get(approvalId);
+    return resolved ? { sessionId: resolved.sessionId } : undefined;
   }
 
   async request(
@@ -309,6 +323,7 @@ export class ApprovalBroker {
       resolved_by: outcome.resolvedBy,
       answerKey: key,
       result: structuredClone(outcome),
+      sessionId,
     });
     this.#o.emit(sessionId, {
       type: "approval_resolved",
