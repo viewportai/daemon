@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { type AcceptHooks, acceptChannel } from "../channel/handshake.js";
-import { daemonIdOf } from "../channel/identity.js";
+import { daemonIdOf, type Identity } from "../channel/identity.js";
 import { DEFAULT_CONSOLE_PAIR_URL, encodePairLink } from "../channel/link.js";
 import type { FramePipe } from "../channel/pipe.js";
 import type { SecureChannel } from "../channel/secure-channel.js";
@@ -63,7 +63,10 @@ export interface ServeOptions {
   relayToken?: string;
   /** `pair --confirm` (wire 5.3). Without it, pairing does not ask. */
   confirmPair?: ConfirmPair;
-  /** Target probes for `pair.offer` (wire 5.2, 3 s). Default: direct opens a WebSocket; relay is unreachable until `connectRelay` exists. */
+  /**
+   * Target probes for `pair.offer` (wire 5.2, 3 s). Default: direct opens a WebSocket; a relay is reachable when a
+   * `connectRelay` link to that URL is registered (relay reachable and hub admitted).
+   */
   probe?: {
     direct?(url: string, signal: AbortSignal): Promise<boolean>;
     relay?(url: string, signal: AbortSignal): Promise<boolean>;
@@ -75,6 +78,15 @@ export interface ServeOptions {
   clock?: Clock;
   ids?: IdGenerator;
   logger?: Logger;
+}
+
+/** A relay this daemon is registered on, as `pair.offer` sees it. */
+export interface RelayTarget {
+  /** Base URL, e.g. `wss://relay.example`: `r` in links. */
+  url: string;
+  registered(): boolean;
+  /** `t` in links. */
+  viewerToken?: string;
 }
 
 export interface PairOffer {
@@ -91,6 +103,13 @@ export interface DaemonServer {
   /** The local socket path, when it is on. */
   readonly socketPath: string | undefined;
   readonly daemon: DaemonInfo;
+  /** The daemon's static identity (the supervisor's). */
+  identity(): Promise<Identity>;
+  /**
+   * Make a relay link known to `pair.offer` (used by `connectRelay`): its URL becomes the default relay target and
+   * is probed by whether the link is registered (wire 5.2). Returns a detach function.
+   */
+  attachRelay(relay: RelayTarget): () => void;
   /** A pairing offer, exactly as `pair.offer` creates one (targets probed). */
   pair(options?: {
     role?: PeerRole;
@@ -165,6 +184,7 @@ class Server implements DaemonServer {
   readonly #watch = new AbortController();
   readonly #http: http.Server[] = [];
   readonly #sockets = new Set<{ terminate(): void }>();
+  readonly #relays = new Set<RelayTarget>();
   #offers!: OfferStore;
   #peers!: PeerStore;
   #hub!: Hub;
@@ -185,6 +205,21 @@ class Server implements DaemonServer {
 
   get daemon(): DaemonInfo {
     return this.#daemon;
+  }
+
+  identity(): Promise<Identity> {
+    return this.#supervisor.identity();
+  }
+
+  attachRelay(relay: RelayTarget): () => void {
+    this.#relays.add(relay);
+    return () => this.#relays.delete(relay);
+  }
+
+  #relayFor(url: string): RelayTarget | undefined {
+    const base = url.replace(/\/+$/, "");
+    for (const relay of this.#relays) if (relay.url === base) return relay;
+    return undefined;
   }
 
   async start(): Promise<void> {
@@ -340,7 +375,9 @@ class Server implements DaemonServer {
       );
     }
     const directUrl = options.directUrl ?? this.directUrl;
-    const targets = { relay: options.relayUrl, direct: directUrl };
+    const defaultRelay =
+      options.relayUrl === undefined ? [...this.#relays].find((r) => r.registered())?.url : undefined;
+    const targets = { relay: options.relayUrl ?? defaultRelay, direct: directUrl };
     for (const url of [targets.relay, targets.direct]) {
       if (url !== undefined && (!WS_TARGET.test(url) || hasUserinfo(url))) {
         throw new DaemonError("daemon.invalid_request", "Targets are ws:// or wss:// URLs without credentials.");
@@ -356,7 +393,9 @@ class Server implements DaemonServer {
     const probe = async (kind: "relay" | "direct", url: string | undefined): Promise<string | undefined> => {
       if (url === undefined) return undefined;
       const fn =
-        kind === "direct" ? (this.#o.probe?.direct ?? probeWebSocket) : (this.#o.probe?.relay ?? (async () => false));
+        kind === "direct"
+          ? (this.#o.probe?.direct ?? probeWebSocket)
+          : (this.#o.probe?.relay ?? (async (u: string) => this.#relayFor(u)?.registered() === true));
       const ok = await Promise.race([
         fn(url, signal).catch(() => false),
         new Promise<false>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true })),
@@ -382,7 +421,9 @@ class Server implements DaemonServer {
           offerId: offer.offerId,
           secret: offer.secret,
           ...(relayUrl ? { relayUrl } : {}),
-          ...(relayUrl && this.#o.relayToken ? { relayToken: this.#o.relayToken } : {}),
+          ...(relayUrl && (this.#o.relayToken ?? this.#relayFor(relayUrl)?.viewerToken)
+            ? { relayToken: (this.#o.relayToken ?? this.#relayFor(relayUrl)?.viewerToken)! }
+            : {}),
           ...(reachableDirect ? { directUrl: reachableDirect } : {}),
           name,
         },

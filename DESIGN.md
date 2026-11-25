@@ -260,6 +260,12 @@ Built-ins:
   `session.lagged.resume_from_seq` is the newest seq the connection was handed plus 1; revocation and `peer.leave`
   close with `bye` `daemon.peer_unknown`; direct channels close with WebSocket code 4100 and the code as reason.
 
+- Relay (Nov 25): `r` in links and `connectRelay({ url })` are the relay's base URL (`wss://relay.example`); daemons
+  dial `<r>/v1/daemon`, viewers `<r>/v1/viewer?hub=`. `t` defaults to the daemon's relay token (`viewerToken`
+  overrides). A `pair.offer` without targets uses the direct endpoint and every registered relay link. The first
+  registration decides `connectRelay()`; later failures only reschedule. Viewers do not reuse a relay socket after
+  `hub_offline`: the channel ends (`offline`, not `refused`) and the caller connects again.
+
 ### 3.3 Console wire requests (Console DESIGN 15.1 and 15.2), decided Nov 25
 
 | # | Decision | Notes |
@@ -301,6 +307,10 @@ Security review of the contract (Nov 25, second reviewer) changed it before clos
   message's commit (M1), pair mode requires the `established` hook, JCS rejects lone surrogates and non-plain
   objects (L3), and `identity.json` creation falls back to an exclusive create without hard links and checks
   owner and file type (L6).
+
+Contract amendment (coordinator, Nov 25): large `message` and `tool_call` events are truncated to fit 48 KiB
+(wire 3.7 "Large events") instead of being dropped, because dropping events is worse than truncating them.
+Planned for v1.1: a chunked full fetch for truncated event fields, like `approval.get`.
 
 Also from FOUNDATIONS 2.3 and the owner: retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by
 the same caller with the winning decision returns the original result; daemon restarts fail running sessions with
@@ -429,7 +439,12 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)
 - [ ] `./trajectory` subpath (C3)
-- [ ] Relay client (`connectRelay`), relay `ViewerTransport`, in-process relay stand-in for tests, client auto-reconnect, `pairedViewer()`
+- [x] Relay client: `connectRelay(server | supervisor, { url, token })` (register with the origin-bound proof, conns
+  multiplexed into `acceptChannel`, reconnect with backoff and jitter, `retry_after_ms` honoured, 4001/4003/4010
+  final), relay targets in `pair.offer` probed by a registered link, relay `ViewerTransport` (waits for `hub_online`,
+  `hub_offline` ends the channel, refusals advisory), `createTestRelay()` stand-in in `./testing`, opt-in test
+  against `../relay/dist`
+- [ ] Client auto-reconnect (RemoteSession resume across channels), `pairedViewer()`
 - [x] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
 - [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)

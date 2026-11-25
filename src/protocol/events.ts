@@ -40,6 +40,15 @@ export const OutputEventInit = z
 
 export const MessageRole = z.enum(["user", "assistant", "system"]);
 
+/**
+ * wire 3.7 "Large events": fields the daemon shortened so the encoded event fits in 48 KiB, each with the digest
+ * (`sha256:` over the JCS of the original field value) so a viewer can show it and later verify a full fetch.
+ */
+const TruncationFields = {
+  truncated: z.literal(true).optional(),
+  truncated_digests: z.partialRecord(z.enum(["content", "args", "result"]), ActionDigest).optional(),
+};
+
 export const MessageEventInit = z.object({
   type: z.literal("message"),
   message_id: MessageId,
@@ -47,6 +56,7 @@ export const MessageEventInit = z.object({
   content: z.string(),
   /** A delta. The final message with the same `message_id` carries the full content. */
   partial: z.literal(true).optional(),
+  ...TruncationFields,
 });
 
 export const ErrorInfo = z.object({ type: z.string(), message: z.string() });
@@ -60,6 +70,7 @@ export const ToolCallEventInit = z.object({
   status: z.enum(["started", "completed", "failed"]),
   result: z.unknown().optional(),
   error: ErrorInfo.optional(),
+  ...TruncationFields,
 });
 
 export const Usage = z.object({

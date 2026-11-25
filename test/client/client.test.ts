@@ -108,8 +108,8 @@ describe("RemoteSession verbs", () => {
 describe("connect and pair failures", () => {
   test("no transport, unknown daemon, tampered record, unreachable target", async () => {
     const record = (await v.store.get(server.daemon.id))!;
-    const { direct_url: _d, ...relayOnly } = { ...record, relay_url: "wss://relay.example/v1/viewer" };
-    await expect(connect(relayOnly, { identity: v.identity, store: v.store })).rejects.toMatchObject({
+    const { direct_url: _d, ...noTarget } = record;
+    await expect(connect(noTarget, { identity: v.identity, store: v.store })).rejects.toMatchObject({
       code: "channel.protocol_error",
     });
     await expect(connect("vpd_nope", { identity: v.identity, store: v.store })).rejects.toMatchObject({

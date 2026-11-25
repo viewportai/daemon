@@ -20,6 +20,7 @@ export {
   waitForInput,
 } from "./fake-runner.js";
 export { SequentialIds } from "./ids.js";
+export { createTestRelay, type TestRelay, type TestRelayOptions } from "./relay.js";
 export { createTestSupervisor, type TestSupervisor } from "./supervisor.js";
 
 /** An identity, optionally from a fixed 32-byte private key (tests only; accepted review 20). */

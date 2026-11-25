@@ -113,6 +113,25 @@
             "partial": {
               "type": "boolean",
               "const": true
+            },
+            "truncated": {
+              "type": "boolean",
+              "const": true
+            },
+            "truncated_digests": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "enum": [
+                  "content",
+                  "args",
+                  "result"
+                ]
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
             }
           },
           "required": [
@@ -167,6 +186,25 @@
                 "type",
                 "message"
               ]
+            },
+            "truncated": {
+              "type": "boolean",
+              "const": true
+            },
+            "truncated_digests": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "enum": [
+                  "content",
+                  "args",
+                  "result"
+                ]
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
             }
           },
           "required": [

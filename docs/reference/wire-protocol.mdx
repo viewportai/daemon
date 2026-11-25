@@ -122,7 +122,7 @@ Byte budgets: every result fits in one L3 message (60 KiB). `sessions.list` and 
 than `limit` when the next item would not fit, and set `more: true` whenever items remain after the last one
 returned (`more: false` means the page reached the end). Page on with `before` (the last session's id) or
 `after_seq` (the last event's seq). A single event never exceeds the budget: output events are split (section 2)
-and approval actions are truncated (3.8).
+approval actions are truncated (3.8), and large `message` and `tool_call` events are truncated (3.7).
 
 `pair.offer` probes every target it is given (section 5.2), from the local socket as from the CLI, with the same
 3 second budget, a loopback `direct_url` included.
@@ -242,6 +242,15 @@ session's events convert to a trajectory without renaming.
 | `approval_resolved` | `approval_id`, `decision: "allow" \| "deny"`, `resolved_by`, `reason?`, `actor?` | `resolved_by`: `peer:<peer_id>`, `local`, `handler`, `timeout`, `session_ended`. `actor` echoes the responder's claim |
 | `exit` | `exit_code: number \| null`, `signal: string \| null` | Last event before the terminal `status` |
 | `error` | `error: { code, message, details? }` | Runner errors. The session may continue |
+
+Large events: an `event` push for a `message` or `tool_call` whose encoding exceeds 48 KiB is shortened, field by
+field in a fixed order (`message`: `content`; `tool_call`: `result`, then `args`), until it fits. A string field
+keeps its longest code-point prefix that fits; `args` becomes `{}` and a non-string `result` becomes `null`. The
+event then carries `truncated: true` and `truncated_digests: { <field>: "sha256:..." }`, the digest of the JCS
+(RFC 8785) encoding of the original field value (the `action_digest` form, 3.8). The rule is deterministic, so the
+live push and `session.events` deliver identical events. Viewers show the field as truncated with its digest. A
+chunked fetch of the full field is planned for v1.1; until then the full value exists only in the daemon's store.
+`output` events are split instead (section 2), and approval args are handled in 3.8.
 
 ### 3.8 Approvals
 

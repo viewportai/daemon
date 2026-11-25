@@ -19,6 +19,12 @@ export function relayOrigin(relayUrl: string): string {
   if (url.protocol !== "wss:" && url.protocol !== "ws:") {
     throw new DaemonError("daemon.invalid_request", "Relay URL must be ws:// or wss://.");
   }
+  if (url.hostname.endsWith(".")) {
+    throw new DaemonError("daemon.invalid_request", "Relay URL host must not end with a dot (wire 6.1).");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new DaemonError("daemon.invalid_request", "Relay URL must not carry credentials.");
+  }
   return `${url.protocol}//${url.host}`;
 }
 

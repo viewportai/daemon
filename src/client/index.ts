@@ -21,4 +21,13 @@ export {
   type RequestFields,
 } from "./client.js";
 export { memoryPairedDaemonStore, type PairedDaemon, type PairedDaemonStore } from "./store.js";
-export { defaultTransports, directTransport, type TransportFactory, type ViewerTransport } from "./transport.js";
+export {
+  defaultTransports,
+  directTransport,
+  RELAY_SUBPROTOCOL,
+  type RelayTransportOptions,
+  relayTransport,
+  type TransportFactory,
+  type ViewerTransport,
+  type WebSocketCtor,
+} from "./transport.js";

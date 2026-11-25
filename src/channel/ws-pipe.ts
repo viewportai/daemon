@@ -38,7 +38,17 @@ const toBytes = (data: unknown): Uint8Array | undefined => {
  * the pipe. `close(reason)` closes with 4100 and the code as the reason text; the other side's close reason comes
  * back as `closeReason` (advisory, wire 4.1).
  */
-export function webSocketPipe(socket: WebSocketLike): FramePipe {
+export interface WebSocketPipeOptions {
+  /**
+   * Text messages. Without this, a text message is a protocol violation (a direct channel). Return a reason to end
+   * the pipe (a relay `hub_offline`), or undefined to ignore the message.
+   */
+  text?(text: string): ErrorShape | undefined;
+  /** The close code `close(reason)` uses. Default 4100 (a daemon closing a direct channel); viewers use 1000. */
+  closeCode?: number;
+}
+
+export function webSocketPipe(socket: WebSocketLike, options: WebSocketPipeOptions = {}): FramePipe {
   socket.binaryType = "arraybuffer";
   const inbox: Uint8Array[] = [];
   let waiter: ((value: Uint8Array | undefined) => void) | undefined;
@@ -76,7 +86,7 @@ export function webSocketPipe(socket: WebSocketLike): FramePipe {
     close(reason) {
       if (closed) return;
       try {
-        if (reason) socket.close(CHANNEL_CLOSE_CODE, clip(reason.code));
+        if (reason) socket.close(options.closeCode ?? CHANNEL_CLOSE_CODE, clip(reason.code));
         else socket.close(1000);
       } catch {
         // already closing
@@ -89,6 +99,11 @@ export function webSocketPipe(socket: WebSocketLike): FramePipe {
     if (closed) return;
     const bytes = toBytes(event.data);
     if (!bytes) {
+      if (options.text && typeof event.data === "string") {
+        const end = options.text(event.data);
+        if (end) pipe.close(end);
+        return;
+      }
       pipe.close({ code: "channel.protocol_error", message: "Text frames are not channel messages." });
       return;
     }

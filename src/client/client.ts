@@ -37,7 +37,7 @@ export interface ClientOptions {
   /** Aborts this attempt (C4). */
   signal?: AbortSignal;
   onState?: (state: ConnectionState) => void;
-  /** Which transports to try. Default: direct only (relay is not built yet). */
+  /** Which transports to try. Default: direct when the record has `direct_url`, then relay when it has `relay_url`. */
   transports?: TransportFactory;
 }
 
@@ -146,7 +146,7 @@ export class DaemonClient {
     for (const waiter of this.#pending.values()) waiter.reject(error);
     this.#pending.clear();
     this.#onState?.(
-      reason && reason.code !== "daemon.shutting_down"
+      reason && reason.code !== "daemon.shutting_down" && reason.code !== "relay.hub_offline"
         ? { status: "refused", code: reason.code, message: reason.message }
         : { status: "offline", ...(reason ? { error: reason } : {}) },
     );
@@ -403,7 +403,7 @@ async function attempt(
   const { signal, onState } = options;
   const transports: ViewerTransport[] = (options.transports ?? defaultTransports)(record);
   if (transports.length === 0) {
-    throw new DaemonError("channel.protocol_error", "No transport can reach this daemon (relay is not built yet).", {
+    throw new DaemonError("channel.protocol_error", "This daemon record has no direct_url or relay_url.", {
       details: { daemon_id: record.daemon_id },
     });
   }

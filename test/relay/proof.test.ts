@@ -49,6 +49,8 @@ describe("relay registration proof (wire 6.1)", () => {
     expect(relayOrigin("ws://127.0.0.1:7072/v1/daemon")).toBe("ws://127.0.0.1:7072");
     expect(() => relayOrigin("https://relay.example")).toThrow();
     expect(() => relayOrigin("not a url")).toThrow();
+    expect(() => relayOrigin("wss://relay.example./v1/daemon")).toThrow();
+    expect(() => relayOrigin("wss://u:p@relay.example")).toThrow();
   });
 
   test("nonce must be 32 bytes", async () => {
@@ -57,5 +59,25 @@ describe("relay registration proof (wire 6.1)", () => {
     await expect(
       relayRegisterProof({ daemon, relayKey, nonce: new Uint8Array(16), relayUrl: "wss://r.example" }),
     ).rejects.toMatchObject({ code: "daemon.invalid_request" });
+  });
+});
+
+describe("shared vector with @viewportai/relay (relay DESIGN 6)", () => {
+  test("RFC 7748 keys, nonce 00..1f, Relay.Example:443", async () => {
+    const { identityFromPrivateKey } = await import("../../src/channel/identity.js");
+    const { fromHex, toHex } = await import("../../src/channel/bytes.js");
+    const daemon = await identityFromPrivateKey(
+      fromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+    );
+    expect(toHex(daemon.publicKey)).toBe("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    const proof = await relayRegisterProof({
+      daemon,
+      relayKey: fromHex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+      nonce: Uint8Array.from({ length: 32 }, (_, i) => i),
+      relayUrl: "wss://Relay.Example:443/v1/daemon",
+    });
+    expect(toHex(proof)).toBe("d36b397ce02fefc99d02e5150d2576c7c5b89fc47fa2a93379f98b86134e267f");
+    const { daemonIdOf } = await import("../../src/channel/identity.js");
+    expect(await daemonIdOf(daemon.publicKey)).toBe("vpd_gagjzfqdxevewopnhfml7esacf");
   });
 });
