@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "preamble": {
+      "$ref": "#/$defs/Preamble"
+    },
+    "client_handshake": {
+      "$ref": "#/$defs/ClientHandshakePayload"
+    },
+    "daemon_handshake": {
+      "$ref": "#/$defs/DaemonHandshakePayload"
+    },
+    "reject": {
+      "$ref": "#/$defs/Reject"
+    }
+  },
+  "required": [
+    "preamble",
+    "client_handshake",
+    "daemon_handshake",
+    "reject"
+  ],
+  "$defs": {
+    "Preamble": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "number",
+              "const": 1
+            },
+            "mode": {
+              "type": "string",
+              "const": "session"
+            }
+          },
+          "required": [
+            "v",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "number",
+              "const": 1
+            },
+            "mode": {
+              "type": "string",
+              "const": "pair"
+            },
+            "offer_id": {
+              "type": "string",
+              "pattern": "^off_[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          },
+          "required": [
+            "v",
+            "mode",
+            "offer_id"
+          ]
+        }
+      ]
+    },
+    "ClientHandshakePayload": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/ClientInfo"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "client"
+      ]
+    },
+    "ClientInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "DaemonHandshakePayload": {
+      "type": "object",
+      "properties": {
+        "daemon": {
+          "$ref": "#/$defs/DaemonInfo"
+        },
+        "role": {
+          "$ref": "#/$defs/Role"
+        },
+        "peer_id": {
+          "type": "string",
+          "pattern": "^vpp_[a-z2-7]{26}$"
+        }
+      },
+      "required": [
+        "daemon",
+        "role",
+        "peer_id"
+      ]
+    },
+    "DaemonInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^vpd_[a-z2-7]{26}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "version"
+      ]
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "viewer",
+        "controller",
+        "owner"
+      ]
+    },
+    "Reject": {
+      "$ref": "#/$defs/ErrorShape"
+    },
+    "ErrorShape": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    }
+  },
+  "$id": "https://getviewport.com/schemas/daemon/channel/v1.json",
+  "title": "viewport.daemon/v1 channel payloads"
+}

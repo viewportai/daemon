@@ -1,0 +1,158 @@
+import { z } from "zod";
+import {
+  Action,
+  ApprovalId,
+  Base64Url,
+  Decision,
+  ErrorShape,
+  MessageId,
+  ResolvedBy,
+  Seq,
+  SessionId,
+  Status,
+  Timestamp,
+} from "./common.js";
+
+/** wire 3.7. Every event body has `type`. Field names follow trajectory v1 where they overlap. */
+
+export const StatusEventInit = z.object({
+  type: z.literal("status"),
+  status: Status,
+  /** `null` only on the first status of a session. */
+  previous: Status.nullable(),
+});
+
+export const OutputStream = z.enum(["pty", "stdout", "stderr"]);
+export type OutputStream = z.infer<typeof OutputStream>;
+
+export const OutputEventInit = z
+  .object({
+    type: z.literal("output"),
+    stream: OutputStream,
+    data: z.string().optional(),
+    data_b64: Base64Url.optional(),
+  })
+  .refine((e) => (e.data === undefined) !== (e.data_b64 === undefined), {
+    message: "exactly one of data, data_b64",
+  });
+
+export const MessageRole = z.enum(["user", "assistant", "system"]);
+
+export const MessageEventInit = z.object({
+  type: z.literal("message"),
+  message_id: MessageId,
+  role: MessageRole,
+  content: z.string(),
+  /** A delta. The final message with the same `message_id` carries the full content. */
+  partial: z.literal(true).optional(),
+});
+
+export const ErrorInfo = z.object({ type: z.string(), message: z.string() });
+export type ErrorInfo = z.infer<typeof ErrorInfo>;
+
+export const ToolCallEventInit = z.object({
+  type: z.literal("tool_call"),
+  call_id: z.string().min(1),
+  tool_name: z.string().min(1),
+  args: z.record(z.string(), z.unknown()),
+  status: z.enum(["started", "completed", "failed"]),
+  result: z.unknown().optional(),
+  error: ErrorInfo.optional(),
+});
+
+export const Usage = z.object({
+  input_tokens: z.number().int().min(0),
+  output_tokens: z.number().int().min(0),
+  cache_read_tokens: z.number().int().min(0).optional(),
+  cache_write_tokens: z.number().int().min(0).optional(),
+  cost_usd: z.number().min(0).optional(),
+});
+export type Usage = z.infer<typeof Usage>;
+
+export const ModelCallEventInit = z.object({
+  type: z.literal("model_call"),
+  model: z.string().optional(),
+  usage: Usage,
+});
+
+export const ApprovalRequestedEventInit = z.object({
+  type: z.literal("approval_requested"),
+  approval_id: ApprovalId,
+  action: Action,
+  reason: z.string().optional(),
+  expires_at: Timestamp,
+});
+
+export const ApprovalResolvedEventInit = z.object({
+  type: z.literal("approval_resolved"),
+  approval_id: ApprovalId,
+  decision: Decision,
+  resolved_by: ResolvedBy,
+  reason: z.string().optional(),
+});
+
+export const ExitEventInit = z.object({
+  type: z.literal("exit"),
+  exit_code: z.number().int().nullable(),
+  signal: z.string().nullable(),
+});
+
+export const ErrorEventInit = z.object({ type: z.literal("error"), error: ErrorShape });
+
+/** What a runner emits: an event body without `seq` and `at`. The supervisor sequences it. */
+export const SessionEventInit = z
+  .discriminatedUnion("type", [
+    StatusEventInit,
+    OutputEventInit,
+    MessageEventInit,
+    ToolCallEventInit,
+    ModelCallEventInit,
+    ApprovalRequestedEventInit,
+    ApprovalResolvedEventInit,
+    ExitEventInit,
+    ErrorEventInit,
+  ])
+  .meta({ id: "SessionEventInit" });
+export type SessionEventInit = z.infer<typeof SessionEventInit>;
+export type SessionEventType = SessionEventInit["type"];
+
+export const EVENT_TYPES: readonly SessionEventType[] = [
+  "status",
+  "output",
+  "message",
+  "tool_call",
+  "model_call",
+  "approval_requested",
+  "approval_resolved",
+  "exit",
+  "error",
+];
+
+export const isKnownEventType = (type: unknown): type is SessionEventType =>
+  typeof type === "string" && (EVENT_TYPES as readonly string[]).includes(type);
+
+/** A stored event: its position in the session log and when it was recorded. */
+export interface Sequenced {
+  seq: number;
+  at: string;
+}
+
+/** A sequenced event as the library exposes it: the body plus `seq` and `at`. */
+export type SessionEvent = SessionEventInit & Sequenced;
+export type SessionEventOf<T extends SessionEventType> = Extract<SessionEventInit, { type: T }> & Sequenced;
+
+export type StatusEvent = SessionEventOf<"status">;
+export type OutputEvent = SessionEventOf<"output">;
+export type MessageEvent = SessionEventOf<"message">;
+export type ToolCallEvent = SessionEventOf<"tool_call">;
+export type ModelCallEvent = SessionEventOf<"model_call">;
+export type ApprovalRequestedEvent = SessionEventOf<"approval_requested">;
+export type ApprovalResolvedEvent = SessionEventOf<"approval_resolved">;
+export type ExitEvent = SessionEventOf<"exit">;
+export type ErrorEvent = SessionEventOf<"error">;
+
+/** A stored event as it travels on the wire: `session.events` items and the body of the `event` push. */
+export const EventRecord = z
+  .object({ session_id: SessionId, seq: Seq, at: Timestamp, event: SessionEventInit })
+  .meta({ id: "EventRecord" });
+export type EventRecord = z.infer<typeof EventRecord>;

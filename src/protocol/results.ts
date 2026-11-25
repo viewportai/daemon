@@ -1,0 +1,43 @@
+import { z } from "zod";
+import { ApprovalId, Decision, ErrorShape, OfferId, ResolvedBy, Role, SeqCursor, Timestamp } from "./common.js";
+import { EventRecord } from "./events.js";
+import { DaemonInfo, PeerInfo, RunnerInfo, SessionInfo } from "./info.js";
+import type { RequestType } from "./requests.js";
+
+const Empty = z.object({});
+const WithSession = z.object({ session: SessionInfo });
+
+/** `data` of a successful `result`, per request type (wire 3.3). */
+export const ResultData = {
+  hello: z.object({ protocol: z.string(), daemon: DaemonInfo, role: Role, runners: z.array(RunnerInfo) }),
+  "sessions.list": z.object({ sessions: z.array(SessionInfo) }),
+  "session.subscribe": z.object({ session: SessionInfo, earliest_seq: SeqCursor, latest_seq: SeqCursor }),
+  "session.unsubscribe": Empty,
+  "session.events": z.object({ events: z.array(EventRecord), earliest_seq: SeqCursor, latest_seq: SeqCursor }),
+  "session.start": WithSession,
+  "session.input": Empty,
+  "session.resize": Empty,
+  "session.interrupt": Empty,
+  "session.stop": WithSession,
+  "approval.respond": z.object({ approval_id: ApprovalId, decision: Decision, resolved_by: ResolvedBy }),
+  "pair.offer": z.object({ offer_id: OfferId, link: z.string(), expires_at: Timestamp }),
+  "peers.list": z.object({ peers: z.array(PeerInfo) }),
+  "peers.revoke": Empty,
+  ping: z.object({ at: Timestamp }),
+} satisfies Record<RequestType, z.ZodType>;
+export type ResultDataOf<T extends RequestType> = z.infer<(typeof ResultData)[T]>;
+
+export const OkResult = z.object({
+  type: z.literal("result"),
+  id: z.string(),
+  ok: z.literal(true),
+  data: z.record(z.string(), z.unknown()),
+});
+export const ErrResult = z.object({
+  type: z.literal("result"),
+  id: z.string(),
+  ok: z.literal(false),
+  error: ErrorShape,
+});
+export const Result = z.discriminatedUnion("ok", [OkResult, ErrResult]).meta({ id: "Result" });
+export type Result = z.infer<typeof Result>;
