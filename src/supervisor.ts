@@ -7,7 +7,7 @@ import { DaemonError, toErrorShape } from "./errors.js";
 import { loadOrCreateIdentityFile } from "./identity-file.js";
 import { type IdGenerator, ulidIds } from "./ids.js";
 import { type Logger, silentLogger } from "./logger.js";
-import type { Status } from "./protocol/common.js";
+import { type Status, Tenant } from "./protocol/common.js";
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_LIST_LIMIT,
@@ -67,7 +67,7 @@ export interface Supervisor {
   /** `start` then `result`. */
   run<R extends keyof RunnerOptions>(runner: R, options: StartOptions<R>): Promise<SessionResult>;
   get(id: string): Promise<Session | undefined>;
-  list(filter?: { status?: Status[]; limit?: number; before?: string }): Promise<SessionInfo[]>;
+  list(filter?: ListFilter): Promise<SessionInfo[]>;
   /** Current sessions, then every change, until aborted or closed. */
   watch(options?: { signal?: AbortSignal }): AsyncIterable<SessionInfo>;
   runners(): Promise<RunnerInfo[]>;
@@ -79,13 +79,27 @@ export interface Supervisor {
       reason?: string;
       updatedInput?: unknown;
       resolvedBy?: `peer:${string}` | "local";
+      /** Who the responder says decided (wire 3.8 step 8). */
+      actor?: string;
+      /** Must match the approval's `action_digest` when given (wire 3.8 step 7). */
+      actionDigest?: string;
     },
   ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }>;
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
 }
 
-const COMMON_KEYS = new Set(["cwd", "prompt", "name", "model", "env", "idempotencyKey", "stdio"]);
+/** `sessions.list` filters (wire 3.3). */
+export interface ListFilter {
+  status?: Status[];
+  /** Only sessions with open approvals. */
+  pendingApprovals?: boolean;
+  tenant?: string;
+  limit?: number;
+  before?: string;
+}
+
+const COMMON_KEYS = new Set(["cwd", "prompt", "name", "model", "env", "idempotencyKey", "tenant", "stdio"]);
 
 interface Live {
   core: SessionCore;
@@ -150,7 +164,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
     return this.#registry.probeAll();
   }
 
-  async list(filter: { status?: Status[]; limit?: number; before?: string } = {}): Promise<SessionInfo[]> {
+  async list(filter: ListFilter = {}): Promise<SessionInfo[]> {
     await this.#ready;
     const limit = Math.min(Math.max(filter.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
     return this.#store.listSessions({ ...filter, limit });
@@ -226,6 +240,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         status: "starting",
         created_at: isoNow(this.#clock),
         last_seq: 0,
+        ...(common.tenant === undefined ? {} : { tenant: Tenant.parse(common.tenant) }),
         pending_approvals: [],
       };
       const intent = common.idempotencyKey
@@ -238,6 +253,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
               ...optional("name"),
               ...optional("model"),
               ...optional("env"),
+              ...optional("tenant"),
               options: parsed,
             }),
           }
@@ -432,6 +448,10 @@ class SupervisorImpl implements Supervisor, SessionControl {
       reason?: string;
       updatedInput?: unknown;
       resolvedBy?: `peer:${string}` | "local";
+      /** Who the responder says decided (wire 3.8 step 8). */
+      actor?: string;
+      /** Must match the approval's `action_digest` when given (wire 3.8 step 7). */
+      actionDigest?: string;
     },
   ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }> {
     await this.#ready;

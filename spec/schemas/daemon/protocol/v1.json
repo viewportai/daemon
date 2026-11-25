@@ -58,6 +58,14 @@
                 "$ref": "#/$defs/Status"
               }
             },
+            "pending_approvals": {
+              "type": "boolean",
+              "const": true
+            },
+            "tenant": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            },
             "limit": {
               "type": "integer",
               "minimum": 1,
@@ -223,6 +231,14 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128
+            },
+            "tenant": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            },
+            "resume": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [
@@ -374,13 +390,51 @@
             "reason": {
               "type": "string"
             },
-            "updated_input": {}
+            "updated_input": {},
+            "actor": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\u0000-\u001f-­؜᠎​-‏‪-‮⁠-⁯﻿￹-￻󠀀-󠁿]*$",
+              "maxLength": 128
+            },
+            "action_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
           },
           "required": [
             "type",
             "id",
             "approval_id",
             "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "approval.get"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "approval_id": {
+              "type": "string",
+              "pattern": "^apr_[0-9A-HJKMNP-TV-Z]{26}$"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "approval_id"
           ]
         },
         {
@@ -463,6 +517,24 @@
             "type",
             "id",
             "peer_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "peer.leave"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "type",
+            "id"
           ]
         },
         {
@@ -859,6 +931,14 @@
             "action": {
               "$ref": "#/$defs/Action"
             },
+            "args_truncated": {
+              "type": "boolean",
+              "const": true
+            },
+            "action_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
             "reason": {
               "type": "string"
             },
@@ -872,6 +952,7 @@
             "type",
             "approval_id",
             "action",
+            "action_digest",
             "expires_at"
           ]
         },
@@ -912,6 +993,12 @@
             },
             "reason": {
               "type": "string"
+            },
+            "actor": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\u0000-\u001f-­؜᠎​-‏‪-‮⁠-⁯﻿￹-￻󠀀-󠁿]*$",
+              "maxLength": 128
             }
           },
           "required": [
@@ -1095,6 +1182,10 @@
         "agent_session_id": {
           "type": "string"
         },
+        "tenant": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+        },
         "pending_approvals": {
           "type": "array",
           "items": {
@@ -1132,6 +1223,22 @@
         "action": {
           "$ref": "#/$defs/Action"
         },
+        "args_truncated": {
+          "type": "boolean",
+          "const": true
+        },
+        "action_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+        },
         "expires_at": {
           "type": "string",
           "format": "date-time",
@@ -1141,6 +1248,8 @@
       "required": [
         "approval_id",
         "action",
+        "action_digest",
+        "requested_at",
         "expires_at"
       ]
     },

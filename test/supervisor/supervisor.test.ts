@@ -170,7 +170,13 @@ describe("sessions", () => {
       probe: async () => ({
         name: "broken",
         available: true,
-        capabilities: { terminal: false, approvals: false, structured_events: false, resume: false },
+        capabilities: {
+          terminal: false,
+          approvals: false,
+          structured_events: false,
+          resume: false,
+          updated_input: false,
+        },
       }),
       start: async () => {
         throw new Error("binary missing");
@@ -213,7 +219,13 @@ describe("sessions", () => {
       probe: async () => ({
         name: "other",
         available: true,
-        capabilities: { terminal: false, approvals: false, structured_events: false, resume: false },
+        capabilities: {
+          terminal: false,
+          approvals: false,
+          structured_events: false,
+          resume: false,
+          updated_input: false,
+        },
       }),
       start: async () => {
         await new Promise<void>((r) => {
@@ -245,7 +257,13 @@ describe("sessions", () => {
       probe: async () => ({
         name: "other",
         available: true,
-        capabilities: { terminal: false, approvals: false, structured_events: false, resume: false },
+        capabilities: {
+          terminal: false,
+          approvals: false,
+          structured_events: false,
+          resume: false,
+          updated_input: false,
+        },
       }),
       start: async () => ({
         exited: new Promise(() => {}),

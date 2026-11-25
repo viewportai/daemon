@@ -24,7 +24,7 @@ export interface ClaudeCodeRunnerOptions {
 }
 
 const PACKAGE = "@anthropic-ai/claude-agent-sdk";
-const CAPABILITIES = { terminal: false, approvals: true, structured_events: true, resume: true };
+const CAPABILITIES = { terminal: false, approvals: true, structured_events: true, resume: true, updated_input: true };
 /** How long an interrupted turn may wind down after `interrupt()` before its query is aborted. */
 export const INTERRUPT_GRACE_MS = 5_000;
 

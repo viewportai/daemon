@@ -1,14 +1,17 @@
 import { z } from "zod";
 import {
+  ActionDigest,
   ApprovalId,
   Base64Url,
   Decision,
   Dimension,
   PeerId,
+  PeerName,
   PeerRole,
   SeqCursor,
   SessionId,
   Status,
+  Tenant,
 } from "./common.js";
 import {
   MAX_EVENTS_LIMIT,
@@ -30,6 +33,8 @@ export const HelloRequest = request("hello", { protocols: z.array(z.string()).mi
 
 export const SessionsListRequest = request("sessions.list", {
   status: z.array(Status).optional(),
+  pending_approvals: z.literal(true).optional(),
+  tenant: Tenant.optional(),
   limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
   before: SessionId.optional(),
 });
@@ -58,8 +63,15 @@ export const SessionStartRequest = request("session.start", {
   terminal: z.boolean().optional(),
   cols: Dimension.optional(),
   rows: Dimension.optional(),
-  env: z.record(z.string(), z.string()).optional(),
+  /** Applied inside the child sandbox. Loader variables would run on the launcher before it exists (wire 7). */
+  env: z
+    .record(z.string(), z.string())
+    .refine((env) => !Object.keys(env).some((k) => /^(LD_|DYLD_)/.test(k)), "LD_* and DYLD_* are not allowed")
+    .optional(),
   idempotency_key: z.string().min(1).max(MAX_IDEMPOTENCY_KEY_LENGTH).optional(),
+  tenant: Tenant.optional(),
+  /** An earlier session's `agent_session_id`, for runners with `capabilities.resume`. */
+  resume: z.string().min(1).optional(),
 });
 
 export const SessionInputRequest = request("session.input", {
@@ -86,6 +98,13 @@ export const ApprovalRespondRequest = request("approval.respond", {
   decision: Decision,
   reason: z.string().optional(),
   updated_input: z.unknown().optional(),
+  actor: PeerName.min(1).optional(),
+  action_digest: ActionDigest.optional(),
+});
+
+export const ApprovalGetRequest = request("approval.get", {
+  approval_id: ApprovalId,
+  offset: z.number().int().min(0).optional(),
 });
 
 export const PairOfferRequest = request("pair.offer", {
@@ -98,6 +117,7 @@ export const PairOfferRequest = request("pair.offer", {
 
 export const PeersListRequest = request("peers.list", {});
 export const PeersRevokeRequest = request("peers.revoke", { peer_id: PeerId });
+export const PeerLeaveRequest = request("peer.leave", {});
 export const PingRequest = request("ping", {});
 
 export const Request = z
@@ -113,9 +133,11 @@ export const Request = z
     SessionInterruptRequest,
     SessionStopRequest,
     ApprovalRespondRequest,
+    ApprovalGetRequest,
     PairOfferRequest,
     PeersListRequest,
     PeersRevokeRequest,
+    PeerLeaveRequest,
     PingRequest,
   ])
   .meta({ id: "Request" });

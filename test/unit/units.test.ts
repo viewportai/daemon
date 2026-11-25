@@ -158,6 +158,7 @@ describe("toTrajectory", () => {
         type: "approval_requested",
         approval_id: "apr_00000000000000000000000001",
         action: { tool_name: "Bash", args: {}, call_id: "c1" },
+        action_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         expires_at: at(9),
         seq: 2,
         at: at(0),

@@ -36,7 +36,13 @@ export class RunnerRegistry {
             name: runner.name,
             available: false,
             reason: error instanceof Error ? error.message : String(error),
-            capabilities: { terminal: false, approvals: false, structured_events: false, resume: false },
+            capabilities: {
+              terminal: false,
+              approvals: false,
+              structured_events: false,
+              resume: false,
+              updated_input: false,
+            },
           };
         }
       }),

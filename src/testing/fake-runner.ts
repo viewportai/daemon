@@ -86,7 +86,7 @@ export function fakeRunner(name: string, steps: readonly FakeStep[]): FakeRunner
       return {
         name,
         available: true,
-        capabilities: { terminal: false, approvals: true, structured_events: true, resume: false },
+        capabilities: { terminal: false, approvals: true, structured_events: true, resume: false, updated_input: true },
       };
     },
     async start(spec, io) {

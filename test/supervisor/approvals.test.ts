@@ -89,6 +89,8 @@ describe("humans", () => {
       {
         approval_id: pending!.id,
         action: expect.objectContaining({ tool_name: "Bash" }),
+        action_digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+        requested_at: "2026-01-01T00:00:00.000Z",
         expires_at: "2026-01-01T00:05:00.000Z",
       },
     ]);

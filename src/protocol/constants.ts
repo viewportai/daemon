@@ -23,3 +23,9 @@ export const DEFAULT_PAIR_TTL_MS = 600_000;
 export const MIN_PAIR_TTL_MS = 30_000;
 export const MAX_PAIR_TTL_MS = 3_600_000;
 export const MAX_TERMINAL_DIMENSION = 1_000;
+/** Action args whose JCS encoding is larger are sent as `{}` with `args_truncated` (wire 3.8 step 9). */
+export const MAX_INLINE_ARGS_BYTES = 16 * 1024;
+/** `approval.get` returns at most this many bytes of the action per result. */
+export const APPROVAL_CHUNK_BYTES = 32 * 1024;
+/** `pair --confirm`: how long the operator has to decide (wire 5.3). */
+export const PAIR_CONFIRM_TIMEOUT_MS = 120_000;

@@ -28,6 +28,8 @@ export interface CommonStartOptions {
   env?: Record<string, string>;
   /** Same key and same intent returns the same session; a different intent is `daemon.idempotency_conflict`. */
   idempotencyKey?: string;
+  /** A label for multi-tenant viewers (wire 3.3): stored, listed and filtered on, never an isolation boundary. */
+  tenant?: string;
   /** Mirror output to this process and forward its stdin. For `run()` and the CLI. */
   stdio?: "inherit";
 }

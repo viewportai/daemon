@@ -36,9 +36,11 @@ describe("parseRequest", () => {
   test("covers every request type in the table", () => {
     expect([...REQUEST_TYPES].sort()).toEqual(
       [
+        "approval.get",
         "approval.respond",
         "hello",
         "pair.offer",
+        "peer.leave",
         "peers.list",
         "peers.revoke",
         "ping",
@@ -181,9 +183,12 @@ describe("shapes", () => {
       type: "approval_requested",
       approval_id: APR,
       action: { tool_name: "Bash", args: { command: "ls" } },
+      action_digest: `sha256:${"ab".repeat(32)}`,
       expires_at: AT,
     };
     expect(SessionEventInit.safeParse(requested).success).toBe(true);
+    const { action_digest: _d, ...undigested } = requested;
+    expect(SessionEventInit.safeParse(undigested).success).toBe(false);
     for (const resolvedBy of ["local", "handler", "timeout", "session_ended", `peer:vpp_${"a".repeat(26)}`]) {
       const resolved = { type: "approval_resolved", approval_id: APR, decision: "deny", resolved_by: resolvedBy };
       expect(SessionEventInit.safeParse(resolved).success).toBe(true);

@@ -240,6 +240,14 @@
             "action": {
               "$ref": "#/$defs/Action"
             },
+            "args_truncated": {
+              "type": "boolean",
+              "const": true
+            },
+            "action_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
             "reason": {
               "type": "string"
             },
@@ -253,6 +261,7 @@
             "type",
             "approval_id",
             "action",
+            "action_digest",
             "expires_at"
           ]
         },
@@ -293,6 +302,12 @@
             },
             "reason": {
               "type": "string"
+            },
+            "actor": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\u0000-\u001f-­؜᠎​-‏‪-‮⁠-⁯﻿￹-￻󠀀-󠁿]*$",
+              "maxLength": 128
             }
           },
           "required": [

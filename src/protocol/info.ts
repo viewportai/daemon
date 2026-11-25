@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   Action,
+  ActionDigest,
   ApprovalId,
   DaemonId,
   ErrorShape,
@@ -9,11 +10,21 @@ import {
   SeqCursor,
   SessionId,
   Status,
+  Tenant,
   Timestamp,
 } from "./common.js";
 
 export const PendingApprovalInfo = z
-  .object({ approval_id: ApprovalId, action: Action, expires_at: Timestamp })
+  .object({
+    approval_id: ApprovalId,
+    action: Action,
+    /** `action.args` is `{}` on the wire because the full args exceed 16 KiB; fetch with `approval.get`. */
+    args_truncated: z.literal(true).optional(),
+    action_digest: ActionDigest,
+    reason: z.string().optional(),
+    requested_at: Timestamp,
+    expires_at: Timestamp,
+  })
   .meta({ id: "PendingApprovalInfo" });
 export type PendingApprovalInfo = z.infer<typeof PendingApprovalInfo>;
 
@@ -30,6 +41,7 @@ export const SessionInfo = z
     signal: z.string().nullable().optional(),
     last_seq: SeqCursor,
     agent_session_id: z.string().optional(),
+    tenant: Tenant.optional(),
     pending_approvals: z.array(PendingApprovalInfo),
     error: ErrorShape.optional(),
     attributes: z.record(z.string(), z.unknown()).optional(),
@@ -42,6 +54,7 @@ export const RunnerCapabilities = z.object({
   approvals: z.boolean(),
   structured_events: z.boolean(),
   resume: z.boolean(),
+  updated_input: z.boolean(),
 });
 export type RunnerCapabilities = z.infer<typeof RunnerCapabilities>;
 

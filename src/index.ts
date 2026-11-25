@@ -46,4 +46,10 @@ export { type PendingApproval, Session, type SessionResult } from "./session.js"
 export { fileStore } from "./store/file.js";
 export { memoryStore } from "./store/memory.js";
 export type { CreateResult, EventPage, IdempotencyIntent, ListQuery, Store } from "./store/types.js";
-export { createSupervisor, type StartOptions, type Supervisor, type SupervisorOptions } from "./supervisor.js";
+export {
+  createSupervisor,
+  type ListFilter,
+  type StartOptions,
+  type Supervisor,
+  type SupervisorOptions,
+} from "./supervisor.js";

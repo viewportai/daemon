@@ -20,8 +20,15 @@ export class SecureChannel {
   readonly #receive: CipherState;
   readonly #limit: bigint;
   #onFirstReceive: (() => Promise<void>) | undefined;
+  /** The first receive failure; later receives rethrow it rather than deliver anything. */
+  #failed: DaemonError | undefined;
   /** Serializes encryption so counter nonces match send order. */
   #sending: Promise<void> = Promise.resolve();
+  /**
+   * Serializes receives: one decrypt at a time (counter nonces), and no message is returned before the first one's
+   * `onFirstReceive` commit has finished.
+   */
+  #receiving: Promise<unknown> = Promise.resolve();
   readonly handshakeHash: Uint8Array;
   readonly remoteStatic: Uint8Array;
 
@@ -66,8 +73,15 @@ export class SecureChannel {
     return next;
   }
 
-  /** The next L3 message, or `undefined` when the channel closed cleanly. */
-  async receive(): Promise<string | undefined> {
+  /** The next L3 message, or `undefined` when the channel closed cleanly. Concurrent calls are served in order. */
+  receive(): Promise<string | undefined> {
+    const next = this.#receiving.then(() => this.#receiveOne());
+    this.#receiving = next.catch(() => {});
+    return next;
+  }
+
+  async #receiveOne(): Promise<string | undefined> {
+    if (this.#failed) throw this.#failed;
     const bytes = await this.#pipe.receive();
     if (bytes === undefined) return undefined;
     try {
@@ -92,6 +106,7 @@ export class SecureChannel {
       }
       return text;
     } catch (error) {
+      this.#failed ??= isDaemonError(error) ? error : new DaemonError("channel.protocol_error", "Channel failed.");
       const shape: ErrorShape = isDaemonError(error)
         ? error.toJSON()
         : {

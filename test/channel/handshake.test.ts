@@ -27,6 +27,7 @@ const hooksFor = (daemon: Identity, daemonId: string, overrides: Partial<AcceptH
     role: "controller",
     peer_id: peerId,
   }),
+  established: async () => {},
   ...overrides,
 });
 
@@ -69,7 +70,7 @@ describe("session mode", () => {
     ]);
     expect(results[0]).toMatchObject({
       status: "rejected",
-      reason: { code: "daemon.peer_unknown", details: { advisory: true } },
+      reason: { code: "channel.rejected", details: { advisory: true, reject: { code: "daemon.peer_unknown" } } },
     });
     expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "daemon.peer_unknown" } });
   });
@@ -154,7 +155,7 @@ describe("session mode", () => {
     const opening3 = openChannel(v3, { identity: viewer, daemonPublicKey: daemon.publicKey, payload: client });
     d3.send(encodeFrame("reject", utf8.encode('{"code":"relay.something","message":"no"}')));
     await expect(opening3).rejects.toMatchObject({
-      code: "channel.protocol_error",
+      code: "channel.rejected",
       details: { reject: { code: "relay.something" }, advisory: true },
     });
   });
@@ -198,7 +199,10 @@ describe("pair mode (IKpsk1)", () => {
       acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: () => derivePairPsk(secret, OFFER), established })),
     ]);
     expect(established).not.toHaveBeenCalled();
-    expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
+    expect(results[0]).toMatchObject({
+      status: "rejected",
+      reason: { code: "channel.rejected", details: { reject: { code: "daemon.pair_offer_invalid" } } },
+    });
     expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
   });
 
@@ -285,6 +289,59 @@ describe("pair mode (IKpsk1)", () => {
     expect(accepted.channel.closed).toBe(true);
   });
 
+  test("concurrent receives deliver nothing before the commit, and nothing after a failed one", async () => {
+    const { daemon, viewer, daemonId } = await setup();
+    const psk = await derivePairPsk(secret, OFFER);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const committed: string[] = [];
+    const established = async () => {
+      await gate;
+      committed.push("yes");
+    };
+    const [v, d] = memoryPipePair();
+    const [opened, accepted] = await Promise.all([
+      openChannel(v, {
+        identity: viewer,
+        daemonPublicKey: daemon.publicKey,
+        payload: client,
+        pair: { offerId: OFFER, psk },
+      }),
+      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: async () => psk, established })),
+    ]);
+    void opened.channel.send("one");
+    void opened.channel.send("two");
+    const first = accepted.channel.receive();
+    const second = accepted.channel.receive();
+    const early = await Promise.race([
+      second.then(() => "delivered"),
+      new Promise((r) => setTimeout(() => r("held"), 20)),
+    ]);
+    expect(early).toBe("held");
+    release();
+    expect(await first).toBe("one");
+    expect(await second).toBe("two");
+    expect(committed).toEqual(["yes"]);
+  });
+
+  test("pair mode needs an established hook", async () => {
+    const { daemon, viewer, daemonId } = await setup();
+    const psk = await derivePairPsk(secret, OFFER);
+    const [v, d] = memoryPipePair();
+    const results = await Promise.allSettled([
+      openChannel(v, {
+        identity: viewer,
+        daemonPublicKey: daemon.publicKey,
+        payload: client,
+        pair: { offerId: OFFER, psk },
+      }),
+      acceptChannel(d, hooksFor(daemon, daemonId, { pskFor: async () => psk, established: undefined })),
+    ]);
+    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
+  });
+
   test("pair mode is refused when the daemon has no offers", async () => {
     const { daemon, viewer, daemonId } = await setup();
     const [v, d] = memoryPipePair();
@@ -297,7 +354,10 @@ describe("pair mode (IKpsk1)", () => {
       }),
       acceptChannel(d, hooksFor(daemon, daemonId)),
     ]);
-    expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "daemon.pair_offer_invalid" } });
+    expect(results[0]).toMatchObject({
+      status: "rejected",
+      reason: { code: "channel.rejected", details: { reject: { code: "daemon.pair_offer_invalid" } } },
+    });
   });
 });
 

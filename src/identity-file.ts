@@ -18,7 +18,12 @@ export async function readIdentityFile(file: string): Promise<Identity | undefin
   }
   let text: string;
   try {
-    const { mode } = await handle.stat();
+    const stat = await handle.stat();
+    const { mode } = stat;
+    if (!stat.isFile()) throw new DaemonError("daemon.invalid_identity", `${file} is not a regular file.`);
+    if (process.platform !== "win32" && process.getuid && stat.uid !== process.getuid()) {
+      throw new DaemonError("daemon.invalid_identity", `${file} is owned by another user.`);
+    }
     if (process.platform !== "win32" && (mode & 0o077) !== 0) {
       throw new DaemonError(
         "daemon.invalid_identity",
@@ -58,12 +63,39 @@ export async function loadOrCreateIdentityFile(file: string): Promise<Identity> 
   try {
     await fs.link(temporary, file); // fails with EEXIST instead of replacing
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const winner = await readIdentityFile(file);
-    if (!winner) throw error;
-    return winner;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS") {
+      // No hard links on this filesystem: create the final file exclusively instead (still never replaces).
+      await fs.rm(temporary, { force: true });
+      return createExclusive(file, identity);
+    }
+    if (code !== "EEXIST") throw error;
+    return winnerOf(file, error);
   } finally {
     await fs.rm(temporary, { force: true });
+  }
+  return identity;
+}
+
+async function winnerOf(file: string, error: unknown): Promise<Identity> {
+  const winner = await readIdentityFile(file);
+  if (!winner) throw error;
+  return winner;
+}
+
+async function createExclusive(file: string, identity: Identity): Promise<Identity> {
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(file, "wx", 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return winnerOf(file, error);
+  }
+  try {
+    await handle.writeFile(`${JSON.stringify(await serializeIdentity(identity))}\n`);
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
   return identity;
 }

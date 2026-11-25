@@ -40,7 +40,7 @@ returning `"allow" | "deny" | "ask" | { effect, reason?, updatedInput? }`, or an
 ### 1.2 CLI
 
 ```bash
-npx @viewportai/daemon up                       # background daemon, local API on 127.0.0.1:7070
+npx @viewportai/daemon up                       # background daemon, local API on ~/.viewport/daemon/daemon.sock
 viewport-daemon run -- npm test                 # start and wait: streamed to your terminal and to viewers
 viewport-daemon start claude-code "fix the build"   # start a session detached, prints its id
 viewport-daemon ls                              # sessions
@@ -247,8 +247,57 @@ Built-ins:
   reports the earlier turns' usage on its first result. An `updated_input` that is not an object denies the
   tool call (fail closed). Claude Code's stderr becomes `output` on `stderr`.
 - The channel driver (`openChannel` / `acceptChannel` over `FramePipe`) lives in `src/channel/handshake.ts`, so
-  server, relay client and viewer client share one tested handshake. Pair-mode hooks: `pskFor(offerId)`,
-  `onPairAttemptFailed(offerId)`, `admit(...)`.
+  server, relay client and viewer client share one tested handshake. Hooks: `pskFor(offerId)` and `admit(...)`
+  only look things up; `established(...)` commits (offer compare and set, peer store) once the viewer's first
+  transport message decrypts, so a replayed message 1 changes nothing. No failed-attempt lockout.
+
+### 3.3 Console wire requests (Console DESIGN 15.1 and 15.2), decided Nov 25
+
+| # | Decision | Notes |
+|---|---|---|
+| W1 | Accept | `approval.respond.actor` (`PeerName`, 1-128), echoed on `approval_resolved`. A claim, recorded and never authenticated; `resolved_by` is the authenticated identity |
+| W1b | Accept (correctness) | 3.5 now says "drop seqs already present" and resume from the lowest unfilled seq |
+| W2 | Accept | `pending_approvals[]` gains `reason?`, `requested_at`, plus `action_digest` and `args_truncated?` from W2b/W7 |
+| W2b | Adapt (correctness) | `more: boolean` on `sessions.list` and `session.events` (required, so a client never guesses). Instead of truncating whole entries, only `action.args` over 16 KiB of JCS is replaced by `{}` with `args_truncated: true`, so tool name and digest always show. `approval.get` returns the JCS action in 32 KiB chunks (`chunk_b64`), checked against the digest |
+| W3 | Accept | `capabilities.updated_input` (required) |
+| W4 | Accept | `peer.leave`, any peer role; the local token is not a peer and gets `daemon.forbidden` |
+| W5 | Accept, both | The invariant is stated, and `sessions.list` takes `pending_approvals: true` |
+| W6 | Accept | `--confirm` holds the first transport message (it is the `established` hook), 120 s or the offer expiry, refusal or timeout closes with `daemon.pair_not_confirmed` |
+| W7 | Accept | `action_digest` = `sha256:` hex of JCS (RFC 8785) of `{ tool_name, args, call_id? }`, required on `approval_requested` and `pending_approvals` (one digest serves W2b and W7); a mismatch is `daemon.approval_action_mismatch` and the approval stays open |
+| W8 | Accept | `last_seq` never decreases; keep the higher copy |
+| W9 | Accept, required (security) | `child_isolation: "home"` by default: children run under `sandbox-exec` (macOS) or `bwrap` (Linux) with the daemon home denied. Fail closed: no sandbox means runners are unavailable unless config says `child_isolation: "none"`, which `hello` reports. Not a token-file permission trick: a same-user process can read any 0600 file |
+| W10 | Accept, required (security) | The local token is `owner` minus `approval.respond`, unless `local_approvals: true` |
+| W11 | Accept | `pair.offer` probes every target from both entry points, 3 s budget, loopback included |
+| W12 | Accept | `tenant` on `session.start`, `SessionInfo` and the `sessions.list` filter. Events do not repeat it (they belong to a session). A label, not isolation; part of the idempotency intent |
+| D1 | Accept | `pair --console <url>` |
+| C1 | Accept | `pair()` and `connect()` take `identity` and a `PairedDaemonStore`; no default paths touched when given |
+| C2 | Adapt | `parsePairLink` is the public name of `decodePairLink`; it and `fingerprint` export from `./client` |
+| C3 | Accept | `toTrajectory` from a browser-safe `./trajectory` subpath |
+| C4 | Accept | Connection-state hook (`connecting`, `online(direct or relay)`, `offline`, `refused(code)`), where `refused` carries advisory reject codes, and an `AbortSignal` per pairing attempt |
+
+Security review of the contract (Nov 25, second reviewer) changed it before close:
+- H1: the sandbox also denies reads of viewer key stores, including browser profile roots, because a web
+  Console's non-extractable key sits on disk in the profile.
+- H2: the local socket is a Unix domain socket in the daemon home, not `127.0.0.1:7070`: a child could squat
+  the port across a restart and harvest the token, and the local auto-pair trusted that socket's `hello`.
+- H3: children write only to cwd, temp and the runner's state directory, so they cannot plant code that runs
+  unsandboxed later; the section 7 claim now says what isolation does not buy.
+- M2: an answer to a truncated action must carry `action_digest`. M3: a retry counts as the same answer only if
+  every field matches. M4: Linux PID namespace, loader env vars refused (schema), deny by realpath.
+- L1: reject frames and close reasons surface as `channel.rejected` with the claimed code in details. L2:
+  `PeerName` also refuses U+00AD, U+061C, U+180E, U+2028/9, U+2060-206F, U+FFF9-FFFB and tags, counts code
+  points, and its JSON Schema pattern uses literal characters (RE2-safe). L4: relay origin rules. L5: grouped
+  fingerprint comparison.
+- Code fixes outside the contract: receives on a `SecureChannel` are serialized and wait for the first
+  message's commit (M1), pair mode requires the `established` hook, JCS rejects lone surrogates and non-plain
+  objects (L3), and `identity.json` creation falls back to an exclusive create without hard links and checks
+  owner and file type (L6).
+
+Also from FOUNDATIONS 2.3 and the owner: retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by
+the same caller with the winning decision returns the original result; daemon restarts fail running sessions with
+`daemon.interrupted_by_restart` and agents continue through `session.start.resume` (added) with an idempotency
+key. Console's local auto-pair goes through `pair.offer` over the local socket, guarded by W9 and W10, with
+`local_pairing: false` as the daemon-side off switch.
 
 ## 4. Module map
 
@@ -359,7 +408,12 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Tests: 225, lines 97.0%, statements 95.1%, functions 94.4%, branches 88.1%
 - [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
 - [ ] Runners: codex, gemini-cli (inputs in `legacy/src/adapters`)
-- [ ] Server: `serve()` local socket (token, Origin rejection) + direct channel on `acceptChannel`; pairing offers and peer store
+- [x] Wire contract v1 closed with Console requests W1-W12 (3.3): schemas, broker digest/actor/retry, tenant, list filters
+- [ ] Server: `serve()` local socket on `~/.viewport/daemon/daemon.sock` (token, Origin rejection) + direct channel on `acceptChannel`; pairing offers and peer store;
+  byte budgets and `more`, `approval.get` chunks, args truncation, `peer.leave`, W10 role rule, `local_pairing`, `pair --confirm`
+- [ ] Child isolation (W9): `sandbox-exec` / `bwrap` wrappers for every runner spawn (key-store read deny incl. browser
+  profiles, write allowlist, `--unshare-pid`, realpath), fail closed, `hello.child_isolation`
+- [ ] Client: `parsePairLink`, `fingerprint` from `./client`, `./trajectory` subpath, connection-state hook, explicit identity and store
 - [ ] Relay client (`connectRelay`), in-process relay stand-in for tests, viewer client (`connect`, `pair`, RemoteSession), `pairedViewer()`
 - [ ] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
 - [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)

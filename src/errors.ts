@@ -20,6 +20,8 @@ export type DaemonErrorCode =
   | "daemon.capacity"
   | "daemon.interrupted_by_restart"
   | "daemon.crypto_unsupported"
+  | "daemon.approval_action_mismatch"
+  | "daemon.pair_not_confirmed"
   | "daemon.invalid_pair_link"
   | "daemon.invalid_identity"
   | "daemon.store_locked"
@@ -28,7 +30,8 @@ export type DaemonErrorCode =
   | "daemon.input_unsupported"
   | "channel.message_too_large"
   | "channel.protocol_error"
-  | "channel.decrypt_failed";
+  | "channel.decrypt_failed"
+  | "channel.rejected";
 
 export const DOCS_ERRORS_URL = "https://docs.getviewport.com/errors";
 

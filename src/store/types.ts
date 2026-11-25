@@ -12,6 +12,8 @@ export type CreateResult = { created: true } | { created: false; sessionId: stri
 
 export interface ListQuery {
   status?: readonly Status[];
+  pendingApprovals?: boolean;
+  tenant?: string;
   limit: number;
   /** Only sessions strictly older (smaller id) than this one. */
   before?: string;
@@ -44,4 +46,6 @@ export interface Store {
 
 export const matchesList = (info: SessionInfo, query: ListQuery): boolean =>
   (query.status === undefined || query.status.includes(info.status)) &&
-  (query.before === undefined || info.id < query.before);
+  (query.before === undefined || info.id < query.before) &&
+  (!query.pendingApprovals || info.pending_approvals.length > 0) &&
+  (query.tenant === undefined || info.tenant === query.tenant);

@@ -22,7 +22,13 @@ export function commandRunner(options: CommandRunnerOptions = {}): Runner<Comman
         name: "command",
         available: true,
         ...(pty ? {} : { reason: "node-pty is not installed; terminal sessions use pipes" }),
-        capabilities: { terminal: pty !== undefined, approvals: false, structured_events: false, resume: false },
+        capabilities: {
+          terminal: pty !== undefined,
+          approvals: false,
+          structured_events: false,
+          resume: false,
+          updated_input: false,
+        },
       };
     },
     parseOptions: parseCommandOptions,

@@ -406,7 +406,7 @@ describe("claude-code runner: exit and errors", () => {
     expect(info).toEqual({
       name: "claude-code",
       available: true,
-      capabilities: { terminal: false, approvals: true, structured_events: true, resume: true },
+      capabilities: { terminal: false, approvals: true, structured_events: true, resume: true, updated_input: true },
     });
   });
 });

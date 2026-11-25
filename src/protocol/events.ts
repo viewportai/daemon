@@ -1,11 +1,13 @@
 import { z } from "zod";
 import {
   Action,
+  ActionDigest,
   ApprovalId,
   Base64Url,
   Decision,
   ErrorShape,
   MessageId,
+  PeerName,
   ResolvedBy,
   Seq,
   SessionId,
@@ -79,6 +81,8 @@ export const ApprovalRequestedEventInit = z.object({
   type: z.literal("approval_requested"),
   approval_id: ApprovalId,
   action: Action,
+  args_truncated: z.literal(true).optional(),
+  action_digest: ActionDigest,
   reason: z.string().optional(),
   expires_at: Timestamp,
 });
@@ -89,6 +93,8 @@ export const ApprovalResolvedEventInit = z.object({
   decision: Decision,
   resolved_by: ResolvedBy,
   reason: z.string().optional(),
+  /** Who the responder says decided (wire 3.8 step 8). A claim, not authenticated. */
+  actor: PeerName.min(1).optional(),
 });
 
 export const ExitEventInit = z.object({

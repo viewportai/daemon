@@ -160,7 +160,13 @@ describe("fileStore durability", () => {
       info(1, {
         status: "waiting_approval",
         pending_approvals: [
-          { approval_id: "apr_00000000000000000000000001", action: { tool_name: "Bash", args: {} }, expires_at: AT },
+          {
+            approval_id: "apr_00000000000000000000000001",
+            action: { tool_name: "Bash", args: {} },
+            action_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            requested_at: AT,
+            expires_at: AT,
+          },
         ],
       }),
     );

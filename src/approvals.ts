@@ -1,10 +1,17 @@
+import { createHash } from "node:crypto";
 import type { Clock, ClockTimer } from "./clock.js";
 import { isoAt } from "./clock.js";
 import { DaemonError } from "./errors.js";
 import type { IdGenerator } from "./ids.js";
 import type { Action, Decision, ResolvedBy } from "./protocol/common.js";
+import { MAX_INLINE_ARGS_BYTES } from "./protocol/constants.js";
 import type { SessionEventInit } from "./protocol/events.js";
 import type { PendingApprovalInfo } from "./protocol/info.js";
+import { canonicalAction, canonicalize } from "./protocol/jcs.js";
+
+/** Synchronous `action_digest` (wire 3.8 step 7), so the request event is emitted in the caller's tick. */
+const digestOf = (action: Action): string =>
+  `sha256:${createHash("sha256").update(canonicalAction(action), "utf8").digest("hex")}`;
 
 /** What a handler decides. `"ask"` hands the decision to the humans watching. */
 export type ApprovalEffect = Decision | "ask";
@@ -39,6 +46,7 @@ export interface ApprovalOutcome {
   resolvedBy: ResolvedBy;
   reason?: string;
   updatedInput?: unknown;
+  actor?: string;
 }
 
 export interface Respond {
@@ -46,10 +54,16 @@ export interface Respond {
   resolvedBy: ResolvedBy;
   reason?: string;
   updatedInput?: unknown;
+  /** Who the responder says decided (wire 3.8 step 8). Recorded and echoed, not verified. */
+  actor?: string;
+  /** When given, must equal the approval's `action_digest` (wire 3.8 step 7). */
+  actionDigest?: string;
 }
 
 interface Pending {
   info: PendingApprovalInfo;
+  /** Args too large to send inline (wire 3.8 step 9): an answer must carry the digest of what it approved. */
+  requiresDigest: boolean;
   sessionId: string;
   supportsUpdatedInput: () => boolean;
   timer: ClockTimer;
@@ -66,6 +80,19 @@ export interface ApprovalBrokerOptions {
   /** Called after a session's pending set changed. */
   onPendingChange(sessionId: string): void;
 }
+
+/**
+ * What makes two answers "the same" for a retry (wire 3.3): every field the caller sent. Any difference means the
+ * retry is a different answer, which gets `daemon.approval_already_resolved`.
+ */
+const answerKey = (answer: Respond): string =>
+  canonicalize({
+    decision: answer.decision,
+    reason: answer.reason ?? null,
+    updated_input: answer.updatedInput ?? null,
+    actor: answer.actor ?? null,
+    action_digest: answer.actionDigest ?? null,
+  });
 
 /** How many resolved approvals are remembered for `approval_already_resolved` details. */
 const MAX_REMEMBERED = 10_000;
@@ -85,7 +112,10 @@ export class ApprovalBroker {
   readonly #o: ApprovalBrokerOptions;
   readonly #pending = new Map<string, Pending>();
   /** Decisions already taken, for `daemon.approval_already_resolved` details. */
-  readonly #resolved = new Map<string, { decision: Decision; resolved_by: ResolvedBy }>();
+  readonly #resolved = new Map<
+    string,
+    { decision: Decision; resolved_by: ResolvedBy; answerKey: string; result: ApprovalOutcome }
+  >();
 
   constructor(options: ApprovalBrokerOptions) {
     this.#o = options;
@@ -109,12 +139,15 @@ export class ApprovalBroker {
     options: { reason?: string; signal?: AbortSignal; supportsUpdatedInput?: boolean | (() => boolean) } = {},
   ): Promise<ApprovalOutcome> {
     const approvalId = this.#o.ids.next("apr");
+    const digest = digestOf(action);
+    const requestedAt = isoAt(this.#o.clock.now());
     const expiresAt = isoAt(this.#o.clock.now() + this.#o.timeoutMs);
     const reason = options.reason === undefined ? {} : { reason: options.reason };
     this.#o.emit(sessionId, {
       type: "approval_requested",
       approval_id: approvalId,
       action,
+      action_digest: digest,
       ...reason,
       expires_at: expiresAt,
     });
@@ -132,8 +165,16 @@ export class ApprovalBroker {
         this.#settle(approvalId, { decision: "deny", resolvedBy: "timeout", reason: "No answer before expires_at." });
       }, this.#o.timeoutMs);
       this.#pending.set(approvalId, {
-        info: { approval_id: approvalId, action, expires_at: expiresAt },
+        info: {
+          approval_id: approvalId,
+          action,
+          action_digest: digest,
+          ...reason,
+          requested_at: requestedAt,
+          expires_at: expiresAt,
+        },
         sessionId,
+        requiresDigest: Buffer.byteLength(canonicalize(action.args), "utf8") > MAX_INLINE_ARGS_BYTES,
         supportsUpdatedInput:
           typeof options.supportsUpdatedInput === "function"
             ? options.supportsUpdatedInput
@@ -196,17 +237,35 @@ export class ApprovalBroker {
     return outcome;
   }
 
-  /** A human (or local) answer. Throws if unknown, already resolved, or `updatedInput` is unsupported. */
+  /**
+   * A human (or local) answer. Throws if unknown, already resolved, the digest does not match, or `updatedInput` is
+   * unsupported. Safe to retry: the same caller repeating the winning decision gets the original outcome back.
+   */
   respond(approvalId: string, answer: Respond): ApprovalOutcome {
     const pending = this.#pending.get(approvalId);
     if (!pending) {
       const resolved = this.#resolved.get(approvalId);
       if (resolved) {
+        if (resolved.resolved_by === answer.resolvedBy && resolved.answerKey === answerKey(answer)) {
+          return structuredClone(resolved.result);
+        }
         throw new DaemonError("daemon.approval_already_resolved", `Approval ${approvalId} was already resolved.`, {
-          details: { ...resolved },
+          details: { decision: resolved.decision, resolved_by: resolved.resolved_by },
         });
       }
       throw new DaemonError("daemon.approval_not_found", `No approval ${approvalId}.`);
+    }
+    if (pending.requiresDigest && answer.actionDigest === undefined) {
+      throw new DaemonError(
+        "daemon.approval_action_mismatch",
+        "This action was too large to send inline; answer with the action_digest of what you reviewed.",
+        { details: { action_digest: pending.info.action_digest } },
+      );
+    }
+    if (answer.actionDigest !== undefined && answer.actionDigest !== pending.info.action_digest) {
+      throw new DaemonError("daemon.approval_action_mismatch", "The action changed since it was shown.", {
+        details: { action_digest: pending.info.action_digest },
+      });
     }
     if (answer.updatedInput !== undefined && !pending.supportsUpdatedInput()) {
       throw new DaemonError("daemon.updated_input_unsupported", "This runner cannot replace a tool's input.");
@@ -235,22 +294,29 @@ export class ApprovalBroker {
       resolvedBy: answer.resolvedBy,
       ...(answer.reason === undefined ? {} : { reason: answer.reason }),
       ...(answer.updatedInput === undefined ? {} : { updatedInput: answer.updatedInput }),
+      ...(answer.actor === undefined ? {} : { actor: answer.actor }),
     };
-    this.#record(pending.sessionId, outcome);
+    this.#record(pending.sessionId, outcome, answerKey(answer));
     this.#o.onPendingChange(pending.sessionId);
     pending.resolve(outcome);
     return outcome;
   }
 
-  #record(sessionId: string, outcome: ApprovalOutcome): void {
+  #record(sessionId: string, outcome: ApprovalOutcome, key = ""): void {
     if (this.#resolved.size >= MAX_REMEMBERED) this.#resolved.delete(this.#resolved.keys().next().value!);
-    this.#resolved.set(outcome.approvalId, { decision: outcome.decision, resolved_by: outcome.resolvedBy });
+    this.#resolved.set(outcome.approvalId, {
+      decision: outcome.decision,
+      resolved_by: outcome.resolvedBy,
+      answerKey: key,
+      result: structuredClone(outcome),
+    });
     this.#o.emit(sessionId, {
       type: "approval_resolved",
       approval_id: outcome.approvalId,
       decision: outcome.decision,
       resolved_by: outcome.resolvedBy,
       ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+      ...(outcome.actor === undefined ? {} : { actor: outcome.actor }),
     });
   }
 }

@@ -1,4 +1,4 @@
-import { DaemonError, type DaemonErrorCode, isDaemonError } from "../errors.js";
+import { DaemonError, isDaemonError } from "../errors.js";
 import {
   type ClientHandshakePayload,
   ClientHandshakePayload as ClientPayloadSchema,
@@ -29,14 +29,6 @@ export interface OpenedChannel {
   channel: SecureChannel;
   daemon: DaemonHandshakePayload;
 }
-
-const KNOWN_REJECT_CODES = new Set<string>([
-  "daemon.peer_unknown",
-  "daemon.pair_offer_invalid",
-  "daemon.forbidden",
-  "daemon.shutting_down",
-  "channel.protocol_error",
-]);
 
 const parsePayload = <T>(
   bytes: Uint8Array,
@@ -80,11 +72,12 @@ export async function openChannel(pipe: FramePipe, options: OpenChannelOptions):
     pipe.send(encodeFrame("handshake", await hs.writeMessage(utf8.encode(JSON.stringify(options.payload)))));
     const frame = await nextFrame(pipe, "the daemon's handshake");
     if (frame.kind === "reject") {
-      // Unauthenticated: anyone on the path (a relay) can forge it. Report it, never act on it destructively
-      // (wire 4.1): no forgetting the daemon, no deleting keys or pairings.
+      // Unauthenticated: anyone on the path (a relay) can forge it, so it gets its own code and the claimed code
+      // only in details. Never act on it destructively (wire 4.1): no forgetting the daemon, no deleting keys.
       const reject = decodeReject(frame.body);
-      const code = (KNOWN_REJECT_CODES.has(reject.code) ? reject.code : "channel.protocol_error") as DaemonErrorCode;
-      throw new DaemonError(code, reject.message, { details: { reject, advisory: true } });
+      throw new DaemonError("channel.rejected", `Rejected (unauthenticated): ${reject.message}`, {
+        details: { reject, advisory: true },
+      });
     }
     if (frame.kind !== "handshake") throw new DaemonError("channel.protocol_error", `Unexpected ${frame.kind} frame.`);
     const daemon = parsePayload(await hs.readMessage(frame.body), DaemonHandshakePayload);
@@ -150,7 +143,9 @@ export async function acceptChannel(pipe: FramePipe, hooks: AcceptHooks): Promis
     };
     let psk: Uint8Array | undefined;
     if (preamble.mode === "pair") {
-      if (!hooks.pskFor) throw new DaemonError("daemon.pair_offer_invalid", "Pairing is not enabled.");
+      if (!hooks.pskFor || !hooks.established) {
+        throw new DaemonError("daemon.pair_offer_invalid", "Pairing is not enabled.");
+      }
       psk = await hooks.pskFor(preamble.offer_id);
     }
     const hs = await HandshakeState.create({

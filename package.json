@@ -16,8 +16,10 @@
     "url": "git+https://github.com/viewportai/daemon.git"
   },
   "bugs": {
-    "url": "https://github.com/viewportai/daemon/issues"
+    "url": "https://github.com/viewportai/daemon/issues",
+    "email": "hello@getviewport.com"
   },
+  "author": "Viewport <hello@getviewport.com>",
   "homepage": "https://docs.getviewport.com/daemon",
   "keywords": [
     "agents",
