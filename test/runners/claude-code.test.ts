@@ -1,0 +1,508 @@
+import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { describe, expect, test } from "vitest";
+import type { SessionEvent } from "../../src/protocol/events.js";
+import { ClaudeEventMapper, resultError } from "../../src/runners/claude-code/events.js";
+import {
+  type ClaudeQuery,
+  type ClaudeQueryHandle,
+  claudeCodeRunner,
+  INTERRUPT_GRACE_MS,
+} from "../../src/runners/claude-code/index.js";
+import { parseClaudeCodeOptions } from "../../src/runners/claude-code/options.js";
+import { createTestSupervisor, type TestSupervisor } from "../../src/testing/index.js";
+import { waitFor } from "../helpers.js";
+import { recordingIO } from "./io.js";
+
+// ---- SDK message builders (only the fields the runner reads) ----
+
+const SESSION = "6f1c2d4e-0000-4000-8000-000000000001";
+const sdk = (m: Record<string, unknown>) => m as unknown as SDKMessage;
+const init = (session_id = SESSION) => sdk({ type: "system", subtype: "init", session_id, model: "claude-x" });
+const streamStart = (id: string) =>
+  sdk({ type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id } } });
+const blockStart = (index: number, type = "text") =>
+  sdk({
+    type: "stream_event",
+    parent_tool_use_id: null,
+    event: { type: "content_block_start", index, content_block: { type } },
+  });
+const delta = (index: number, text: string, parent: string | null = null) =>
+  sdk({
+    type: "stream_event",
+    parent_tool_use_id: parent,
+    event: { type: "content_block_delta", index, delta: { type: "text_delta", text } },
+  });
+const assistant = (id: string, content: unknown[], parent: string | null = null) =>
+  sdk({ type: "assistant", parent_tool_use_id: parent, message: { id, content } });
+const text = (t: string) => ({ type: "text", text: t });
+const toolUse = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
+const toolResult = (tool_use_id: string, content: unknown, is_error = false) =>
+  sdk({
+    type: "user",
+    parent_tool_use_id: null,
+    message: { content: [{ type: "tool_result", tool_use_id, content, is_error }] },
+  });
+const usage = (input: number, output: number, cost: number, cacheRead = 0, cacheWrite = 0) => ({
+  inputTokens: input,
+  outputTokens: output,
+  cacheReadInputTokens: cacheRead,
+  cacheCreationInputTokens: cacheWrite,
+  costUSD: cost,
+});
+const result = (modelUsage: Record<string, ReturnType<typeof usage>> = {}, extra: Record<string, unknown> = {}) =>
+  sdk({ type: "result", subtype: "success", is_error: false, result: "ok", modelUsage, ...extra });
+const errorResult = (subtype: string, errors: string[]) =>
+  sdk({ type: "result", subtype, is_error: true, errors, modelUsage: {} });
+
+// ---- a scripted query() ----
+
+type Step =
+  | SDKMessage
+  | { ask: { tool: string; input: Record<string, unknown>; id: string } }
+  /** Wait for interrupt (then end with an error result, as Claude Code does) or, when `deaf`, only for abort. */
+  | { hang: "interruptible" | "deaf" }
+  | { throws: Error }
+  | { stderr: string };
+
+interface Call {
+  prompt: string;
+  options: Options;
+  interrupts: number;
+  closed: boolean;
+  answers: (PermissionResult | null)[];
+}
+
+/** Each `query()` call plays the next script. `interrupt()` ends the turn the way Claude Code does. */
+function fakeClaude(...scripts: Step[][]) {
+  const calls: Call[] = [];
+  const query: ClaudeQuery = ({ prompt, options = {} }) => {
+    const script = scripts[calls.length] ?? [result()];
+    const call: Call = { prompt, options, interrupts: 0, closed: false, answers: [] };
+    calls.push(call);
+    let wake: (() => void) | undefined;
+    let deaf = false;
+    const stopped = () =>
+      (call.interrupts > 0 && !deaf) || call.closed || options.abortController?.signal.aborted === true;
+    options.abortController?.signal.addEventListener("abort", () => wake?.());
+    async function* play(): AsyncGenerator<SDKMessage> {
+      for (const step of script) {
+        if (call.closed) return;
+        if (options.abortController?.signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        if ("hang" in step) {
+          deaf = step.hang === "deaf";
+          await new Promise<void>((resolve) => {
+            wake = () => {
+              if (stopped()) resolve();
+            };
+            wake();
+          });
+          if (options.abortController?.signal.aborted)
+            throw Object.assign(new Error("aborted"), { name: "AbortError" });
+          if (call.closed) return;
+          if (call.interrupts > 0) {
+            yield errorResult("error_during_execution", ["interrupted"]);
+            return;
+          }
+          continue;
+        }
+        if ("throws" in step) throw step.throws;
+        if ("stderr" in step) {
+          options.stderr?.(step.stderr);
+          continue;
+        }
+        if ("ask" in step) {
+          const ac = new AbortController();
+          const answer = await options.canUseTool!(step.ask.tool, step.ask.input, {
+            signal: ac.signal,
+            toolUseID: step.ask.id,
+            title: `Claude wants to use ${step.ask.tool}`,
+          } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+          call.answers.push(answer);
+          continue;
+        }
+        yield step;
+      }
+    }
+    const generator = play();
+    const handle: ClaudeQueryHandle = {
+      [Symbol.asyncIterator]: () => generator,
+      async interrupt() {
+        call.interrupts += 1;
+        wake?.();
+      },
+      close() {
+        call.closed = true;
+        wake?.();
+      },
+    };
+    return handle;
+  };
+  return { query, calls };
+}
+
+function supervisorWith(fake: { query: ClaudeQuery }, options: Parameters<typeof createTestSupervisor>[0] = {}) {
+  return createTestSupervisor({
+    runners: [claudeCodeRunner({ loadQuery: async () => fake.query })],
+    ...options,
+  });
+}
+
+const ofType = <T extends SessionEvent["type"]>(events: readonly SessionEvent[], type: T) =>
+  events.filter((e): e is Extract<SessionEvent, { type: T }> => e.type === type);
+
+async function run(supervisor: TestSupervisor, options: Record<string, unknown> = {}) {
+  return supervisor.run("claude-code", { prompt: "fix the build", cwd: "/work", ...options } as never);
+}
+
+describe("claude-code runner: events", () => {
+  test("streams partials, then finals with the same message id; tools and usage become events", async () => {
+    const fake = fakeClaude([
+      init(),
+      streamStart("api_1"),
+      blockStart(0),
+      delta(0, "Look"),
+      delta(0, "ing"),
+      delta(0, ""),
+      blockStart(1, "tool_use"),
+      assistant("api_1", [text("Looking"), toolUse("tu_1", "Bash", { command: "ls" })]),
+      toolResult("tu_1", "a.ts\nb.ts"),
+      assistant("api_2", [toolUse("tu_2", "Read", "raw")]),
+      toolResult("tu_2", [{ type: "text", text: "no such file" }, { type: "image" }], true),
+      assistant("api_3", [text("Done."), text(""), { type: "thinking", thinking: "hm" }]),
+      result({ "claude-x": usage(100, 20, 0.5, 10, 5) }),
+    ]);
+    const supervisor = supervisorWith(fake);
+    const res = await run(supervisor);
+    expect(res).toMatchObject({ status: "exited", exitCode: 0 });
+    const session = (await supervisor.list())[0]!;
+    expect(session.agent_session_id).toBe(SESSION);
+
+    const messages = ofType(res.events, "message");
+    expect(messages.map((m) => [m.role, m.content, m.partial ?? false])).toEqual([
+      ["user", "fix the build", false],
+      ["assistant", "Look", true],
+      ["assistant", "ing", true],
+      ["assistant", "Looking", false],
+      ["assistant", "Done.", false],
+    ]);
+    expect(messages[1]!.message_id).toBe(messages[3]!.message_id);
+    expect(messages[4]!.message_id).not.toBe(messages[3]!.message_id);
+
+    expect(ofType(res.events, "tool_call").map(({ seq, at, type, ...t }) => t)).toEqual([
+      { call_id: "tu_1", tool_name: "Bash", args: { command: "ls" }, status: "started" },
+      { call_id: "tu_1", tool_name: "Bash", args: { command: "ls" }, status: "completed", result: "a.ts\nb.ts" },
+      { call_id: "tu_2", tool_name: "Read", args: { input: "raw" }, status: "started" },
+      {
+        call_id: "tu_2",
+        tool_name: "Read",
+        args: { input: "raw" },
+        status: "failed",
+        error: { type: "tool_error", message: "no such file\n[image]" },
+      },
+    ]);
+    expect(ofType(res.events, "model_call").map(({ model, usage }) => ({ model, usage }))).toEqual([
+      {
+        model: "claude-x",
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10, cache_write_tokens: 5, cost_usd: 0.5 },
+      },
+    ]);
+    expect(fake.calls[0]!.options).toMatchObject({ cwd: "/work", includePartialMessages: true });
+    expect(fake.calls[0]!.options.resume).toBeUndefined();
+  });
+
+  test("subagent text stays hidden, its tool calls show; stderr becomes output", async () => {
+    const fake = fakeClaude([
+      { stderr: "warming up\n" },
+      delta(0, "sub text", "tu_task"),
+      assistant("api_s", [text("sub final"), toolUse("tu_s", "Grep", { pattern: "x" })], "tu_task"),
+      toolResult("tu_s", undefined),
+      toolResult("tu_unknown", "orphan"),
+      sdk({ type: "user", parent_tool_use_id: null, message: { content: "plain user text" } }),
+      sdk({ type: "system", subtype: "status" }),
+      sdk({ type: "tool_progress" }),
+      result(),
+    ]);
+    const res = await run(supervisorWith(fake));
+    expect(ofType(res.events, "message").map((m) => m.role)).toEqual(["user"]);
+    expect(ofType(res.events, "tool_call").map((t) => [t.call_id, t.tool_name, t.status, t.result])).toEqual([
+      ["tu_s", "Grep", "started", undefined],
+      ["tu_s", "Grep", "completed", ""],
+      ["tu_unknown", "unknown", "completed", "orphan"],
+    ]);
+    expect(ofType(res.events, "output")).toMatchObject([{ stream: "stderr", data: "warming up\n" }]);
+    expect(ofType(res.events, "model_call")).toEqual([]);
+  });
+
+  test("usage is reported per model as the change since the previous result", () => {
+    const { io, events } = recordingIO();
+    const mapper = new ClaudeEventMapper(io);
+    mapper.handle(result({ a: usage(10, 1, 0.1) }));
+    mapper.handle(result({ a: usage(25, 3, 0.25), b: usage(5, 5, 0.05) }));
+    mapper.handle(result({ a: usage(25, 3, 0.25) })); // nothing new
+    mapper.handle(result({ a: usage(4, 1, 0.01) })); // totals reset (/clear)
+    expect(
+      events.map((e) => (e.type === "model_call" ? [e.model, e.usage.input_tokens, e.usage.output_tokens] : e)),
+    ).toEqual([
+      ["a", 10, 1],
+      ["a", 15, 2],
+      ["b", 5, 5],
+      ["a", 4, 1],
+    ]);
+  });
+
+  test("text ids are remembered for a bounded number of API messages", () => {
+    const { io, events } = recordingIO();
+    const mapper = new ClaudeEventMapper(io);
+    mapper.handle(streamStart("first"));
+    mapper.handle(blockStart(0));
+    for (let i = 0; i < 40; i++) mapper.handle(assistant(`m${i}`, [text("x")]));
+    mapper.handle(assistant("first", [text("late final")]));
+    const late = events.at(-1);
+    expect(late).toMatchObject({ type: "message", content: "late final" });
+    expect(late).not.toMatchObject({ message_id: "msg_00000000000000000000000001" });
+    // a delta for a block that never started is ignored
+    mapper.handle(delta(7, "stray"));
+    expect(events.at(-1)).toBe(late);
+  });
+
+  test("resultError: success is fine; errors name the first non-empty message, else the subtype", () => {
+    expect(resultError(result() as never)).toBeUndefined();
+    expect(resultError(errorResult("error_max_turns", ["", "too many turns"]) as never)?.message).toBe(
+      "Claude Code turn failed: too many turns",
+    );
+    expect(resultError(errorResult("error_max_budget_usd", []) as never)).toMatchObject({
+      code: "daemon.runner_failed",
+      details: { subtype: "error_max_budget_usd" },
+    });
+    expect(resultError(result({}, { is_error: true, result: "API Error: 529" }) as never)?.message).toBe(
+      "Claude Code turn failed: API Error: 529",
+    );
+  });
+});
+
+describe("claude-code runner: approvals", () => {
+  const ask = { ask: { tool: "Bash", input: { command: "rm -rf build" }, id: "tu_9" } };
+
+  test("canUseTool goes through the approval handler", async () => {
+    const fake = fakeClaude([ask, result()]);
+    const supervisor = supervisorWith(fake, { approvals: () => "allow" });
+    const res = await run(supervisor);
+    expect(fake.calls[0]!.answers).toEqual([
+      { behavior: "allow", updatedInput: { command: "rm -rf build" }, toolUseID: "tu_9" },
+    ]);
+    expect(ofType(res.events, "approval_requested")[0]).toMatchObject({
+      action: { tool_name: "Bash", args: { command: "rm -rf build" }, call_id: "tu_9" },
+      reason: "Claude wants to use Bash",
+    });
+  });
+
+  test("a denial carries the reason back to Claude", async () => {
+    const fake = fakeClaude([ask, result()]);
+    const supervisor = supervisorWith(fake, {
+      approvals: () => ({ effect: "deny", reason: "not in CI" }),
+    });
+    await run(supervisor);
+    expect(fake.calls[0]!.answers).toEqual([{ behavior: "deny", message: "not in CI", toolUseID: "tu_9" }]);
+  });
+
+  test("a denial without a reason gets a default message", async () => {
+    const fake = fakeClaude([ask, result()]);
+    await run(supervisorWith(fake, { approvals: () => "deny" }));
+    expect(fake.calls[0]!.answers[0]).toMatchObject({ behavior: "deny", message: "Denied by the operator." });
+  });
+
+  test("a human may approve with updated_input, which replaces the tool input", async () => {
+    const fake = fakeClaude([ask, result()]);
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { prompt: "go" });
+    for await (const pending of session.approvals()) {
+      await pending.approve({ updatedInput: { command: "rm -rf build/tmp" } });
+      break;
+    }
+    await session.result();
+    expect(fake.calls[0]!.answers).toEqual([
+      { behavior: "allow", updatedInput: { command: "rm -rf build/tmp" }, toolUseID: "tu_9" },
+    ]);
+  });
+
+  test("an updated_input that is not an object denies (fail closed)", async () => {
+    const fake = fakeClaude([ask, result()]);
+    await run(supervisorWith(fake, { approvals: () => ({ effect: "allow", updatedInput: ["rm"] }) }));
+    expect(fake.calls[0]!.answers[0]).toMatchObject({
+      behavior: "deny",
+      message: "The approved updated_input is not an object.",
+    });
+  });
+});
+
+describe("claude-code runner: exit and errors", () => {
+  test("a failed result fails a one-shot session", async () => {
+    const fake = fakeClaude([init(), errorResult("error_max_turns", ["Reached maximum number of turns (3)"])]);
+    const res = await run(supervisorWith(fake));
+    expect(res.status).toBe("failed");
+    expect(ofType(res.events, "error")[0]!.error).toMatchObject({
+      code: "daemon.runner_failed",
+      message: "Claude Code turn failed: Reached maximum number of turns (3)",
+    });
+  });
+
+  test("an SDK that throws (Claude Code exited) fails the session", async () => {
+    const fake = fakeClaude([init(), { throws: new Error("Claude Code process exited with code 1") }]);
+    const res = await run(supervisorWith(fake));
+    expect(res.status).toBe("failed");
+    expect(ofType(res.events, "error")[0]!.error.message).toBe("Claude Code process exited with code 1");
+  });
+
+  test("interrupt asks Claude Code to stop; a one-shot session exits 130", async () => {
+    const fake = fakeClaude([init(), { hang: "interruptible" }]);
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { prompt: "long task" });
+    await waitFor(() => fake.calls.length === 1 && session.info.status === "running");
+    await session.interrupt();
+    const res = await session.result();
+    expect(res).toMatchObject({ status: "exited", exitCode: 130 });
+    expect(fake.calls[0]!.interrupts).toBe(1);
+    expect(supervisor.clock.pending).toBe(0); // the abort fallback was cleared
+  });
+
+  test("a turn that ignores interrupt is aborted after the grace period", async () => {
+    const fake = fakeClaude([init(), { hang: "deaf" }]);
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { prompt: "stubborn" });
+    await waitFor(() => fake.calls.length === 1);
+    await session.interrupt();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fake.calls[0]!.options.abortController!.signal.aborted).toBe(false);
+    supervisor.clock.advance(INTERRUPT_GRACE_MS);
+    const res = await session.result();
+    expect(fake.calls[0]!.options.abortController!.signal.aborted).toBe(true);
+    expect(res).toMatchObject({ status: "exited", exitCode: 130 });
+  });
+
+  test("stop closes the live query and the session is stopped", async () => {
+    const fake = fakeClaude([init(), { hang: "interruptible" }]);
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { prompt: "x" });
+    await waitFor(() => fake.calls.length === 1);
+    const info = await session.stop({ graceMs: 100 });
+    expect(info).toMatchObject({ status: "stopped", exit_code: null });
+    expect(fake.calls[0]!.interrupts).toBe(1);
+  });
+
+  test("a missing SDK fails start with runner_unavailable, and probe says why", async () => {
+    const missing = Object.assign(new Error("not found"), { code: "ERR_MODULE_NOT_FOUND" });
+    const runner = claudeCodeRunner({ loadQuery: () => Promise.reject(missing) });
+    const probe = await runner.probe();
+    expect(probe).toMatchObject({ name: "claude-code", available: false, capabilities: { approvals: true } });
+    expect(probe.reason).toContain("npm install @anthropic-ai/claude-agent-sdk");
+    const supervisor = createTestSupervisor({ runners: [runner] });
+    const res = await supervisor.run("claude-code", { prompt: "x" });
+    expect(res.status).toBe("failed");
+    expect(ofType(res.events, "error")[0]!.error.code).toBe("daemon.runner_unavailable");
+  });
+
+  test("the built-in loads the installed SDK", async () => {
+    const info = await claudeCodeRunner().probe();
+    expect(info).toEqual({
+      name: "claude-code",
+      available: true,
+      capabilities: { terminal: false, approvals: true, structured_events: true, resume: true },
+    });
+  });
+});
+
+describe("claude-code runner: turns and options", () => {
+  test("interactive: each input is a turn that resumes the Claude session", async () => {
+    const fake = fakeClaude(
+      [init(), assistant("a1", [text("hi")]), result({ m: usage(10, 1, 0.1) })],
+      [init(), assistant("a2", [text("again")]), result({ m: usage(30, 4, 0.3) })],
+    );
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { interactive: true });
+    await waitFor(() => session.info.status === "waiting_input");
+    await session.input("hello");
+    await waitFor(() => fake.calls.length === 1 && session.info.status === "waiting_input");
+    await session.input("more");
+    await waitFor(() => fake.calls.length === 2 && session.info.status === "waiting_input");
+    const info = await session.stop();
+    expect(info.status).toBe("stopped");
+    expect(fake.calls.map((c) => [c.prompt, c.options.resume])).toEqual([
+      ["hello", undefined],
+      ["more", SESSION],
+    ]);
+    const res = await session.result();
+    expect(ofType(res.events, "model_call").map((m) => m.usage.input_tokens)).toEqual([10, 20]);
+  });
+
+  test("an interactive turn error is an error event and the session keeps going", async () => {
+    const fake = fakeClaude([errorResult("error_during_execution", ["overloaded"])], [result()]);
+    const supervisor = supervisorWith(fake);
+    const session = await supervisor.start("claude-code", { prompt: "a", interactive: true });
+    await waitFor(() => session.info.status === "waiting_input");
+    await session.input("b");
+    await waitFor(() => fake.calls.length === 2 && session.info.status === "waiting_input");
+    await session.stop();
+    const res = await session.result();
+    expect(ofType(res.events, "error").map((e) => e.error.message)).toEqual(["Claude Code turn failed: overloaded"]);
+  });
+
+  test("options map onto the SDK options", async () => {
+    const fake = fakeClaude([result()]);
+    const supervisor = supervisorWith(fake, { baseEnv: { PATH: "/bin", VIEWPORT_DAEMON_RELAY_TOKEN: "t" } });
+    await run(supervisor, {
+      model: "claude-sonnet-x",
+      resume: "prev-session",
+      permissionMode: "bypassPermissions",
+      allowedTools: ["Read"],
+      disallowedTools: ["WebFetch"],
+      systemPrompt: "",
+      maxTurns: 3,
+      maxBudgetUsd: 1.5,
+      executable: "/opt/claude",
+    });
+    const options = fake.calls[0]!.options;
+    expect(options).toMatchObject({
+      model: "claude-sonnet-x",
+      resume: "prev-session",
+      permissionMode: "bypassPermissions",
+      allowDangerouslySkipPermissions: true,
+      allowedTools: ["Read"],
+      disallowedTools: ["WebFetch"],
+      systemPrompt: "",
+      maxTurns: 3,
+      maxBudgetUsd: 1.5,
+      pathToClaudeCodeExecutable: "/opt/claude",
+      env: { PATH: "/bin" },
+    });
+    expect(options.env).not.toHaveProperty("VIEWPORT_DAEMON_RELAY_TOKEN");
+    expect((await supervisor.list())[0]!.agent_session_id).toBe("prev-session");
+  });
+
+  test("permissionMode other than bypass does not skip permissions", async () => {
+    const fake = fakeClaude([result()]);
+    await run(supervisorWith(fake), { permissionMode: "acceptEdits" });
+    expect(fake.calls[0]!.options.permissionMode).toBe("acceptEdits");
+    expect(fake.calls[0]!.options.allowDangerouslySkipPermissions).toBeUndefined();
+  });
+
+  test("invalid options are rejected before a session exists", async () => {
+    const supervisor = supervisorWith(fakeClaude());
+    await expect(supervisor.start("claude-code", { maxTurns: 0 } as never)).rejects.toMatchObject({
+      code: "daemon.invalid_request",
+    });
+    await expect(supervisor.start("claude-code", { permissionMode: "yolo" } as never)).rejects.toMatchObject({
+      code: "daemon.invalid_request",
+    });
+    expect(await supervisor.list()).toEqual([]);
+  });
+
+  test("parseClaudeCodeOptions accepts the documented options and rejects unknown keys", () => {
+    expect(parseClaudeCodeOptions({ interactive: false, allowedTools: ["Bash"] })).toEqual({
+      interactive: false,
+      allowedTools: ["Bash"],
+    });
+    expect(() => parseClaudeCodeOptions({ permission_mode: "plan" })).toThrow(/claude-code runner/);
+    expect(() => parseClaudeCodeOptions({ maxBudgetUsd: -1 })).toThrow();
+    expect(() => parseClaudeCodeOptions({ resume: "" })).toThrow();
+  });
+});

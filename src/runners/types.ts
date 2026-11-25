@@ -4,6 +4,7 @@ import type { Logger } from "../logger.js";
 import type { Action } from "../protocol/common.js";
 import type { SessionEventInit } from "../protocol/events.js";
 import type { RunnerInfo } from "../protocol/info.js";
+import type { ClaudeCodeOptions } from "./claude-code/options.js";
 import type { CommandOptions } from "./command/options.js";
 
 /**
@@ -13,6 +14,7 @@ import type { CommandOptions } from "./command/options.js";
  */
 export interface RunnerOptions {
   command: CommandOptions;
+  "claude-code": ClaudeCodeOptions;
 }
 
 /** Options every runner accepts. */

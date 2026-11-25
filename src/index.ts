@@ -23,6 +23,13 @@ export type { Logger } from "./logger.js";
 export type { Action, ErrorShape, Role, Status } from "./protocol/common.js";
 export type * from "./protocol/events.js";
 export type { PeerInfo, PendingApprovalInfo, RunnerCapabilities, RunnerInfo, SessionInfo } from "./protocol/info.js";
+export {
+  type ClaudeCodeOptions,
+  type ClaudeCodeRunnerOptions,
+  type ClaudeQuery,
+  type ClaudeQueryHandle,
+  claudeCodeRunner,
+} from "./runners/claude-code/index.js";
 export { type CommandOptions, type CommandRunnerOptions, commandRunner } from "./runners/command/index.js";
 export type {
   CommonStartOptions,

@@ -308,7 +308,7 @@ describe("supervisor", () => {
     expect(await supervisor.list({ status: ["running"] })).toEqual([]);
     expect(await supervisor.get("ses_00000000000000000000000099")).toBeUndefined();
     const runners = await supervisor.runners();
-    expect(runners.map((r) => r.name).sort()).toEqual(["agent", "command"]);
+    expect(runners.map((r) => r.name).sort()).toEqual(["agent", "claude-code", "command"]);
     expect((await supervisor.identity()).publicKey).toHaveLength(32);
   });
 

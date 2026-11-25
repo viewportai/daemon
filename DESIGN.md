@@ -237,6 +237,15 @@ Built-ins:
 - Library-only error codes beyond wire 8: `daemon.invalid_pair_link`, `daemon.invalid_identity`,
   `daemon.store_locked`, `daemon.store_corrupt`, `daemon.runner_failed`, `daemon.input_unsupported`,
   `channel.decrypt_failed`.
+- Structured agent runners share one turn loop (`runners/agent/conversation.ts`). One-shot (a prompt, no
+  `interactive`) exits 0 after the queue drains, 130 when the last turn was interrupted, and fails the session
+  when the last turn failed. Interactive (no prompt, or `interactive: true`) reports `waiting_input` between
+  turns, turns a failed turn into an `error` event and keeps going. Input queued during a turn runs next.
+- `claude-code`: one `query()` per turn with `resume` set to the Claude session id from the `init` message.
+  `model_call` is one event per model from `modelUsage`, as the change since the previous result: the SDK
+  reports running totals, so raw values would double count across turns. A session started with `resume`
+  reports the earlier turns' usage on its first result. An `updated_input` that is not an object denies the
+  tool call (fail closed). Claude Code's stderr becomes `output` on `stderr`.
 - The channel driver (`openChannel` / `acceptChannel` over `FramePipe`) lives in `src/channel/handshake.ts`, so
   server, relay client and viewer client share one tested handshake. Pair-mode hooks: `pskFor(offerId)`,
   `onPairAttemptFailed(offerId)`, `admit(...)`.
@@ -347,8 +356,9 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Supervisor core: supervisor, session, approvals, events + `toTrajectory`, errors, clock, ids, env, stores (memory, file)
 - [x] Runner: `command` (PTY via node-pty, pipes fallback)
 - [x] Testing: fakeRunner + steps, createTestSupervisor, FakeClock, SequentialIds, vitest matchers
-- [x] Tests: 167, lines 96.7%, statements 94.8%, functions 93.9%, branches 86.4%
-- [ ] Runners: claude-code, codex, gemini-cli (inputs in `legacy/src/adapters`)
+- [x] Tests: 225, lines 97.0%, statements 95.1%, functions 94.4%, branches 88.1%
+- [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
+- [ ] Runners: codex, gemini-cli (inputs in `legacy/src/adapters`)
 - [ ] Server: `serve()` local socket (token, Origin rejection) + direct channel on `acceptChannel`; pairing offers and peer store
 - [ ] Relay client (`connectRelay`), in-process relay stand-in for tests, viewer client (`connect`, `pair`, RemoteSession), `pairedViewer()`
 - [ ] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue

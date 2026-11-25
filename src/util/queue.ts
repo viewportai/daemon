@@ -29,6 +29,11 @@ export class AsyncQueue<T> implements AsyncIterableIterator<T> {
     waiter?.({ value: undefined, done: true });
   }
 
+  /** Items waiting to be consumed. */
+  get size(): number {
+    return this.#items.length;
+  }
+
   get ended(): boolean {
     return this.#done && this.#items.length === 0;
   }

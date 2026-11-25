@@ -15,6 +15,7 @@ import {
   MAX_LIST_LIMIT,
 } from "./protocol/constants.js";
 import type { RunnerInfo, SessionInfo } from "./protocol/info.js";
+import { claudeCodeRunner } from "./runners/claude-code/index.js";
 import { commandRunner } from "./runners/command/index.js";
 import { RunnerRegistry } from "./runners/registry.js";
 import type {
@@ -118,7 +119,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
     this.#ids = options.ids ?? ulidIds(this.#clock);
     this.#logger = options.logger ?? silentLogger;
     this.#store = options.store ?? (options.home ? fileStore(options.home, { clock: this.#clock }) : memoryStore());
-    this.#registry = new RunnerRegistry([commandRunner(), ...(options.runners ?? [])]);
+    this.#registry = new RunnerRegistry([commandRunner(), claudeCodeRunner(), ...(options.runners ?? [])]);
     this.#maxSessions = options.maxSessions ?? 16;
     this.#broker = new ApprovalBroker({
       ...(options.approvals ? { policy: options.approvals } : {}),
