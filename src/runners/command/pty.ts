@@ -1,0 +1,106 @@
+import { DaemonError } from "../../errors.js";
+import type { RunnerExit, RunnerIO, RunnerProcess } from "../types.js";
+import { OutputChunker } from "./output.js";
+import { terminateGroup } from "./process-group.js";
+import { ensurePtyHelperExecutable } from "./pty-preflight.js";
+import { resolveCommand } from "./resolve.js";
+
+/** The slice of node-pty the runner uses. */
+export interface PtyModule {
+  spawn(
+    file: string,
+    args: string[],
+    options: { name: string; cols: number; rows: number; cwd: string; env: Record<string, string>; encoding: null },
+  ): PtyHandle;
+}
+
+export interface PtyHandle {
+  readonly pid: number;
+  onData(listener: (data: string | Uint8Array) => void): unknown;
+  onExit(listener: (event: { exitCode: number; signal?: number }) => void): unknown;
+  write(data: string | Uint8Array): void;
+  resize(cols: number, rows: number): void;
+  kill(signal?: string): void;
+}
+
+let cached: Promise<PtyModule | undefined> | undefined;
+
+/** node-pty if it is installed and usable here; `undefined` otherwise (the runner falls back to pipes). */
+export function loadNodePty(): Promise<PtyModule | undefined> {
+  cached ??= (async () => {
+    if (process.platform === "win32") return undefined;
+    try {
+      const mod = (await import("node-pty")) as unknown as PtyModule & { default?: PtyModule };
+      ensurePtyHelperExecutable();
+      return typeof mod.spawn === "function" ? mod : mod.default;
+    } catch {
+      return undefined;
+    }
+  })();
+  return cached;
+}
+
+const SIGNALS: Record<number, string> = {
+  1: "SIGHUP",
+  2: "SIGINT",
+  3: "SIGQUIT",
+  6: "SIGABRT",
+  9: "SIGKILL",
+  13: "SIGPIPE",
+  15: "SIGTERM",
+};
+
+export interface PtySpec {
+  command: string;
+  args: string[];
+  cwd: string;
+  cols: number;
+  rows: number;
+}
+
+/** A real terminal (ported from owner-wip/2026 33b9919 task-runner/terminal.ts), streaming into events. */
+export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerProcess {
+  const handle = pty.spawn(resolveCommand(spec.command, io.env, spec.cwd), spec.args, {
+    name: "xterm-256color",
+    cols: spec.cols,
+    rows: spec.rows,
+    cwd: spec.cwd,
+    env: { TERM: "xterm-256color", ...io.env },
+    encoding: null,
+  });
+  const chunker = new OutputChunker((piece) => io.emit({ type: "output", stream: "pty", ...piece }));
+  let exited = false;
+  handle.onData((data) => chunker.push(typeof data === "string" ? new TextEncoder().encode(data) : data));
+  const done = new Promise<RunnerExit>((resolve) => {
+    handle.onExit(({ exitCode, signal }) => {
+      exited = true;
+      // node-pty can report exit before the last read drains; let pending data callbacks run first.
+      setImmediate(() => {
+        chunker.flush();
+        resolve(signal ? { exitCode: null, signal: SIGNALS[signal] ?? `SIG${signal}` } : { exitCode, signal: null });
+      });
+    });
+  });
+  const live = () => {
+    if (exited) throw new DaemonError("daemon.session_ended", "The process has exited.");
+  };
+  return {
+    exited: done,
+    async input(input) {
+      live();
+      handle.write(typeof input === "string" ? input : Buffer.from(input));
+    },
+    async resize(cols, rows) {
+      live();
+      handle.resize(cols, rows);
+    },
+    async interrupt() {
+      live();
+      handle.write("\x03"); // what Ctrl-C does: the line discipline signals the foreground job
+    },
+    async stop(graceMs) {
+      if (!exited) await terminateGroup(handle.pid, graceMs);
+      await done;
+    },
+  };
+}

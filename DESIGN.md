@@ -103,7 +103,7 @@ createSupervisor(options?: {
   approvals?: ApprovalHandler | { evaluate(action: Action): ApprovalDecision | Promise<ApprovalDecision> };
   approvalTimeoutMs?: number;            // 300_000, then deny
   maxSessions?: number;                  // 16 running at once; start() throws daemon.capacity
-  clock?: Clock; ids?: IdGenerator;      // injectable (FakeClock, SequentialIds in /testing)
+  clock?: Clock; ids?: IdGenerator;      // injectable (FakeClock, SequentialIds in /testing); IdGenerator is core's { next(prefix) }
   env?: EnvPolicy;                       // child env scrubbing, see wire 7
   logger?: Logger;                       // silent by default
 }): Supervisor
@@ -127,13 +127,14 @@ interface CommonStartOptions {
 }
 
 interface Supervisor {
-  readonly identity: Identity;
+  identity(): Promise<Identity>;         // async: loading identity.json and opening the store happen lazily
   start<R extends keyof RunnerOptions>(runner: R, options: RunnerOptions[R] & CommonStartOptions): Promise<Session>;
   run<R extends keyof RunnerOptions>(runner: R, options: RunnerOptions[R] & CommonStartOptions): Promise<SessionResult>;
   get(id: string): Promise<Session | undefined>;
   list(filter?: { status?: Status[]; limit?: number; before?: string }): Promise<SessionInfo[]>;
   watch(options?: { signal?: AbortSignal }): AsyncIterable<SessionInfo>;   // current sessions, then every change
   runners(): Promise<RunnerInfo[]>;
+  respond(approvalId: string, answer: { decision; reason?; updatedInput?; resolvedBy?: `peer:${string}` | "local" }): Promise<...>; // approval.respond
   close(options?: { graceMs?: number }): Promise<void>;                     // stops every session
 }
 
@@ -217,13 +218,41 @@ Built-ins:
 - `codex`: `@openai/codex-sdk` threads, `runStreamed`, items mapped to events. Optional peer.
 - `gemini-cli`: the `gemini` binary in a PTY (no structured events, no approvals today; capabilities say so).
 
+### 3.2 Decisions taken while building the foundation
+
+- `supervisor.identity()` is async (DESIGN draft had a sync property): `createSupervisor` stays sync and opens the
+  store and loads `identity.json` lazily. `serve()` and `connectRelay()` await it.
+- A handler that decides (`allow`/`deny`) still emits `approval_requested` then `approval_resolved` (`resolved_by:
+  "handler"`), with no `waiting_approval` status, so every decision is in the log and the trajectory. A handler that
+  throws or returns anything but `allow | deny | ask` denies (fail closed).
+- A runner abort while an approval is open resolves it `deny` with `resolved_by: "session_ended"`.
+- `status.previous` is `null` on the first status event (wire 3.7 does not say; documented in the schema).
+- Runners report only `running` and `waiting_input` (`io.setStatus`); every other transition is the supervisor's.
+  Events a runner emits after the terminal status are dropped: the log is closed.
+- Store write failures are logged and events are still fanned out (availability over durability). Events are
+  written to the OS per batch, not fsynced per event; records are fsynced.
+- `SequentialIds` keeps core's name and `next(prefix)` shape but yields ULID-shaped ids
+  (`ses_00000000000000000000000001`) because the wire schemas require them.
+- In PTY mode the program is resolved on `PATH` first so a missing binary fails the session like it does over pipes.
+- Library-only error codes beyond wire 8: `daemon.invalid_pair_link`, `daemon.invalid_identity`,
+  `daemon.store_locked`, `daemon.store_corrupt`, `daemon.runner_failed`, `daemon.input_unsupported`,
+  `channel.decrypt_failed`.
+- The channel driver (`openChannel` / `acceptChannel` over `FramePipe`) lives in `src/channel/handshake.ts`, so
+  server, relay client and viewer client share one tested handshake. Pair-mode hooks: `pskFor(offerId)`,
+  `onPairAttemptFailed(offerId)`, `admit(...)`.
+
 ## 4. Module map
 
 ```
 src/
   index.ts             public API
-  supervisor.ts        Supervisor, limits, lifecycle, fan-out
-  session.ts           Session handle, event cursor iterator
+  supervisor.ts        Supervisor, limits, lifecycle, control
+  session-core.ts      single writer per session: seq, persist then fan out
+  session.ts           Session handle: events/messages/approvals iterators, result, trajectory
+  stdio.ts             stdio: "inherit" (mirror output, forward stdin, resize)
+  identity-file.ts     node-only identity.json persistence
+  fs/atomic.ts         atomic 0600 writes, writer lock (ported)
+  util/                AsyncQueue, stableJson digest
   approvals.ts         approval broker: handler, humans, CAS, timeout
   events.ts            SessionEvent types (from protocol schemas), toTrajectory()
   errors.ts            DaemonError (code daemon.*), structurally ViewportError
@@ -310,13 +339,22 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 
 - [x] Wire contract (`docs/reference/wire-protocol.mdx`)
 - [x] DESIGN.md draft
-- [x] api-designer review (accepted changes applied to this file and the wire doc)
-- [ ] Carve: remove hosted modules, standalone install green
-- [ ] Protocol schemas + Noise channel + conformance vectors
-- [ ] Supervisor, session, approvals, stores
-- [ ] Runners: command (PTY port), claude-code, codex, gemini-cli
-- [ ] Server (local + direct), relay client, viewer client, pairing
-- [ ] CLI
-- [ ] Tooling: pnpm, biome, tsup, Makefile, release-please, CI
-- [ ] Docs, examples, hygiene
+- [x] api-designer review (accepted changes applied to this file and the wire doc; relay copy and relay DESIGN.md amended)
+- [x] Carve: hosted modules removed (c9006a9); replaced 0.31 modules deleted; porting inputs kept in `legacy/` (see `legacy/README.md`)
+- [x] Tooling: pnpm via corepack, biome, tsup (one entry per subpath), vitest + coverage-v8, Makefile; `make lint types test build` green
+- [x] Protocol: zod schemas for every L3 message and event, JSON Schema in `spec/schemas/daemon` (stale check in `make types` and a test)
+- [x] Channel: Noise IK / IKpsk1 on WebCrypto with official vectors, frames, identity, pair links, SAS, handshake driver
+- [x] Supervisor core: supervisor, session, approvals, events + `toTrajectory`, errors, clock, ids, env, stores (memory, file)
+- [x] Runner: `command` (PTY via node-pty, pipes fallback)
+- [x] Testing: fakeRunner + steps, createTestSupervisor, FakeClock, SequentialIds, vitest matchers
+- [x] Tests: 167, lines 96.7%, statements 94.8%, functions 93.9%, branches 86.4%
+- [ ] Runners: claude-code, codex, gemini-cli (inputs in `legacy/src/adapters`)
+- [ ] Server: `serve()` local socket (token, Origin rejection) + direct channel on `acceptChannel`; pairing offers and peer store
+- [ ] Relay client (`connectRelay`), in-process relay stand-in for tests, viewer client (`connect`, `pair`, RemoteSession), `pairedViewer()`
+- [ ] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
+- [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)
+- [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
+- [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
+- [ ] release-please, CI (pnpm + make check on Node 22/24, actions pinned by SHA); `.github/workflows/ci.yml` is still the 0.31 npm workflow
+- [ ] Docs (README and the 0.31 `docs/*.md` are stale), examples, hygiene, CHANGELOG
 - [ ] Adversarial review clean

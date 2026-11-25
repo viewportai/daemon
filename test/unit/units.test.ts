@@ -1,0 +1,373 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { describe, expect, test, vi } from "vitest";
+import { systemClock } from "../../src/clock.js";
+import { childEnv, MINIMAL_ENV_KEYS } from "../../src/env.js";
+import { DaemonError, isDaemonError, toErrorShape } from "../../src/errors.js";
+import { toTrajectory } from "../../src/events.js";
+import { readIdentityFile, writeIdentityFile } from "../../src/identity-file.js";
+import { encodeTime, ulidIds } from "../../src/ids.js";
+import { createSupervisor } from "../../src/index.js";
+import { silentLogger } from "../../src/logger.js";
+import type { SessionEvent } from "../../src/protocol/events.js";
+import { groupExists, terminateGroup } from "../../src/runners/command/process-group.js";
+import { ensurePtyHelperExecutable } from "../../src/runners/command/pty-preflight.js";
+import { resolveCommand } from "../../src/runners/command/resolve.js";
+import { RunnerRegistry } from "../../src/runners/registry.js";
+import { attachStdio } from "../../src/stdio.js";
+import {
+  createIdentity,
+  createTestSupervisor,
+  FakeClock,
+  fakeRunner,
+  output,
+  SequentialIds,
+  say,
+  waitForInput,
+} from "../../src/testing/index.js";
+import "../../src/testing/vitest.js";
+import { stableJson } from "../../src/util/digest.js";
+import { AsyncQueue } from "../../src/util/queue.js";
+
+declare module "../../src/runners/types.js" {
+  interface RunnerOptions {
+    agent: object;
+  }
+}
+
+describe("env", () => {
+  const base = {
+    PATH: "/bin",
+    HOME: "/h",
+    VIEWPORT_DAEMON_RELAY_TOKEN: "t0k",
+    viewport_x: "1",
+    ANTHROPIC_API_KEY: "k",
+    ALIAS: "t0k",
+    UNSET: undefined,
+  };
+  test("drops VIEWPORT_* and secret values, keeps agent credentials", () => {
+    expect(childEnv(base, { secrets: ["t0k", ""] })).toEqual({ PATH: "/bin", HOME: "/h", ANTHROPIC_API_KEY: "k" });
+  });
+  test("minimal inheritance, drop rules, set and per-session env in that order", () => {
+    expect(MINIMAL_ENV_KEYS).toContain("PATH");
+    const env = childEnv(base, { inherit: "minimal", drop: ["HOME", /^NOPE/], set: { A: "1", B: "1" } }, { B: "2" });
+    expect(env).toEqual({ PATH: "/bin", A: "1", B: "2" });
+  });
+});
+
+describe("ids and clocks", () => {
+  test("ulids are well formed and strictly increasing within a millisecond", () => {
+    const clock = new FakeClock();
+    const ids = ulidIds(clock);
+    const many = Array.from({ length: 200 }, () => ids.next("ses"));
+    for (const id of many) expect(id).toMatch(/^ses_[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect([...many].sort()).toEqual(many);
+    clock.advance(1);
+    expect(ids.next("apr") > `apr_${many.at(-1)!.slice(4)}`).toBe(true);
+    expect(encodeTime(0)).toBe("0000000000");
+    expect(ulidIds().next("off")).toMatch(/^off_/);
+  });
+
+  test("SequentialIds count per prefix in ULID shape", () => {
+    const ids = new SequentialIds();
+    expect(ids.next("ses")).toBe("ses_00000000000000000000000001");
+    expect(ids.next("ses")).toBe("ses_00000000000000000000000002");
+    for (let i = 0; i < 30; i++) ids.next("apr");
+    expect(ids.next("apr")).toBe("apr_0000000000000000000000000Z");
+  });
+
+  test("FakeClock fires timers in order and supports clearing", () => {
+    const clock = new FakeClock("2026-03-01T00:00:00.000Z");
+    const fired: string[] = [];
+    clock.setTimeout(() => fired.push("b"), 20);
+    clock.setTimeout(() => fired.push("a"), 10);
+    const c = clock.setTimeout(() => fired.push("c"), 15);
+    clock.clearTimeout(c);
+    clock.advance(10);
+    expect(fired).toEqual(["a"]);
+    clock.advance(10);
+    expect(fired).toEqual(["a", "b"]);
+    expect(clock.now()).toBe(Date.parse("2026-03-01T00:00:00.020Z"));
+    expect(() => clock.advance(-1)).toThrow(RangeError);
+    expect(new FakeClock(new Date(5)).now()).toBe(5);
+  });
+
+  test("systemClock timers run and can be cleared", async () => {
+    const fn = vi.fn();
+    const t = systemClock.setTimeout(fn, 1);
+    systemClock.clearTimeout(t);
+    await new Promise<void>((resolve) => systemClock.setTimeout(resolve, 1));
+    expect(fn).not.toHaveBeenCalled();
+    expect(Math.abs(systemClock.now() - Date.now())).toBeLessThan(1000);
+  });
+});
+
+describe("errors and logging", () => {
+  test("DaemonError carries code, details, docsUrl and the wire shape", () => {
+    const cause = new Error("root");
+    const error = new DaemonError("daemon.capacity", "full", { cause, details: { max: 1 } });
+    expect(error).toMatchObject({
+      name: "DaemonError",
+      code: "daemon.capacity",
+      docsUrl: "https://docs.getviewport.com/errors/daemon.capacity",
+      cause,
+    });
+    expect(error.toJSON()).toEqual({ code: "daemon.capacity", message: "full", details: { max: 1 } });
+    expect(new DaemonError("daemon.forbidden", "no").toJSON()).toEqual({ code: "daemon.forbidden", message: "no" });
+    expect(isDaemonError(error, "daemon.capacity")).toBe(true);
+    expect(isDaemonError(error, "daemon.forbidden")).toBe(false);
+    expect(toErrorShape(new Error("x"))).toEqual({ code: "daemon.runner_failed", message: "x" });
+    expect(toErrorShape("y", "daemon.invalid_request")).toEqual({ code: "daemon.invalid_request", message: "y" });
+    for (const level of ["debug", "info", "warn", "error"] as const) silentLogger[level]("ok");
+  });
+});
+
+describe("util", () => {
+  test("stableJson sorts keys at every depth", () => {
+    expect(stableJson({ b: 1, a: { d: [{ z: 1, y: 2 }], c: undefined } })).toBe('{"a":{"d":[{"y":2,"z":1}]},"b":1}');
+  });
+
+  test("AsyncQueue ends on abort and on return", async () => {
+    const controller = new AbortController();
+    const q = new AsyncQueue<number>({ signal: controller.signal });
+    q.push(1);
+    expect(await q.next()).toEqual({ value: 1, done: false });
+    const waiting = q.next();
+    controller.abort();
+    expect(await waiting).toEqual({ value: undefined, done: true });
+    q.push(2);
+    expect(q.ended).toBe(true);
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(await new AsyncQueue({ signal: aborted.signal }).next()).toMatchObject({ done: true });
+    const r = new AsyncQueue<number>();
+    r.push(1);
+    expect(await r.return()).toMatchObject({ done: true });
+    expect(await r.next()).toMatchObject({ done: true });
+  });
+});
+
+describe("toTrajectory", () => {
+  const at = (s: number) => `2026-01-01T00:00:0${s}.000Z`;
+  test("approval outcomes map to trajectory approval events; works without info", () => {
+    const events: SessionEvent[] = [
+      { type: "status", status: "starting", previous: null, seq: 1, at: at(0) },
+      {
+        type: "approval_requested",
+        approval_id: "apr_00000000000000000000000001",
+        action: { tool_name: "Bash", args: {}, call_id: "c1" },
+        expires_at: at(9),
+        seq: 2,
+        at: at(0),
+      },
+      {
+        type: "approval_resolved",
+        approval_id: "apr_00000000000000000000000001",
+        decision: "deny",
+        resolved_by: "timeout",
+        seq: 3,
+        at: at(5),
+      },
+      {
+        type: "approval_resolved",
+        approval_id: "apr_00000000000000000000000002",
+        decision: "allow",
+        resolved_by: "local",
+        seq: 4,
+        at: at(6),
+      },
+      { type: "error", error: { code: "x.y", message: "bad" }, seq: 5, at: at(6) },
+      { type: "status", status: "failed", previous: "starting", seq: 6, at: at(7) },
+    ];
+    const t = toTrajectory(events, { input: { task: 1 } });
+    expect(t.events).toEqual([
+      {
+        type: "approval",
+        approval_id: "apr_00000000000000000000000001",
+        tool_call_id: "c1",
+        tool_name: "Bash",
+        decision: "ask",
+        status: "expired",
+        decided_by: "timeout",
+        latency_ms: 5000,
+      },
+      {
+        type: "approval",
+        approval_id: "apr_00000000000000000000000002",
+        decision: "ask",
+        status: "approved",
+        decided_by: "local",
+      },
+    ]);
+    expect(t).toMatchObject({
+      input: { task: 1 },
+      error: { type: "x.y", message: "bad" },
+      latency_ms: 7000,
+      started_at: at(0),
+    });
+    expect(toTrajectory([]).events).toEqual([]);
+  });
+});
+
+describe("registry", () => {
+  test("a probe that throws reports the runner unavailable; unknown names list what exists", async () => {
+    const registry = new RunnerRegistry([
+      {
+        name: "flaky",
+        probe: async () => {
+          throw new Error("no binary");
+        },
+        start: async () => {
+          throw new Error("x");
+        },
+      },
+    ]);
+    expect(await registry.probeAll()).toEqual([
+      expect.objectContaining({ name: "flaky", available: false, reason: "no binary" }),
+    ]);
+    expect(() => registry.get("x")).toThrow(
+      expect.objectContaining({ code: "daemon.runner_not_found", details: { runner: "x", available: ["flaky"] } }),
+    );
+  });
+});
+
+describe("home", () => {
+  test("a home gives a file store, a writer lock and a persistent identity", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-home-"));
+    try {
+      const first = createSupervisor({ home, runners: [fakeRunner("agent", [say("persisted")])], baseEnv: {} });
+      const id = (await (await first.start("agent", {})).result()).events.length;
+      const key = (await first.identity()).publicKeyB64;
+      await expect(createSupervisor({ home }).list()).rejects.toMatchObject({ code: "daemon.store_locked" });
+      await first.close();
+      expect((await fs.stat(path.join(home, "identity.json"))).mode & 0o777).toBe(0o600);
+
+      const second = createSupervisor({ home, runners: [fakeRunner("agent", [])] });
+      expect((await second.identity()).publicKeyB64).toBe(key);
+      const [info] = await second.list();
+      expect(info).toMatchObject({ status: "exited", last_seq: id });
+      await expect((await second.get(info!.id))!).toHaveSaid("persisted");
+      await second.close();
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("identity files round trip and reject garbage", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-id-"));
+    try {
+      const file = path.join(dir, "nested", "identity.json");
+      expect(await readIdentityFile(file)).toBeUndefined();
+      const identity = await createIdentity({ privateKey: new Uint8Array(32).fill(1) });
+      await writeIdentityFile(file, identity);
+      expect((await readIdentityFile(file))!.publicKeyB64).toBe(identity.publicKeyB64);
+      expect((await createIdentity()).publicKey).toHaveLength(32);
+      await fs.writeFile(file, "{}");
+      await expect(readIdentityFile(file)).rejects.toMatchObject({ code: "daemon.invalid_identity" });
+      await fs.writeFile(file, "not json");
+      await expect(readIdentityFile(file)).rejects.toThrow();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stdio", () => {
+  test("mirrors output, forwards input and resizes, and detaches cleanly", async () => {
+    const supervisor = createTestSupervisor({
+      runners: [fakeRunner("agent", [output("hi "), output("oops", "stderr"), waitForInput(), say("bye")])],
+    });
+    const session = await supervisor.start("agent", {});
+    const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
+    const stdout = Object.assign(new PassThrough(), { columns: 90, rows: 20 });
+    const stderr = new PassThrough();
+    const chunks: string[] = [];
+    const errs: string[] = [];
+    stdout.on("data", (d: Buffer) => chunks.push(d.toString()));
+    stderr.on("data", (d: Buffer) => errs.push(d.toString()));
+    const attached = attachStdio(session, { stdin, stdout, stderr });
+    expect(stdin.setRawMode).toHaveBeenCalledWith(true);
+    stdout.emit("resize");
+    stdin.write("answer");
+    await attached.done;
+    attached.detach();
+    attached.detach();
+    expect(stdin.setRawMode).toHaveBeenLastCalledWith(false);
+    expect(chunks.join("")).toBe("hi ");
+    expect(errs.join("")).toBe("oops");
+    await expect(session).toHaveExited(0);
+  });
+
+  test("run() with stdio inherit writes to this process and waits for all output", async () => {
+    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [output("to stdout\n")])] });
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const result = await supervisor.run("agent", { stdio: "inherit" });
+      expect(result.status).toBe("exited");
+      expect(write).toHaveBeenCalledWith("to stdout\n");
+      const started = await supervisor.start("agent", { stdio: "inherit" });
+      await started.result();
+    } finally {
+      write.mockRestore();
+    }
+  });
+});
+
+describe.runIf(process.platform !== "win32")("process groups and preflight", () => {
+  test("terminateGroup escalates to SIGKILL and treats EPERM as alive", async () => {
+    let alive = true;
+    const signals: (string | number)[] = [];
+    let now = 0;
+    const kill = (pid: number, signal: NodeJS.Signals | 0) => {
+      expect(pid).toBe(-4242);
+      signals.push(signal);
+      if (signal === "SIGKILL") alive = false;
+      if (signal === 0 && !alive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      if (signal === 0 && signals.length === 3) throw Object.assign(new Error("perm"), { code: "EPERM" });
+    };
+    const ok = await terminateGroup(4242, 50, {
+      kill,
+      sleep: async () => {
+        now += 20;
+      },
+      now: () => now,
+    });
+    expect(ok).toBe(true);
+    expect(signals).toContain("SIGTERM");
+    expect(signals).toContain("SIGKILL");
+    expect(() => groupExists(1)).toThrow(RangeError);
+    expect(
+      groupExists(4242, () => {
+        throw Object.assign(new Error("x"), { code: "ESRCH" });
+      }),
+    ).toBe(false);
+    expect(() =>
+      groupExists(4242, () => {
+        throw Object.assign(new Error("x"), { code: "EINVAL" });
+      }),
+    ).toThrow("x");
+    expect(
+      await terminateGroup(4242, 10, {
+        kill: () => {
+          throw Object.assign(new Error("x"), { code: "ESRCH" });
+        },
+      }),
+    ).toBe(true);
+  });
+
+  test("the pty preflight is a no-op off macOS and leaves the helper executable on macOS", () => {
+    expect(() => ensurePtyHelperExecutable("linux")).not.toThrow();
+    if (process.platform === "darwin") expect(() => ensurePtyHelperExecutable()).not.toThrow();
+  });
+
+  test("resolveCommand finds names on PATH and paths relative to cwd", () => {
+    expect(resolveCommand("sh", { PATH: "/nope:/bin" }, "/")).toBe("/bin/sh");
+    expect(resolveCommand("./sh", {}, "/bin")).toBe("/bin/sh");
+    expect(() => resolveCommand("sh", {}, "/")).toThrow(expect.objectContaining({ code: "daemon.runner_failed" }));
+    expect(() => resolveCommand("/etc/hosts", {}, "/")).toThrow(
+      expect.objectContaining({ code: "daemon.runner_failed" }),
+    );
+  });
+});

@@ -1,0 +1,47 @@
+import type { Status } from "../protocol/common.js";
+import type { SessionEvent } from "../protocol/events.js";
+import type { SessionInfo } from "../protocol/info.js";
+
+/** An idempotency key and the digest of the intent it was first used with. */
+export interface IdempotencyIntent {
+  key: string;
+  digest: string;
+}
+
+export type CreateResult = { created: true } | { created: false; sessionId: string; digest: string };
+
+export interface ListQuery {
+  status?: readonly Status[];
+  limit: number;
+  /** Only sessions strictly older (smaller id) than this one. */
+  before?: string;
+}
+
+export interface EventPage {
+  /** Stored events with `seq > afterSeq`, in order, at most `limit`. */
+  events: SessionEvent[];
+  earliestSeq: number;
+  latestSeq: number;
+}
+
+/**
+ * Session records and event logs. One supervisor owns a store at a time. Implementations must make
+ * `createSession` with an intent atomic: a known key is never bound to a second session.
+ */
+export interface Store {
+  /** Acquire ownership and recover: sessions left non-terminal become `failed` (daemon.interrupted_by_restart). */
+  open(): Promise<void>;
+  close(): Promise<void>;
+  createSession(info: SessionInfo, intent?: IdempotencyIntent): Promise<CreateResult>;
+  updateSession(info: SessionInfo): Promise<void>;
+  getSession(id: string): Promise<SessionInfo | undefined>;
+  /** Newest first. */
+  listSessions(query: ListQuery): Promise<SessionInfo[]>;
+  /** Appends in order. Callers append each session's events from a single writer, in `seq` order. */
+  appendEvents(sessionId: string, events: readonly SessionEvent[]): Promise<void>;
+  readEvents(sessionId: string, query: { afterSeq: number; limit: number }): Promise<EventPage>;
+}
+
+export const matchesList = (info: SessionInfo, query: ListQuery): boolean =>
+  (query.status === undefined || query.status.includes(info.status)) &&
+  (query.before === undefined || info.id < query.before);

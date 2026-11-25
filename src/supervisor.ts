@@ -1,0 +1,450 @@
+import path from "node:path";
+import { ApprovalBroker, type ApprovalPolicy } from "./approvals.js";
+import { createIdentity, type Identity } from "./channel/identity.js";
+import { type Clock, isoNow, systemClock } from "./clock.js";
+import { childEnv, type EnvPolicy } from "./env.js";
+import { DaemonError, toErrorShape } from "./errors.js";
+import { loadOrCreateIdentityFile } from "./identity-file.js";
+import { type IdGenerator, ulidIds } from "./ids.js";
+import { type Logger, silentLogger } from "./logger.js";
+import type { Status } from "./protocol/common.js";
+import {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_LIST_LIMIT,
+  DEFAULT_STOP_GRACE_MS,
+  MAX_LIST_LIMIT,
+} from "./protocol/constants.js";
+import type { RunnerInfo, SessionInfo } from "./protocol/info.js";
+import { commandRunner } from "./runners/command/index.js";
+import { RunnerRegistry } from "./runners/registry.js";
+import type {
+  AnyRunner,
+  CommonStartOptions,
+  RunnerExit,
+  RunnerIO,
+  RunnerOptions,
+  RunnerProcess,
+} from "./runners/types.js";
+import { Session, type SessionControl, type SessionResult, sessionEnded } from "./session.js";
+import { SessionCore } from "./session-core.js";
+import { attachStdio } from "./stdio.js";
+import { fileStore } from "./store/file.js";
+import { memoryStore } from "./store/memory.js";
+import type { Store } from "./store/types.js";
+import { intentDigest } from "./util/digest.js";
+import { AsyncQueue } from "./util/queue.js";
+
+export interface SupervisorOptions {
+  /** A home directory: file store, writer lock and `identity.json` under it. Without one: memory, ephemeral identity. */
+  home?: string;
+  /** Overrides the store chosen by `home`. */
+  store?: Store;
+  /** Added to the built-ins; a runner with a built-in's name replaces it. */
+  runners?: readonly AnyRunner[];
+  /** Decides approvals before humans: a function or anything with `evaluate(action)`. */
+  approvals?: ApprovalPolicy;
+  /** Unanswered approvals deny after this long. Default 5 minutes. */
+  approvalTimeoutMs?: number;
+  /** Sessions running at once. Default 16; `start()` beyond it throws `daemon.capacity`. */
+  maxSessions?: number;
+  clock?: Clock;
+  ids?: IdGenerator;
+  env?: EnvPolicy;
+  /** The environment children inherit from. Default `process.env`. */
+  baseEnv?: Readonly<Record<string, string | undefined>>;
+  logger?: Logger;
+  /** Use this identity instead of loading or creating one. */
+  identity?: Identity | Promise<Identity>;
+}
+
+export type StartOptions<R extends keyof RunnerOptions> = RunnerOptions[R] & CommonStartOptions;
+
+export interface Supervisor {
+  /** The daemon's static identity (from `home`, or ephemeral). */
+  identity(): Promise<Identity>;
+  start<R extends keyof RunnerOptions>(runner: R, options: StartOptions<R>): Promise<Session>;
+  /** `start` then `result`. */
+  run<R extends keyof RunnerOptions>(runner: R, options: StartOptions<R>): Promise<SessionResult>;
+  get(id: string): Promise<Session | undefined>;
+  list(filter?: { status?: Status[]; limit?: number; before?: string }): Promise<SessionInfo[]>;
+  /** Current sessions, then every change, until aborted or closed. */
+  watch(options?: { signal?: AbortSignal }): AsyncIterable<SessionInfo>;
+  runners(): Promise<RunnerInfo[]>;
+  /** Answer an approval from outside a Session handle (`approval.respond`). */
+  respond(
+    approvalId: string,
+    answer: {
+      decision: "allow" | "deny";
+      reason?: string;
+      updatedInput?: unknown;
+      resolvedBy?: `peer:${string}` | "local";
+    },
+  ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }>;
+  /** Stop every session, then release the store. */
+  close(options?: { graceMs?: number }): Promise<void>;
+}
+
+const COMMON_KEYS = new Set(["cwd", "prompt", "name", "model", "env", "idempotencyKey", "stdio"]);
+
+interface Live {
+  core: SessionCore;
+  session: Session;
+  process?: RunnerProcess;
+  stopping?: boolean;
+  /** Status to return to when the last pending approval resolves. */
+  resumeStatus?: Status;
+}
+
+export function createSupervisor(options: SupervisorOptions = {}): Supervisor {
+  return new SupervisorImpl(options);
+}
+
+class SupervisorImpl implements Supervisor, SessionControl {
+  readonly #clock: Clock;
+  readonly #ids: IdGenerator;
+  readonly #logger: Logger;
+  readonly #store: Store;
+  readonly #registry: RunnerRegistry;
+  readonly #broker: ApprovalBroker;
+  readonly #live = new Map<string, Live>();
+  readonly #watchers = new Set<AsyncQueue<SessionInfo>>();
+  readonly #maxSessions: number;
+  readonly #ready: Promise<Identity>;
+  #reserved = 0;
+  #closed = false;
+
+  constructor(readonly options: SupervisorOptions) {
+    this.#clock = options.clock ?? systemClock;
+    this.#ids = options.ids ?? ulidIds(this.#clock);
+    this.#logger = options.logger ?? silentLogger;
+    this.#store = options.store ?? (options.home ? fileStore(options.home, { clock: this.#clock }) : memoryStore());
+    this.#registry = new RunnerRegistry([commandRunner(), ...(options.runners ?? [])]);
+    this.#maxSessions = options.maxSessions ?? 16;
+    this.#broker = new ApprovalBroker({
+      ...(options.approvals ? { policy: options.approvals } : {}),
+      timeoutMs: options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
+      clock: this.#clock,
+      ids: this.#ids,
+      emit: (id, event) => this.#live.get(id)?.core.emit(event),
+      onPendingChange: (id) => this.#onPendingChange(id),
+    });
+    this.#ready = this.#init();
+    this.#ready.catch(() => {}); // surfaced by every public method
+  }
+
+  async #init(): Promise<Identity> {
+    await this.#store.open();
+    if (this.options.identity) return this.options.identity;
+    return this.options.home
+      ? loadOrCreateIdentityFile(path.join(this.options.home, "identity.json"))
+      : createIdentity();
+  }
+
+  identity(): Promise<Identity> {
+    return this.#ready;
+  }
+
+  async runners(): Promise<RunnerInfo[]> {
+    await this.#ready;
+    return this.#registry.probeAll();
+  }
+
+  async list(filter: { status?: Status[]; limit?: number; before?: string } = {}): Promise<SessionInfo[]> {
+    await this.#ready;
+    const limit = Math.min(Math.max(filter.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
+    return this.#store.listSessions({ ...filter, limit });
+  }
+
+  async get(id: string): Promise<Session | undefined> {
+    await this.#ready;
+    const live = this.#live.get(id);
+    if (live) return live.session;
+    const info = await this.#store.getSession(id);
+    if (!info) return undefined;
+    const core = new SessionCore(info, {
+      store: this.#store,
+      clock: this.#clock,
+      logger: this.#logger,
+      onInfo: () => {},
+    });
+    return new Session(core, this);
+  }
+
+  watch(options: { signal?: AbortSignal } = {}): AsyncIterable<SessionInfo> {
+    const queue: AsyncQueue<SessionInfo> = new AsyncQueue<SessionInfo>({
+      ...(options.signal ? { signal: options.signal } : {}),
+      onClose: () => this.#watchers.delete(queue),
+    });
+    if (this.#closed) queue.end();
+    else this.#watchers.add(queue);
+    void this.list({ limit: MAX_LIST_LIMIT }).then(
+      (sessions) => {
+        for (const info of sessions.reverse()) queue.push(info);
+      },
+      () => queue.end(),
+    );
+    return queue;
+  }
+
+  async run<R extends keyof RunnerOptions>(runner: R, options: StartOptions<R>): Promise<SessionResult> {
+    const { stdio, ...rest } = options as StartOptions<R> & CommonStartOptions;
+    const session = await this.start(runner, rest as StartOptions<R>);
+    if (stdio !== "inherit") return session.result();
+    const attached = attachStdio(session);
+    try {
+      const result = await session.result();
+      await attached.done;
+      return result;
+    } finally {
+      attached.detach();
+    }
+  }
+
+  async start<R extends keyof RunnerOptions>(runnerName: R, options: StartOptions<R>): Promise<Session> {
+    await this.#ready;
+    if (this.#closed) throw new DaemonError("daemon.shutting_down", "The supervisor is closed.");
+    const runner = this.#registry.get(runnerName);
+    const common = options as CommonStartOptions;
+    const runnerOptions = Object.fromEntries(Object.entries(options).filter(([k]) => !COMMON_KEYS.has(k)));
+    const parsed = runner.parseOptions ? runner.parseOptions(runnerOptions) : runnerOptions;
+    const cwd = path.resolve(common.cwd ?? process.cwd());
+    const optional = <K extends keyof CommonStartOptions>(k: K) => (common[k] === undefined ? {} : { [k]: common[k] });
+
+    if (this.#running() + this.#reserved >= this.#maxSessions) {
+      throw new DaemonError("daemon.capacity", `At most ${this.#maxSessions} sessions may run at once.`, {
+        details: { max_sessions: this.#maxSessions },
+      });
+    }
+    this.#reserved += 1;
+    try {
+      const info: SessionInfo = {
+        id: this.#ids.next("ses"),
+        runner: runner.name,
+        ...(common.name === undefined ? {} : { name: common.name }),
+        cwd,
+        status: "starting",
+        created_at: isoNow(this.#clock),
+        last_seq: 0,
+        pending_approvals: [],
+      };
+      const intent = common.idempotencyKey
+        ? {
+            key: common.idempotencyKey,
+            digest: intentDigest({
+              runner: runner.name,
+              cwd,
+              ...optional("prompt"),
+              ...optional("name"),
+              ...optional("model"),
+              ...optional("env"),
+              options: parsed,
+            }),
+          }
+        : undefined;
+      const created = await this.#store.createSession(info, intent);
+      if (!created.created) {
+        if (created.digest !== intent?.digest) {
+          throw new DaemonError(
+            "daemon.idempotency_conflict",
+            "This idempotency key was used with a different intent.",
+            {
+              details: { session_id: created.sessionId },
+            },
+          );
+        }
+        return (await this.get(created.sessionId))!;
+      }
+      return await this.#launch(runner, info, parsed, common);
+    } finally {
+      this.#reserved -= 1;
+    }
+  }
+
+  #running(): number {
+    let n = 0;
+    for (const live of this.#live.values()) if (!live.core.terminal) n += 1;
+    return n;
+  }
+
+  async #launch(runner: AnyRunner, info: SessionInfo, options: unknown, common: CommonStartOptions): Promise<Session> {
+    const core = new SessionCore(info, {
+      store: this.#store,
+      clock: this.#clock,
+      logger: this.#logger,
+      onInfo: (next) => this.#notify(next),
+    });
+    const session = new Session(core, this);
+    const live: Live = { core, session };
+    this.#live.set(info.id, live);
+    core.emit({ type: "status", status: "starting", previous: null });
+    core.update({});
+
+    const io: RunnerIO = {
+      emit: (event) => {
+        core.emit(event);
+      },
+      setStatus: (status) => {
+        if (core.status === "starting") core.setStatus("running"); // a process that reports anything is running
+        if (core.status === "waiting_approval") live.resumeStatus = status;
+        else core.setStatus(status);
+      },
+      requestApproval: (action, o = {}) =>
+        this.#broker.request(info.id, action, {
+          ...o,
+          supportsUpdatedInput: () => live.process?.supportsUpdatedInput ?? false,
+        }),
+      setAgentSessionId: (id) => core.update({ agent_session_id: id }),
+      env: childEnv(this.options.baseEnv ?? process.env, this.options.env, common.env),
+      clock: this.#clock,
+      logger: this.#logger,
+      messageId: () => this.#ids.next("msg"),
+    };
+
+    const attached = common.stdio === "inherit" ? attachStdio(session) : undefined;
+    try {
+      live.process = await runner.start(
+        {
+          sessionId: info.id,
+          cwd: info.cwd,
+          ...(common.prompt === undefined ? {} : { prompt: common.prompt }),
+          ...(common.model === undefined ? {} : { model: common.model }),
+          options,
+        },
+        io,
+      );
+    } catch (error) {
+      this.#finish(live, { error });
+      void core.ended.then(() => attached?.detach());
+      return session;
+    }
+    if (core.terminal) {
+      // Stopped while the runner was still starting: the process must not outlive its session.
+      void live.process.stop(DEFAULT_STOP_GRACE_MS).catch(() => {});
+      return session;
+    }
+    if (core.status === "starting") core.setStatus("running");
+    live.process.exited.then(
+      (exit) => this.#finish(live, { exit }),
+      (error: unknown) => this.#finish(live, { error }),
+    );
+    void core.ended.then(() => attached?.detach());
+    return session;
+  }
+
+  /** Exit event, deny open approvals, terminal status. Idempotent. */
+  #finish(live: Live, outcome: { exit?: RunnerExit; error?: unknown }): void {
+    const { core } = live;
+    if (core.terminal) return;
+    if (outcome.error !== undefined) core.emit({ type: "error", error: toErrorShape(outcome.error) });
+    if (outcome.exit) core.emit({ type: "exit", exit_code: outcome.exit.exitCode, signal: outcome.exit.signal });
+    this.#broker.endSession(core.id);
+    const status: Status = outcome.error !== undefined ? "failed" : live.stopping ? "stopped" : "exited";
+    core.setStatus(status, {
+      ended_at: isoNow(this.#clock),
+      pending_approvals: [],
+      ...(outcome.exit ? { exit_code: outcome.exit.exitCode, signal: outcome.exit.signal } : {}),
+      ...(outcome.error !== undefined ? { error: toErrorShape(outcome.error) } : {}),
+    });
+    void core.ended.then(() => {
+      if (this.#live.get(core.id) === live) this.#live.delete(core.id);
+    });
+  }
+
+  #onPendingChange(id: string): void {
+    const live = this.#live.get(id);
+    if (!live || live.core.terminal) return;
+    const pending = this.#broker.pending(id);
+    const { core } = live;
+    if (pending.length > 0 && core.status !== "waiting_approval") {
+      live.resumeStatus = core.status === "starting" ? "running" : core.status;
+      core.setStatus("waiting_approval", { pending_approvals: pending });
+    } else if (pending.length === 0 && core.status === "waiting_approval") {
+      core.setStatus(live.resumeStatus ?? "running", { pending_approvals: [] });
+    } else core.update({ pending_approvals: pending });
+  }
+
+  #notify(info: SessionInfo): void {
+    for (const watcher of this.#watchers) watcher.push(info);
+  }
+
+  #process(id: string): RunnerProcess {
+    const live = this.#live.get(id);
+    if (!live?.process || live.core.terminal) throw sessionEnded(id);
+    return live.process;
+  }
+
+  async #known(id: string): Promise<void> {
+    await this.#ready;
+    if (!this.#live.has(id) && !(await this.#store.getSession(id))) {
+      throw new DaemonError("daemon.session_not_found", `No session ${id}.`);
+    }
+  }
+
+  async input(id: string, input: string | Uint8Array): Promise<void> {
+    await this.#known(id);
+    await this.#process(id).input(input);
+  }
+
+  async resize(id: string, cols: number, rows: number): Promise<void> {
+    await this.#known(id);
+    const process = this.#process(id);
+    if (!process.resize) throw new DaemonError("daemon.input_unsupported", "This session has no terminal to resize.");
+    await process.resize(cols, rows);
+  }
+
+  async interrupt(id: string): Promise<void> {
+    await this.#known(id);
+    await this.#process(id).interrupt();
+  }
+
+  async stop(id: string, graceMs: number = DEFAULT_STOP_GRACE_MS): Promise<SessionInfo> {
+    await this.#known(id);
+    const live = this.#live.get(id);
+    if (!live || live.core.terminal) return (await this.#store.getSession(id))!;
+    live.stopping = true;
+    if (live.process) await live.process.stop(graceMs);
+    else this.#finish(live, {});
+    return live.core.ended;
+  }
+
+  isPending(approvalId: string): boolean {
+    return this.#broker.isPending(approvalId);
+  }
+
+  async answer(
+    sessionId: string,
+    approvalId: string,
+    answer: { decision: "allow" | "deny"; reason?: string; updatedInput?: unknown },
+  ): Promise<void> {
+    await this.#ready;
+    const owner = this.#broker.sessionOf(approvalId);
+    if (owner !== undefined && owner !== sessionId) {
+      throw new DaemonError("daemon.approval_not_found", `No approval ${approvalId} in session ${sessionId}.`);
+    }
+    this.#broker.respond(approvalId, { ...answer, resolvedBy: "local" });
+  }
+
+  async respond(
+    approvalId: string,
+    answer: {
+      decision: "allow" | "deny";
+      reason?: string;
+      updatedInput?: unknown;
+      resolvedBy?: `peer:${string}` | "local";
+    },
+  ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }> {
+    await this.#ready;
+    const { resolvedBy = "local", ...rest } = answer;
+    const outcome = this.#broker.respond(approvalId, { ...rest, resolvedBy });
+    return { approval_id: approvalId, decision: outcome.decision, resolved_by: outcome.resolvedBy };
+  }
+
+  async close(options: { graceMs?: number } = {}): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#ready.catch(() => {});
+    await Promise.all([...this.#live.keys()].map((id) => this.stop(id, options.graceMs).catch(() => {})));
+    for (const watcher of [...this.#watchers]) watcher.end();
+    await this.#store.close();
+  }
+}
