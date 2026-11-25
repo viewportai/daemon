@@ -24,7 +24,7 @@ import type { Supervisor } from "../supervisor.js";
 import { deferred } from "../util/queue.js";
 import { Connection, type Hub } from "./connection.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
-import type { L3Sink } from "./outbound.js";
+import type { BackpressureLimits, L3Sink } from "./outbound.js";
 import { PeerStore, peerInfoOf } from "./peers.js";
 import { bearerMatches, loadOrCreateToken } from "./token.js";
 import { shapeInfo } from "./wire.js";
@@ -68,6 +68,8 @@ export interface ServeOptions {
     direct?(url: string, signal: AbortSignal): Promise<boolean>;
     relay?(url: string, signal: AbortSignal): Promise<boolean>;
   };
+  /** wire 3.5 outbound thresholds. Defaults 4 MiB (stop output), 1 MiB (resume), 16 MiB (close). */
+  backpressure?: Partial<BackpressureLimits>;
   /** Reported by `hello`. `"none"` until child isolation (W9) enforces `"home"`. */
   childIsolation?: "home" | "none";
   clock?: Clock;
@@ -208,6 +210,7 @@ class Server implements DaemonServer {
       localPairing: this.#o.localPairing ?? true,
       logger: this.#logger,
       clock: this.#clock,
+      ...(this.#o.backpressure ? { backpressure: this.#o.backpressure } : {}),
       offer: (request) => this.#offerRequest(request),
       peers: () => this.#peers.list(),
       revoke: (peerId, o) => this.#revoke(peerId, o?.keep),

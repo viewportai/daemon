@@ -2,6 +2,7 @@
 
 export type { FramePipe } from "../channel/pipe.js";
 export { type Offer, OfferStore } from "./offers.js";
+export { type BackpressureLimits, DEFAULT_BACKPRESSURE } from "./outbound.js";
 export { type PeerRecord, PeerStore } from "./peers.js";
 export {
   type ConfirmPair,

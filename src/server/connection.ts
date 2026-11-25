@@ -18,7 +18,7 @@ import type { Request, RequestOf, RequestType } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
 import type { Session } from "../session.js";
 import type { Supervisor } from "../supervisor.js";
-import { type EventMeta, type L3Sink, Outbound } from "./outbound.js";
+import { type BackpressureLimits, type EventMeta, type L3Sink, Outbound } from "./outbound.js";
 import { eventRecord, fitItems, shapeInfo } from "./wire.js";
 
 /** What every connection shares: the server's state and policy. */
@@ -30,6 +30,8 @@ export interface Hub {
   localPairing: boolean;
   logger: Logger;
   clock: Clock;
+  /** wire 3.5 thresholds; defaults 4 / 1 / 16 MiB. */
+  backpressure?: Partial<BackpressureLimits>;
   offer(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">>;
   peers(): PeerInfo[];
   /** Remove a peer and close its channels, except `keep` (closed by its caller after the result). */
@@ -100,7 +102,15 @@ export class Connection {
     this.#sink = sink;
     this.role = auth.role;
     this.peerId = auth.peerId;
-    this.#out = new Outbound(sink);
+    this.#out = new Outbound(sink, {
+      ...(hub.backpressure ? { limits: hub.backpressure } : {}),
+      onSlow: () => {
+        // The queue is past its hard limit: say why directly on the sink, then close (wire 3.5).
+        const reason = { code: "daemon.slow_consumer", message: "The outbound queue exceeded 16 MiB; resubscribe." };
+        sink.send(JSON.stringify({ type: "bye", reason }));
+        this.close(reason);
+      },
+    });
   }
 
   get closed(): boolean {
@@ -196,6 +206,7 @@ export class Connection {
       case "session.unsubscribe":
         this.#subscriptions.get(request.session_id)?.abort();
         this.#subscriptions.delete(request.session_id);
+        this.#out.forget(request.session_id);
         return {};
       case "session.events":
         return this.#events(request);

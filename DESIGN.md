@@ -251,6 +251,15 @@ Built-ins:
   only look things up; `established(...)` commits (offer compare and set, peer store) once the viewer's first
   transport message decrypts, so a replayed message 1 changes nothing. No failed-attempt lockout.
 
+- Server (Nov 25), strictest reading where wire v1 is silent: `hello.child_isolation` reports `"none"` until W9
+  enforces a sandbox; a relay target in `pair.offer` is unreachable (offer fails) until `connectRelay` can prove the hub
+  is admitted; `peers.revoke` of an unknown peer returns `{}` (retries are at-least-once); pairing a known key again
+  replaces its record; a live event too large for one L3 message (only unsplit runner payloads such as huge
+  `tool_call` args or messages) is skipped with a warning and `session.events` fails it with
+  `channel.message_too_large`; a session whose info alone exceeds 60 KiB fails `sessions.list` the same way;
+  `session.lagged.resume_from_seq` is the newest seq the connection was handed plus 1; revocation and `peer.leave`
+  close with `bye` `daemon.peer_unknown`; direct channels close with WebSocket code 4100 and the code as reason.
+
 ### 3.3 Console wire requests (Console DESIGN 15.1 and 15.2), decided Nov 25
 
 | # | Decision | Notes |
@@ -421,7 +430,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)
 - [ ] `./trajectory` subpath (C3)
 - [ ] Relay client (`connectRelay`), relay `ViewerTransport`, in-process relay stand-in for tests, client auto-reconnect, `pairedViewer()`
-- [ ] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
+- [x] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
 - [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
