@@ -1,0 +1,83 @@
+---
+title: Sessions and streaming
+description: Start sessions, read their ordered event log, and stream it to a viewer without gaps or duplicates.
+---
+
+A session is one supervised run with an ordered, persisted event log. Every event has a `seq` (1, 2, 3, ... per
+session) and an `at` timestamp. The daemon persists each event before any subscriber sees it.
+
+## Events
+
+| `type` | What it carries |
+|---|---|
+| `status` | `status`, `previous`: every status change |
+| `output` | raw process output: `stream` (`pty`, `stdout`, `stderr`), `data` or `data_b64` |
+| `message` | `message_id`, `role`, `content`. `partial: true` chunks are deltas; the final message with the same `message_id` supersedes them |
+| `tool_call` | `call_id`, `tool_name`, `args`, `status` (`started`, `completed`, `failed`), `result` or `error` |
+| `model_call` | `model`, `usage` (tokens, `cost_usd`) |
+| `approval_requested`, `approval_resolved` | see [Approvals](./approvals.mdx) |
+| `exit` | `exit_code`, `signal`: the last event before the terminal status |
+| `error` | `error: { code, message }`. The session may continue |
+
+Statuses: `starting`, `running`, `waiting_input`, `waiting_approval`, then one terminal status: `exited` (the
+process ended, any exit code), `failed` (could not start, or the runner failed), `stopped` (`stop()` or shutdown).
+
+## Claude Code
+
+The `claude-code` runner drives Claude Code through the Claude Agent SDK, one `query()` per turn. Partial text
+arrives as `partial` messages, tools as `tool_call` pairs, usage as one `model_call` per model per turn. The
+Claude session id becomes the session's `agent_session_id`, which later turns and [resumed
+sessions](./recovery.mdx) continue.
+
+The runner takes its `query` through `loadQuery`. The example injects a scripted one so it runs with no binary, no
+key and no network:
+
+<include lang="ts" meta='title="examples/ts/claude-code-stream/main.ts"'>../examples/ts/claude-code-stream/main.ts#fake-query</include>
+
+<include lang="ts" meta='title="examples/ts/claude-code-stream/main.ts"'>../examples/ts/claude-code-stream/main.ts#daemon</include>
+
+With a prompt, a session runs one turn and exits 0. Without one it is interactive: it waits in `waiting_input`
+and each `input(text)` is the next turn. Over the wire, `session.start` has no `interactive` field; omit the
+prompt to get an interactive session.
+
+## Streaming to a viewer
+
+`RemoteSession.events()` subscribes, replays stored events after `afterSeq`, then follows live ones. It drops seqs
+it already yielded, fills `session.lagged` gaps (a slow viewer loses only `output` events, then fetches them with
+`session.events`), and ends after the terminal `status` event.
+
+<include lang="ts" meta='title="examples/ts/claude-code-stream/main.ts"'>../examples/ts/claude-code-stream/main.ts#stream</include>
+
+The transcript:
+
+```text
+1 status null -> starting
+2 status starting -> running
+3 user: "Find the failing test"
+4 assistant (partial): "Running "
+5 assistant (partial): "the tests."
+6 assistant: "Running the tests."
+7 tool Bash started {"command":"npm test"}
+8 tool Bash completed "41 passed, 1 failed"
+9 assistant: "One test fails in parse.ts."
+10 model_call fake-model: 1200 in, 80 out, $0.0042
+11 exit 0
+12 status running -> exited
+```
+
+## Listing and watching
+
+`client.list(filter)` returns one page of `SessionInfo`, newest first (`status`, `pending_approvals`, `tenant`,
+`limit`, `before`). `client.watch()` yields the current list, then every `session.updated` push, so a session list
+stays live without subscribing to every stream. Keep the copy with the higher `last_seq`.
+
+## Control
+
+A `controller` may call `input`, `resize`, `interrupt` and `stop` on a `RemoteSession`, with the same meaning as
+on a local `Session`. `session.input` is not deduplicated: after a lost channel, check the events before sending it
+again.
+
+## Reconnecting
+
+The client does not reconnect by itself yet. When `client.closed` resolves, `connect()` again and resume each
+stream with `events({ afterSeq: lastSeqYouRendered })`. Nothing is lost: the log is on the daemon.

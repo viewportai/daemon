@@ -15,6 +15,16 @@ import {
   Timestamp,
 } from "./common.js";
 
+/**
+ * wire 3.7 "Large events": fields the daemon shortened so the encoded event fits in 48 KiB (any event but `output`), each with the digest
+ * (`sha256:` over the JCS of the original field value) so a viewer can show it and later verify a full fetch.
+ */
+const TruncationFields = {
+  truncated: z.literal(true).optional(),
+  /** Keys are dotted field paths (`content`, `result`, `args`, `error.message`, `reason`, ...). */
+  truncated_digests: z.record(z.string().regex(/^[a-z_]+(\.[a-z_]+)*$/), ActionDigest).optional(),
+};
+
 /** wire 3.7. Every event body has `type`. Field names follow trajectory v1 where they overlap. */
 
 export const StatusEventInit = z.object({
@@ -22,6 +32,7 @@ export const StatusEventInit = z.object({
   status: Status,
   /** `null` only on the first status of a session. */
   previous: Status.nullable(),
+  ...TruncationFields,
 });
 
 export const OutputStream = z.enum(["pty", "stdout", "stderr"]);
@@ -39,15 +50,6 @@ export const OutputEventInit = z
   });
 
 export const MessageRole = z.enum(["user", "assistant", "system"]);
-
-/**
- * wire 3.7 "Large events": fields the daemon shortened so the encoded event fits in 48 KiB, each with the digest
- * (`sha256:` over the JCS of the original field value) so a viewer can show it and later verify a full fetch.
- */
-const TruncationFields = {
-  truncated: z.literal(true).optional(),
-  truncated_digests: z.partialRecord(z.enum(["content", "args", "result"]), ActionDigest).optional(),
-};
 
 export const MessageEventInit = z.object({
   type: z.literal("message"),
@@ -86,6 +88,7 @@ export const ModelCallEventInit = z.object({
   type: z.literal("model_call"),
   model: z.string().optional(),
   usage: Usage,
+  ...TruncationFields,
 });
 
 export const ApprovalRequestedEventInit = z.object({
@@ -96,6 +99,7 @@ export const ApprovalRequestedEventInit = z.object({
   action_digest: ActionDigest,
   reason: z.string().optional(),
   expires_at: Timestamp,
+  ...TruncationFields,
 });
 
 export const ApprovalResolvedEventInit = z.object({
@@ -106,15 +110,17 @@ export const ApprovalResolvedEventInit = z.object({
   reason: z.string().optional(),
   /** Who the responder says decided (wire 3.8 step 8). A claim, not authenticated. */
   actor: PeerName.min(1).optional(),
+  ...TruncationFields,
 });
 
 export const ExitEventInit = z.object({
   type: z.literal("exit"),
   exit_code: z.number().int().nullable(),
   signal: z.string().nullable(),
+  ...TruncationFields,
 });
 
-export const ErrorEventInit = z.object({ type: z.literal("error"), error: ErrorShape });
+export const ErrorEventInit = z.object({ type: z.literal("error"), error: ErrorShape, ...TruncationFields });
 
 /** What a runner emits: an event body without `seq` and `at`. The supervisor sequences it. */
 export const SessionEventInit = z

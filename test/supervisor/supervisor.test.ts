@@ -379,3 +379,29 @@ describe("supervisor", () => {
     await supervisor.close();
   });
 });
+
+describe("events() on a slow store", () => {
+  test("a subscriber attaching while a fast session finishes on a file store gets every event", async () => {
+    const os = await import("node:os");
+    const fsp = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const { fileStore } = await import("../../src/store/file.js");
+    const { createTestSupervisor, fakeRunner, say, exit } = await import("../../src/testing/index.js");
+    const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "vpd-events-slow-"));
+    const supervisor = await createTestSupervisor({
+      store: fileStore(dir),
+      runners: [fakeRunner("agent", [say("a"), exit(0)])],
+    });
+    try {
+      const session = await supervisor.start("agent", { prompt: "x" });
+      const seen = [];
+      for await (const event of session.events()) seen.push(event.type);
+      expect(seen.at(-1)).toBe("status");
+      expect(seen).toContain("exit");
+      expect(seen.length).toBe((await session.result()).events.length);
+    } finally {
+      await supervisor.close();
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

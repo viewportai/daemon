@@ -312,6 +312,11 @@ Contract amendment (coordinator, Nov 25): large `message` and `tool_call` events
 (wire 3.7 "Large events") instead of being dropped, because dropping events is worse than truncating them.
 Planned for v1.1: a chunked full fetch for truncated event fields, like `approval.get`.
 
+Second amendment (final review H2): the large-event rule covers every non-output event with a final bounded step,
+and `SessionInfo` is shaped to at most 24 KiB (8 pending entries plus a count, 2 KiB inline args, cut strings,
+dropped attributes), because otherwise one oversized field blocked paging, silently dropped `session.updated`, or
+broke `sessions.list`.
+
 Also from FOUNDATIONS 2.3 and the owner: retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by
 the same caller with the winning decision returns the original result; daemon restarts fail running sessions with
 `daemon.interrupted_by_restart` and agents continue through `session.start.resume` (added) with an idempotency

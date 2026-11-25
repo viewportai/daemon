@@ -191,7 +191,9 @@ interface SessionInfo {
   last_seq: number;
   agent_session_id?: string;  // the agent's own id (Claude session id, Codex thread id), for resume
   tenant?: string;            // from session.start
-  pending_approvals: PendingApproval[];
+  pending_approvals: PendingApproval[];   // at most 8, see "Size" below
+  pending_approvals_count?: number;      // present when more than 8 are open
+  attributes_truncated?: true;
   error?: ErrorShape;         // why the session failed, e.g. daemon.interrupted_by_restart
   attributes?: Record<string, unknown>;
 }
@@ -219,6 +221,14 @@ interface RunnerInfo {
 interface PeerInfo { peer_id: string; name?: string; role: "viewer" | "controller"; paired_at: string; last_seen_at?: string }
 ```
 
+Size: an encoded `SessionInfo` is at most 24 KiB, so `session.updated`, `sessions.list` pages and
+`session.subscribe` results always fit. To get there the daemon shapes it, in order: `pending_approvals` keeps at
+most the 8 oldest entries, with `pending_approvals_count` giving the total when there are more; inside
+`SessionInfo`, an entry inlines `action.args` only up to 2 KiB of JCS (otherwise `args: {}` and
+`args_truncated: true`, the digest unchanged) and cuts `reason` to 1024 code points; then `error.message`, `name`
+and `cwd` are cut to 1024 code points; then `attributes` is dropped with `attributes_truncated: true`. The full
+entries reach subscribers as `approval_requested` events (3.7 rules) and through `approval.get`.
+
 Invariants: `pending_approvals` is non-empty if and only if `status` is `waiting_approval`. `last_seq` never
 decreases for a session, across `session.updated` pushes, `sessions.list` and `session.subscribe` results alike, so
 a viewer keeps the copy with the higher `last_seq` (on a tie, the later one received).
@@ -243,11 +253,21 @@ session's events convert to a trajectory without renaming.
 | `exit` | `exit_code: number \| null`, `signal: string \| null` | Last event before the terminal `status` |
 | `error` | `error: { code, message, details? }` | Runner errors. The session may continue |
 
-Large events: an `event` push for a `message` or `tool_call` whose encoding exceeds 48 KiB is shortened, field by
-field in a fixed order (`message`: `content`; `tool_call`: `result`, then `args`), until it fits. A string field
-keeps its longest code-point prefix that fits; `args` becomes `{}` and a non-string `result` becomes `null`. The
-event then carries `truncated: true` and `truncated_digests: { <field>: "sha256:..." }`, the digest of the JCS
-(RFC 8785) encoding of the original field value (the `action_digest` form, 3.8). The rule is deterministic, so the
+Large events: any `event` push other than `output` whose encoding exceeds 48 KiB is shortened, field by field in a
+fixed order, until it fits:
+
+1. The type's bulk fields: `message.content`; `tool_call.result`, then `tool_call.args`. A string keeps its longest
+   code-point prefix that fits; `args` becomes `{}` and a non-string `result` becomes `null`.
+2. If it still does not fit, every other string anywhere in the event body except `type`, ids (`*_id`), `status`,
+   `previous`, `decision`, `resolved_by`, `role`, `stream` and digests is cut to its first 1024 code points, in
+   JCS key order, depth first. Examples: `error.message`, `reason`, `tool_name`.
+3. If it still does not fit, every object or array left under `args`, `result`, `error.details` and `action.args`
+   becomes `{}` (or `[]`).
+
+After step 3 every event fits, because what remains is bounded. Each shortened field is listed in
+`truncated_digests` under its dotted path (`content`, `result`, `args`, `error.message`, `reason`, ...), with the
+digest of the JCS (RFC 8785) encoding of the original value (the `action_digest` form, 3.8), and the event carries
+`truncated: true`. The rule is deterministic, so the
 live push and `session.events` deliver identical events. Viewers show the field as truncated with its digest. A
 chunked fetch of the full field is planned for v1.1; until then the full value exists only in the daemon's store.
 `output` events are split instead (section 2), and approval args are handled in 3.8.

@@ -88,7 +88,10 @@ export class Session implements AsyncIterable<SessionEvent> {
         }
         if (page.events.length < PAGE) break;
       }
-      if (this.#core.terminal && last >= this.#core.info.last_seq) return;
+      // Compare against one persisted snapshot: the in-memory status can already be terminal while the store (and
+      // so the replay above) is behind. Anything not yet persisted is fanned out to `live` after it is.
+      const persisted = this.#core.info;
+      if (isTerminalStatus(persisted.status) && last >= persisted.last_seq) return;
       for await (const event of live) {
         if (event.seq <= last) continue;
         last = event.seq;

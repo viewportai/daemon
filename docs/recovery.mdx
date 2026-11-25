@@ -1,0 +1,68 @@
+---
+title: Recovery and retries
+description: What survives a daemon crash, what does not, and how a viewer continues an agent's work safely.
+---
+
+## What is durable
+
+With `home`, the supervisor uses a file store under it:
+
+- one append-only JSONL event log and one atomic JSON record per session (0600);
+- `writer.lock`, created exclusively by the one process that owns the home;
+- `identity.json` (the daemon key), and, once served, `token`, `peers.json` and `daemon.sock`.
+
+Every event is on disk before any viewer sees it. A torn final line after a crash is cut on the next open.
+
+## After a crash
+
+Sessions that were running when the daemon died become `failed` with `error.code:
+"daemon.interrupted_by_restart"`, ending with an `error` event and a terminal `status` event. Their outcome is
+unknown, so the daemon never re-runs them. Exited sessions are untouched.
+
+The new daemon refuses a home whose `writer.lock` is still there (`daemon.store_locked`). The lock is never stolen
+by guessing from a PID. Remove it only after proving the old process is gone.
+
+<include lang="ts" meta='title="examples/ts/crash-recovery/main.ts"'>../examples/ts/crash-recovery/main.ts#crash</include>
+
+The daemon keeps its identity and its peers, so paired viewers reconnect without pairing again, and replay the old
+session's log with `session.subscribe` as before.
+
+<include lang="ts" meta='title="examples/ts/crash-recovery/main.ts"'>../examples/ts/crash-recovery/main.ts#restart</include>
+
+## Continuing the agent
+
+To continue an agent's conversation, start a new session with `resume` set to the old session's
+`agent_session_id` (runners with `capabilities.resume`; `claude-code` has it). Pass an `idempotency_key` derived
+from the old session, so a start retried after a lost result returns the same session instead of forking the
+conversation twice.
+
+<include lang="ts" meta='title="examples/ts/crash-recovery/main.ts"'>../examples/ts/crash-recovery/main.ts#resume</include>
+
+The transcript:
+
+```text
+before | ses_00000000000000000000000001 is waiting_input
+after  | ses_00000000000000000000000001 failed daemon.interrupted_by_restart
+after  | 8 error daemon.interrupted_by_restart
+after  | 9 status failed
+resume | ses_00000000000000000000000002; retry returned the same session
+resume | user: Fix it and run the test again.
+resume | assistant: Fixed parse.ts. The test passes.
+resume | exit 0
+```
+
+## Retrying requests
+
+A viewer that loses its channel cannot know whether a request ran. The rules:
+
+| Request | Safe to repeat? |
+|---|---|
+| `session.start` with `idempotency_key` | Yes. Same key and same intent return the same session; the same key with any other field changed fails with `daemon.idempotency_conflict` |
+| `session.start` without a key | No. It starts another session |
+| `approval.respond` | Yes, with every field the same; see [Approvals](./approvals.mdx) |
+| `session.input` | No. Check the session's events first |
+| `session.stop`, `session.interrupt`, reads | Yes |
+| `peers.revoke` | Yes. Revoking an unknown peer returns `{}` |
+
+The intent compared for `idempotency_key` is the runner, `cwd`, `prompt`, `name`, `model`, `env`, `tenant` and the
+runner options (`resume` included).

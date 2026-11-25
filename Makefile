@@ -27,10 +27,13 @@ build:
 	$(PNPM) exec publint --pack npm
 	$(PNPM) exec attw --pack . --profile esm-only
 
+# Every examples/ts/<name>/main.ts, typechecked against the public entry points, then run end to end (keyless).
 examples:
-	@echo "examples: none yet (later phase); nothing to run"
+	$(PNPM) exec tsc -p examples
+	$(PNPM) exec tsx scripts/run-examples.ts
 
+# No ts/python fences in docs/; every <include> names an existing region under examples/.
 docs:
-	@echo "docs: snippet extraction lands with the docs phase; nothing to run"
+	$(PNPM) exec tsx scripts/check-docs.ts
 
 check: lint types test build examples docs

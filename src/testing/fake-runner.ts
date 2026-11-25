@@ -1,5 +1,6 @@
 import { DaemonError } from "../errors.js";
 import type { OutputStream, Usage } from "../protocol/events.js";
+import { OutputChunker } from "../runners/command/output.js";
 import type { Runner, RunnerExit, RunnerIO, RunnerProcess } from "../runners/types.js";
 import { deferred } from "../util/queue.js";
 
@@ -130,9 +131,13 @@ function play(
           io.emit({ type: "message", message_id: id, role: "assistant", content: step.text });
           break;
         }
-        case "output":
-          io.emit({ type: "output", stream: step.stream, data: step.data });
+        case "output": {
+          // Split like the real runners (wire 2: one encoded output event stays under 32 KiB).
+          const chunker = new OutputChunker((piece) => io.emit({ type: "output", stream: step.stream, ...piece }));
+          chunker.push(new TextEncoder().encode(step.data));
+          chunker.flush();
           break;
+        }
         case "modelCall":
           io.emit({ type: "model_call", ...(step.model ? { model: step.model } : {}), usage: step.usage });
           break;

@@ -1,0 +1,67 @@
+---
+title: Quickstart
+description: Supervise an agent from code, then pair a viewer and drive the same daemon from another process.
+---
+
+`@viewportai/daemon` runs agent processes on your machine and streams them to viewers. Two halves:
+
+- **Library** (`@viewportai/daemon`): a supervisor that starts sessions, records every event, and asks before tool
+  calls.
+- **Viewer** (`@viewportai/daemon/client`): pairs with a daemon by key and controls its sessions over an
+  end-to-end encrypted channel. Browser-safe.
+
+Status: `0.32.0` is in development. The library, the server, the viewer client and the relay client work. The
+`viewport-daemon` CLI does not exist yet; the bin exits with an error.
+
+## Install
+
+```bash
+pnpm add @viewportai/daemon
+pnpm add @anthropic-ai/claude-agent-sdk   # only for the claude-code runner
+```
+
+Node 22 or later. On Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to ignore.
+
+## Library
+
+Create a supervisor with the runners you need. `command` and `claude-code` are built in. The example registers a
+scripted fake runner named `agent` so it runs without keys; a custom runner name is typed by declaration merging.
+
+<include lang="ts" meta='title="examples/ts/quickstart/main.ts"'>../examples/ts/quickstart/main.ts#runner-types</include>
+
+`approvals` decides tool calls before any human sees them. Return `"allow"`, `"deny"`, or `"ask"` to hand the call
+to the paired viewers. See [Approvals](./approvals.mdx).
+
+<include lang="ts" meta='title="examples/ts/quickstart/main.ts"'>../examples/ts/quickstart/main.ts#supervisor</include>
+
+`start` returns a `Session`. It is an async iterable over its events; `messages()` yields final messages only;
+`result()` resolves when the session ends.
+
+<include lang="ts" meta='title="examples/ts/quickstart/main.ts"'>../examples/ts/quickstart/main.ts#session</include>
+
+Any program runs through the `command` runner. `run` is `start` plus `result`. `terminal: false` uses pipes;
+the default is a PTY when `node-pty` is installed.
+
+<include lang="ts" meta='title="examples/ts/quickstart/main.ts"'>../examples/ts/quickstart/main.ts#command</include>
+
+Without `home`, the supervisor keeps sessions in memory and uses an ephemeral identity. With `home`, it writes an
+append-only event log per session, a writer lock and `identity.json` there. See
+[Recovery and retries](./recovery.mdx).
+
+## Viewer
+
+Serve the supervisor, create a pairing offer, and hand the link to the viewer. The daemon below also asks the
+operator to confirm full fingerprints (`confirmPair`).
+
+<include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#daemon</include>
+
+The viewer brings its own identity and its own store of paired daemons. The client never reads or writes a default
+location.
+
+<include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#viewer-pair</include>
+
+From then on the viewer connects in session mode by `daemon_id`, with no link and no secret.
+
+<include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#viewer-connect</include>
+
+Next: [Pairing](./pairing.mdx), [Sessions and streaming](./sessions.mdx), [all examples](./examples.mdx).

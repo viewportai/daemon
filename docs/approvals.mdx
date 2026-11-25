@@ -1,0 +1,77 @@
+---
+title: Approvals
+description: How an agent's tool call waits for a decision from code or from a human, and how a viewer answers it safely.
+---
+
+An approval is a runner asking for a decision on one tool call. Claude Code asks through the Agent SDK's
+`canUseTool`; the fake runner asks when a step has `approval: true`.
+
+## Order of decision
+
+1. **Policy.** The supervisor's `approvals` option runs first: a function, or any object with `evaluate(action)`.
+   It returns `"allow"`, `"deny"`, `"ask"`, or `{ effect, reason?, updatedInput? }`.
+2. **Humans.** On `"ask"`, or with no policy, the session emits `approval_requested` and its status becomes
+   `waiting_approval`. Any `controller` may answer.
+3. **First answer wins.** Later answers fail with `daemon.approval_already_resolved`, with the winning decision in
+   `error.details`.
+4. **Fail closed.** No answer within `approvalTimeoutMs` (default 5 minutes) denies it, `resolved_by: "timeout"`.
+   A session that ends first denies its open approvals, `resolved_by: "session_ended"`.
+
+A denial reaches the agent as a failed tool call (`error.type: "approval_denied"`); the agent decides what to do
+next.
+
+## Answering from a viewer
+
+`approval_requested` carries `approval_id`, `action` (`tool_name`, `args`, `call_id`), `action_digest` and
+`expires_at`. Answer with `approve` or `deny` on the `RemoteSession`, and pass:
+
+- `actionDigest`: the digest of the action you showed. If the daemon's action differs, it refuses with
+  `daemon.approval_action_mismatch` and the approval stays open.
+- `actor`: who decided, for the record (for example the human behind a shared console). The daemon records and
+  echoes it but cannot verify it. The authenticated identity is `resolved_by: "peer:<peer_id>"`.
+
+<include lang="ts" meta='title="examples/ts/approval-round-trip/main.ts"'>../examples/ts/approval-round-trip/main.ts#answer</include>
+
+A stale digest is refused and changes nothing:
+
+<include lang="ts" meta='title="examples/ts/approval-round-trip/main.ts"'>../examples/ts/approval-round-trip/main.ts#mismatch</include>
+
+The transcript:
+
+```text
+event  assistant: Cleaning the build directory.
+asked  apr_00000000000000000000000001 Bash {"command":"rm -rf build"} sha256:aa7ad0eeb502...
+answer allow by this peer
+event  approval_resolved allow actor=alice reason=-
+event  tool Bash started
+event  tool Bash completed
+asked  apr_00000000000000000000000002 Bash {"command":"git push --force"} sha256:5b406b77ccd6...
+refused daemon.approval_action_mismatch: the approval stays open
+answer deny by this peer
+event  approval_resolved deny actor=alice reason=No force pushes.
+event  tool Bash failed
+event  assistant: Build cleaned. Not pushed.
+event  exited
+```
+
+## Large actions
+
+When an action's args exceed 16 KiB, `approval_requested` carries `args: {}` and `args_truncated: true`. Fetch the
+full action with `session.approval(approvalId)`, which joins the chunks and checks the digest, show it, and answer
+with its `actionDigest`. An answer to a truncated action without a digest is refused, so nobody approves args they
+never saw.
+
+## Changing the input
+
+`approve(id, { updatedInput })` replaces the tool input when the runner supports it
+(`capabilities.updated_input`; Claude Code does). Claude Code denies the call if `updatedInput` is not an object.
+
+## Who may answer
+
+Only paired `controller` peers. The local socket token cannot answer unless the server is started with
+`localApprovals: true`: an agent running as your OS user must not approve its own tool calls.
+
+## Retries
+
+Repeating the winning answer of the same caller, with every field the same, returns the original result. Any other
+answer to a resolved approval fails with `daemon.approval_already_resolved`.

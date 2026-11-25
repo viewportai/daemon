@@ -75,6 +75,8 @@ export interface ServeOptions {
   backpressure?: Partial<BackpressureLimits>;
   /** Reported by `hello`. `"none"` until child isolation (W9) enforces `"home"`. */
   childIsolation?: "home" | "none";
+  /** How long a channel has to finish its handshake and send its first message. Default 10 s. For tests. */
+  handshakeTimeoutMs?: number;
   clock?: Clock;
   ids?: IdGenerator;
   logger?: Logger;
@@ -296,23 +298,34 @@ class Server implements DaemonServer {
         }
         return { daemon: this.#daemon, role: this.#offers.get(preamble.offer_id).role, peer_id: peerId };
       },
-      established: async ({ preamble, peerId, remoteStatic, payload }) => {
-        if (preamble.mode === "session") {
-          if (!(await this.#peers.touch(peerId))) {
-            throw new DaemonError("daemon.peer_unknown", "This key is not paired with this daemon.");
-          }
-          return;
-        }
-        const offer = this.#offers.get(preamble.offer_id);
-        const name = payload.name;
-        if (this.#o.confirmPair) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) });
-        await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
-        const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
-        this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
-        this.#pending.get(offer.offerId)?.resolve(peerInfoOf(peer));
-        this.#pending.delete(offer.offerId);
-      },
     };
+  }
+
+  /**
+   * The commit of a channel (wire 5.3 step 5). `pipe` is the channel's carrier: after `--confirm` the viewer may have
+   * gone, and then the offer stays unused and no peer is stored.
+   */
+  async #established(
+    { preamble, peerId, remoteStatic, payload }: Parameters<NonNullable<AcceptHooks["established"]>>[0],
+    pipe: FramePipe,
+  ): Promise<void> {
+    if (preamble.mode === "session") {
+      if (!(await this.#peers.touch(peerId))) {
+        throw new DaemonError("daemon.peer_unknown", "This key is not paired with this daemon.");
+      }
+      return;
+    }
+    const offer = this.#offers.get(preamble.offer_id);
+    const name = payload.name;
+    if (this.#o.confirmPair) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) });
+    if (pipe.closed) {
+      throw new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
+    }
+    await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
+    const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+    this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
+    this.#pending.get(offer.offerId)?.resolve(peerInfoOf(peer));
+    this.#pending.delete(offer.offerId);
   }
 
   async #confirm(offer: Offer, peer: { peerId: string; name?: string }): Promise<void> {
@@ -473,12 +486,20 @@ class Server implements DaemonServer {
     }
     const timer = setTimeout(
       () => pipe.close({ code: "channel.protocol_error", message: "Handshake timed out." }),
-      HANDSHAKE_TIMEOUT_MS,
+      this.#o.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
     );
     timer.unref();
+    const hooks: AcceptHooks = {
+      ...this.#hooks,
+      // The first message decrypted: the handshake is done. `--confirm` has its own 120 s budget from here.
+      established: (request) => {
+        clearTimeout(timer);
+        return this.#established(request, pipe);
+      },
+    };
     let accepted: Awaited<ReturnType<typeof acceptChannel>>;
     try {
-      accepted = await acceptChannel(pipe, this.#hooks);
+      accepted = await acceptChannel(pipe, hooks);
     } catch (error) {
       clearTimeout(timer);
       this.#logger.debug("channel refused", { code: isDaemonError(error) ? error.code : String(error) });
@@ -605,11 +626,13 @@ class Server implements DaemonServer {
 
 function channelSink(channel: SecureChannel, transportBuffered: () => number = () => 0): L3Sink {
   let inflight = 0;
+  /** The last send: encryption is async, so a close must wait for it or the last result (and `bye`) is lost. */
+  let last: Promise<unknown> = Promise.resolve();
   return {
     send(text) {
       const bytes = Buffer.byteLength(text, "utf8");
       inflight += bytes;
-      channel.send(text).then(
+      last = channel.send(text).then(
         () => {
           inflight -= bytes;
         },
@@ -620,7 +643,7 @@ function channelSink(channel: SecureChannel, transportBuffered: () => number = (
     },
     buffered: () => inflight + transportBuffered(),
     close(reason?: ErrorShape) {
-      channel.close(reason);
+      void last.then(() => channel.close(reason));
     },
   };
 }

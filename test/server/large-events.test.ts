@@ -73,3 +73,23 @@ describe("large events (wire 3.7)", () => {
     expect(eventRecord(SES, small).event).toEqual({ type: "message", message_id: "m", role: "user", content: "hi" });
   });
 });
+
+describe("fakeRunner output is split like the real runners", () => {
+  test("a 100 KiB output step becomes events of at most 32 KiB each", async () => {
+    const { createTestSupervisor, fakeRunner, output, exit } = await import("../../src/testing/index.js");
+    const { MAX_OUTPUT_EVENT_BYTES } = await import("../../src/protocol/constants.js");
+    const supervisor = await createTestSupervisor({
+      runners: [fakeRunner("agent", [output("x".repeat(100_000)), exit(0)])],
+    });
+    try {
+      const session = await supervisor.start("agent", { cwd: "/" });
+      await session.result();
+      const outputs = (await session.page(0, 5000)).events.filter((e) => e.type === "output");
+      expect(outputs.length).toBeGreaterThan(3);
+      for (const e of outputs) expect(bytes(eventRecord(SES, e))).toBeLessThanOrEqual(MAX_OUTPUT_EVENT_BYTES);
+      expect(outputs.map((e) => (e as { data: string }).data).join("")).toBe("x".repeat(100_000));
+    } finally {
+      await supervisor.close();
+    }
+  });
+});

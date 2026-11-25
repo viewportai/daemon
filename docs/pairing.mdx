@@ -1,0 +1,86 @@
+---
+title: Pairing
+description: How a viewer gets a daemon's key and the daemon gets the viewer's, over a direct channel or a relay.
+---
+
+There are no accounts and no hosted service. A daemon and a viewer each have an X25519 key pair, and pairing
+exchanges them once. Every later connection is a Noise handshake that proves both keys. The exact protocol is in
+the [wire protocol](./reference/wire-protocol.mdx), sections 4 and 5; this page is how to use it.
+
+## Ids
+
+- `daemon_id` is `vpd_` plus 26 base32 characters of the SHA-256 of the daemon's public key.
+- `peer_id` is `vpp_` plus the same for the viewer's key.
+
+Both are 130-bit fingerprints. `fingerprint("vpd" | "vpp", publicKey)` from `@viewportai/daemon/client` computes
+them.
+
+## Offers and links
+
+`server.pair()` creates a single-use offer, exactly as the `pair.offer` request does over the local socket. It
+probes every target (direct URL, registered relay) for up to 3 seconds and puts only reachable ones in the link.
+If none answers, it fails with `daemon.pair_target_unreachable`.
+
+| Option | Default | Notes |
+|---|---|---|
+| `role` | `controller` | `viewer` may watch and read; `controller` may also start, control and answer approvals |
+| `ttlMs` | 10 minutes | 30 seconds to 60 minutes |
+| `directUrl`, `relayUrl` | the server's own | override the targets put in the link |
+
+The link carries the daemon's public key `k`, the offer id and a 32-byte secret, in the URL fragment so it never
+reaches a server log. Treat a link like a password until it is used or expires.
+
+## Direct channel
+
+`serve()` listens on `127.0.0.1:7070` by default (`direct: { port: 0 }` picks a free port). The viewer pairs with
+`pair(link, { identity, store })`, which stores the daemon record only after the daemon committed the pairing.
+
+<include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#daemon</include>
+
+<include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#viewer-pair</include>
+
+`identity` is the viewer's static key. In a browser, create it with `createIdentity({ extractable: false })` and
+keep it in IndexedDB. `store` is any `PairedDaemonStore`; `memoryPairedDaemonStore()` is for tests and scripts.
+
+## Fingerprint confirmation
+
+With `confirmPair`, the daemon holds the viewer's first request until the operator decides, for up to 120 seconds.
+Both sides show both full fingerprints in groups of 4 and the operator compares every group. Never compare a
+prefix: an attacker who substituted the link can grind a key matching 8 characters in about 2^40 tries. A refusal
+or timeout closes the channel with `daemon.pair_not_confirmed`, and the offer stays unused until it expires.
+
+The example's transcript, both sides showing the same groups:
+
+```text
+viewer |   peer   vpp_ b5ws ku77 bqhu i6xc alw5 qq4d 4g
+viewer |   daemon vpd_ qlnl gku2 5x73 jes2 oyxy ph3p 3u
+daemon | pairing request for role controller
+daemon |   peer   vpp_ b5ws ku77 bqhu i6xc alw5 qq4d 4g
+daemon |   daemon vpd_ qlnl gku2 5x73 jes2 oyxy ph3p 3u
+```
+
+## Relay
+
+A daemon behind NAT dials out to a relay with `connectRelay` and needs no listening port. Offers then target the
+registered relay, and the link carries the viewer relay token `t`. The relay routes ciphertext: it never sees
+requests, events or the pairing secret, and it cannot pair itself or impersonate the daemon.
+
+<include lang="ts" meta='title="examples/ts/pair-relay/main.ts"'>../examples/ts/pair-relay/main.ts#daemon</include>
+
+The viewer code does not change. The default transports try the record's direct URL first, then its relay.
+
+<include lang="ts" meta='title="examples/ts/pair-relay/main.ts"'>../examples/ts/pair-relay/main.ts#viewer</include>
+
+The relay token is an operator credential that decides who may use the relay at all. It grants no access to any
+daemon: only a paired key does.
+
+## Revoking
+
+`server.revoke(peerId)` (the `peers.revoke` request) removes the peer and closes its channels. A peer can remove
+itself with `peer.leave`. There is nothing else to expire: every connection proves its key again.
+
+## Refusals are advisory
+
+Before the handshake completes, anyone on the path can send a reject frame or a close reason. The client reports
+all of them as `channel.rejected`, with the claimed code in `details.reject`. Show it and retry with backoff. Never
+forget a daemon or delete keys because of one.

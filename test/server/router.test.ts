@@ -325,6 +325,50 @@ describe("pair --confirm (wire 5.3)", () => {
     client.close();
   });
 
+  test("the 10 s handshake timer does not run during the confirm hook (real timers)", async () => {
+    const { server } = await setup({
+      handshakeTimeoutMs: 50,
+      confirmPair: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 250)),
+    });
+    const offer = await server.pair();
+    const v = await viewer();
+    const client = await pair(offer.link, { identity: v.identity, store: v.store });
+    closers.push(() => client.close());
+    expect(server.peers()).toHaveLength(1);
+    expect(await client.request("ping", {})).toHaveProperty("at");
+  });
+
+  test("a viewer that leaves during the confirm hook leaves the offer unused and no peer", async () => {
+    let answer!: (ok: boolean) => void;
+    let asked = 0;
+    const { server } = await setup({
+      confirmPair: () => {
+        asked++;
+        return new Promise<boolean>((resolve) => {
+          answer = resolve;
+        });
+      },
+    });
+    const offer = await server.pair();
+    const v = await viewer();
+    const abort = new AbortController();
+    const attempt = pair(offer.link, { identity: v.identity, store: v.store, signal: abort.signal });
+    await waitFor(() => asked === 1);
+    abort.abort();
+    await expect(attempt).rejects.toBeDefined();
+    await new Promise((r) => setTimeout(r, 100)); // the close reaches the daemon
+    answer(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(server.peers()).toEqual([]);
+    // The offer was never used: a second attempt with the same link pairs.
+    const next = pair(offer.link, { identity: v.identity, store: v.store });
+    await waitFor(() => asked === 2);
+    answer(true);
+    const client = await next;
+    closers.push(() => client.close());
+    expect(server.peers()).toHaveLength(1);
+  });
+
   test("no answer within 120 s closes the channel", async () => {
     const { server, supervisor } = await setup({ confirmPair: () => new Promise<boolean>(() => {}) });
     const offer = await server.pair();

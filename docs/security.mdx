@@ -1,0 +1,54 @@
+---
+title: Security
+description: The daemon's trust model in 0.32, what is enforced today, and what is specified but not yet enforced.
+---
+
+The daemon trusts its OS user. It does not trust its children, the network, or a relay. The normative statement is
+[wire protocol section 7](./reference/wire-protocol.mdx); this page says what 0.32 enforces.
+
+## Enforced
+
+- **Keys, not accounts.** Every viewer connection is a Noise IK handshake that proves a paired key; the daemon
+  proves its own key in every handshake and at relay registration. Unknown and revoked keys are rejected.
+- **Pairing.** Offers are single use and expire. The secret never leaves the link's URL fragment. A replayed
+  handshake message changes nothing; only a live viewer's first decrypted message commits the pairing.
+  Confirmation compares full 26-character fingerprints. See [Pairing](./pairing.mdx).
+- **End to end through a relay.** The relay sees hub ids, connection counts, sizes and timing. It never sees
+  requests, events or approvals, and cannot pair itself or impersonate the daemon.
+- **Forward secrecy.** Ephemeral keys per channel; channel keys live only in memory.
+- **Local socket.** A Unix domain socket inside the daemon home (0700), socket file 0600, bearer token from
+  `<home>/token` (0600). Any request with an `Origin` header is refused, so a web page cannot reach it.
+- **Roles.** `viewer`, `controller` and `owner` (the local token) are fixed per connection; a request outside the
+  role fails with `daemon.forbidden`.
+- **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
+  `localApprovals: true`. `action_digest` binds an answer to what the human saw. See [Approvals](./approvals.mdx).
+- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value is listed in
+  `env.secrets` is dropped whatever its name; 0.32 does not add the relay token there for you, so list it
+  yourself. `env: { inherit: "minimal" }` keeps only a short allowlist. `LD_*` and `DYLD_*` in
+  `session.start.env` are refused.
+- **Store.** Records and logs are written atomically with 0600. One writer per home; the lock is never stolen.
+
+## Not yet enforced: child isolation
+
+The protocol specifies that every child runs in an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) that
+cannot read the daemon home or any viewer's key store, and can write only to its `cwd`, the temp directory and its
+runner's state directory. **0.32 does not do this yet.** Children run as your user with your user's file access.
+
+What that means today:
+
+- An agent can read `<home>/token` and `<home>/identity.json`. With the token it can reach the local socket as
+  `owner`: list sessions, create pairing offers, revoke peers. It still cannot answer approvals through the token
+  unless you set `localApprovals: true`; do not set it.
+- An agent can read a viewer's key if that viewer keeps it on the same machine, and then answer approvals as that
+  viewer.
+- An agent can write anywhere your user can, including files that later run outside the daemon.
+
+`hello` reports this honestly as `child_isolation: "none"`, and viewers should warn on it. Do not pass
+`childIsolation: "home"` to `serve()` before the sandbox exists: the option only changes what `hello` reports.
+
+Until isolation ships, run agents you do not trust under a separate OS user, keep viewer keys off the daemon's
+machine, and keep `localApprovals` off.
+
+## Reporting
+
+See `SECURITY.md` at the repository root.

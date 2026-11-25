@@ -14,3 +14,4 @@ export {
   type ServeOptions,
   serve,
 } from "./serve.js";
+export { eventRecord, fieldDigest, shapeLarge } from "./wire.js";
