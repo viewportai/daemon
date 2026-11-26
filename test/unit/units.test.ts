@@ -50,6 +50,20 @@ describe("env", () => {
   test("drops VIEWPORT_* and secret values, keeps agent credentials", () => {
     expect(childEnv(base, { secrets: ["t0k", ""] })).toEqual({ PATH: "/bin", HOME: "/h", ANTHROPIC_API_KEY: "k" });
   });
+  test("drops any variable whose value contains a secret, not only exact matches", () => {
+    const secret = "tok_0123456789abcdef";
+    const env = childEnv(
+      {
+        AUTH: `Bearer ${secret}`,
+        URL: `wss://relay.example/?t=${secret}&x=1`,
+        BLOB: JSON.stringify({ token: secret }),
+        NEAR: secret.slice(0, -1),
+        KEEP: "unrelated",
+      },
+      { secrets: [secret] },
+    );
+    expect(env).toEqual({ NEAR: secret.slice(0, -1), KEEP: "unrelated" });
+  });
   test("minimal inheritance, drop rules, set and per-session env in that order", () => {
     expect(MINIMAL_ENV_KEYS).toContain("PATH");
     const env = childEnv(base, { inherit: "minimal", drop: ["HOME", /^NOPE/], set: { A: "1", B: "1" } }, { B: "2" });

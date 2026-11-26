@@ -1,14 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { WebSocket as WsSocket } from "ws";
 import { utf8 } from "../../src/channel/bytes.js";
 import { decodeFrame, encodeFrame } from "../../src/channel/frames.js";
 import { openChannel } from "../../src/channel/handshake.js";
 import { peerIdOf } from "../../src/channel/identity.js";
 import { decodePairLink, derivePairPsk } from "../../src/channel/link.js";
 import { type FramePipe, memoryPipePair } from "../../src/channel/pipe.js";
-import { type ConnectionState, connect, pair } from "../../src/client/index.js";
+import { type ConnectionState, connect, directTransport, pair } from "../../src/client/index.js";
+import type { WebSocketCtor } from "../../src/client/transport.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { type DaemonServer, serve } from "../../src/server/index.js";
+import { OfferStore } from "../../src/server/offers.js";
+import { PeerStore } from "../../src/server/peers.js";
 import { callTool, createTestSupervisor, exit, fakeRunner, say, type TestSupervisor } from "../../src/testing/index.js";
+import { waitFor } from "../helpers.js";
 import { cleanup, LocalClient, tempHome, type Viewer, viewer } from "./helpers.js";
 
 let home: string;
@@ -247,6 +252,101 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     await expect(refused).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
     expect(server.peers().map((p) => p.peer_id)).not.toContain(asked.peer_id);
   });
+
+  test("confirm: a viewer flooding while message 1 is held is not buffered without bound (re-review M5)", async () => {
+    const sockets: WsSocket[] = [];
+    class Captured extends WsSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    }
+    const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
+    const pairing = pair(data.link as string, {
+      ...(await viewer()),
+      name: "flood",
+      transports: (record) => [
+        directTransport(record.direct_url!, { WebSocket: Captured as unknown as WebSocketCtor }),
+      ],
+    });
+    pairing.catch(() => {});
+    await owner.until((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
+    const socket = sockets[0]!;
+    const frame = new Uint8Array(60 * 1024);
+    for (let i = 0; i < 160; i++) socket.send(frame); // ~9.4 MiB while the daemon holds message 1
+    // The daemon stops reading past 1 MiB (TCP backpressure) or ends the channel past 4 MiB; either way it never
+    // takes the whole flood into memory.
+    await waitFor(() => socket.readyState !== WsSocket.OPEN || socket.bufferedAmount > 0, 5_000);
+    await new Promise((r) => setTimeout(r, 300));
+    const closedSlow = socket.readyState !== WsSocket.OPEN;
+    expect(closedSlow || socket.bufferedAmount > 4 * 1024 * 1024).toBe(true);
+    socket.close();
+  });
+
+  test("confirm: one prompt per offer; a second viewer racing the first is refused (re-review L6)", async () => {
+    const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
+    const first = pairNew(await viewer(), data.link as string);
+    const asked = await owner.until((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
+    const second = pairNew(await viewer(), data.link as string);
+    const outcome = await Promise.race([
+      second.then(
+        () => "paired",
+        (error: { details?: { reject?: { code?: string } } }) => error.details?.reject?.code,
+      ),
+      new Promise((r) => setTimeout(() => r("still waiting"), 3_000)),
+    ]);
+    expect(outcome).toBe("daemon.pair_offer_invalid");
+    expect(owner.messages.filter((m) => m.type === "pair.pending")).toHaveLength(1);
+    await owner.ok("pair.confirm", { offer_id: data.offer_id, peer_id: asked.peer_id, confirmed: true });
+    const client = await first;
+    expect(client.peerId).toBe(asked.peer_id);
+    client.close();
+  });
+
+  for (const leaveAfter of ["redeem", "add"] as const) {
+    test(`a viewer that leaves during ${leaveAfter === "redeem" ? "the offer redeem" : "the peer write"} is rolled back (re-review L6)`, async () => {
+      // A known key re-pairing with a new role: the rollback must restore its earlier record, not delete it.
+      const v = await viewer();
+      (await pairNew(v, await offer("viewer"))).close();
+      const raw = await offer("controller");
+      const link = decodePairLink(raw);
+      const [vPipe, dPipe] = memoryPipePair();
+      const target = (leaveAfter === "redeem" ? OfferStore.prototype : PeerStore.prototype) as unknown as Record<
+        string,
+        (...args: unknown[]) => Promise<unknown>
+      >;
+      const original = target[leaveAfter]!;
+      const spy = vi.spyOn(target, leaveAfter).mockImplementationOnce(async function (
+        this: unknown,
+        ...args: unknown[]
+      ) {
+        const result = await original.apply(this, args);
+        vPipe.close(); // the viewer goes while the daemon awaits the write
+        return result;
+      } as never);
+      try {
+        void server.acceptPipe(dPipe);
+        const opened = await openChannel(vPipe, {
+          identity: v.identity,
+          daemonPublicKey: link.daemonPublicKey,
+          payload: { client: { name: "t", version: "1" } },
+          pair: { offerId: link.offerId, psk: await derivePairPsk(link.secret, link.offerId) },
+        });
+        void opened.channel.send(JSON.stringify({ type: "ping", id: "1" }));
+        await waitFor(() => spy.mock.calls.length > 0 && vPipe.closed);
+        await new Promise((r) => setTimeout(r, 50));
+      } finally {
+        spy.mockRestore();
+      }
+      const peerId = await peerIdOf(v.identity.publicKey);
+      expect(server.peers()).toEqual([expect.objectContaining({ peer_id: peerId, role: "viewer" })]);
+      expect(owner.messages.filter((m) => m.type === "pair.paired")).toHaveLength(0);
+      // The offer was not burned: the same link still pairs.
+      const again = await pair(raw, { identity: v.identity, store: v.store, name: "phone" });
+      expect(again.role).toBe("controller");
+      again.close();
+    });
+  }
 
   test("confirm: the offering connection closing refuses the pairing", async () => {
     const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });

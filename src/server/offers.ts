@@ -127,6 +127,17 @@ export class OfferStore {
     return offer;
   }
 
+  /**
+   * Undo `redeem` when the commit it started could not finish (the viewer left before the peer was stored). The
+   * offer can be redeemed again until it expires.
+   */
+  async unredeem(offer: Offer): Promise<void> {
+    if (this.#used.get(offer.offerId) !== offer.expiresAt) return;
+    this.#used.delete(offer.offerId);
+    this.#offers.set(offer.offerId, offer);
+    await this.#persist();
+  }
+
   /** Withdraw an unused offer. */
   cancel(offerId: string): void {
     this.#offers.delete(offerId);

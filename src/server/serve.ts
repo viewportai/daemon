@@ -9,7 +9,7 @@ import { daemonIdOf, type Identity } from "../channel/identity.js";
 import { DEFAULT_CONSOLE_PAIR_URL, encodePairLink } from "../channel/link.js";
 import type { FramePipe } from "../channel/pipe.js";
 import type { SecureChannel } from "../channel/secure-channel.js";
-import { CHANNEL_CLOSE_CODE, type WebSocketLike, webSocketPipe } from "../channel/ws-pipe.js";
+import { CHANNEL_CLOSE_CODE, type WebSocketLike, WS_INBOX_BYTES, webSocketPipe } from "../channel/ws-pipe.js";
 import { type Clock, systemClock } from "../clock.js";
 import { DaemonError, isDaemonError } from "../errors.js";
 import { ensurePrivateDir } from "../fs/atomic.js";
@@ -202,6 +202,8 @@ class Server implements DaemonServer {
   readonly #pending = new Map<string, { resolve(peer: PeerInfo): void }>();
   /** Hooks of offers made over the local socket with `watch` or `confirm`, by offer id. */
   readonly #offerHooks = new Map<string, OfferHooks>();
+  /** Offers with a `--confirm` prompt open (wire 5.3): at most one prompt per offer. */
+  readonly #confirming = new Set<string>();
   readonly #watch = new AbortController();
   readonly #http: http.Server[] = [];
   readonly #sockets = new Set<{ terminate(): void }>();
@@ -347,13 +349,47 @@ class Server implements DaemonServer {
     const offer = this.#offers.get(preamble.offer_id);
     const name = payload.name;
     const confirm = this.#offerHooks.get(offer.offerId)?.confirm ?? this.#o.confirmPair;
-    if (confirm) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) }, confirm);
-    if (pipe.closed) {
-      throw new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
+    if (confirm) {
+      // One prompt per offer at a time: a second viewer racing the first is refused, not asked about.
+      if (this.#confirming.has(offer.offerId)) {
+        throw new DaemonError("daemon.pair_offer_invalid", "This offer is already waiting for a confirmation.");
+      }
+      this.#confirming.add(offer.offerId);
+      try {
+        await this.#confirm(offer, { peerId, ...(name ? { name } : {}) }, confirm);
+        await this.#commit(offer, { peerId, remoteStatic, ...(name ? { name } : {}) }, pipe);
+      } finally {
+        this.#confirming.delete(offer.offerId);
+      }
+      return;
     }
+    await this.#commit(offer, { peerId, remoteStatic, ...(name ? { name } : {}) }, pipe);
+  }
+
+  /**
+   * Redeem the offer and store the peer. Each await is a point where the viewer can leave; if it has, the pairing is
+   * rolled back (offer unredeemed, peer record restored) and nothing is announced.
+   */
+  async #commit(
+    offer: Offer,
+    viewer: { peerId: string; remoteStatic: Uint8Array; name?: string },
+    pipe: FramePipe,
+  ): Promise<void> {
+    const { peerId, remoteStatic, name } = viewer;
+    const left = () => new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
+    if (pipe.closed) throw left();
     await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
+    if (pipe.closed) {
+      await this.#offers.unredeem(offer);
+      throw left();
+    }
     const previous = this.#peers.get(peerId);
     const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+    if (pipe.closed) {
+      await this.#peers.restore(peerId, previous);
+      await this.#offers.unredeem(offer);
+      throw left();
+    }
     this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
     if (previous && previous.role !== peer.role) {
       // A role is fixed when a connection authenticates (wire 3.2): the peer's older connections hold the old one.
@@ -650,7 +686,7 @@ class Server implements DaemonServer {
       wss.handleUpgrade(req, socket, head, (ws) => {
         this.#sockets.add(ws);
         ws.once("close", () => this.#sockets.delete(ws));
-        void this.acceptPipe(webSocketPipe(ws as unknown as WebSocketLike), {
+        void this.acceptPipe(webSocketPipe(ws as unknown as WebSocketLike, { inboxLimit: WS_INBOX_BYTES }), {
           buffered: () => ws.bufferedAmount,
           onHandshakeDone: release,
         });

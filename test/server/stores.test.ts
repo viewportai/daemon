@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { createIdentity, peerIdOf } from "../../src/channel/identity.js";
-import { webSocketPipe } from "../../src/channel/ws-pipe.js";
+import { WS_INBOX_BYTES, webSocketPipe } from "../../src/channel/ws-pipe.js";
 import { memoryPairedDaemonStore } from "../../src/client/index.js";
 import { OfferStore, PeerStore } from "../../src/server/index.js";
 import { bearerMatches, loadOrCreateToken } from "../../src/server/token.js";
@@ -204,6 +204,33 @@ describe("webSocketPipe", () => {
     const p4 = webSocketPipe(fourth);
     fourth.emit("error", {});
     expect(p4.closed).toBe(true);
+  });
+
+  test("a reader that is not reading: the socket pauses at 1 MiB and the pipe closes past its 4 MiB cap (re-review M5)", async () => {
+    class PausableSocket extends FakeSocket {
+      pauses = 0;
+      resumes = 0;
+      pause() {
+        this.pauses += 1;
+      }
+      resume() {
+        this.resumes += 1;
+      }
+    }
+    const chunk = () => new Uint8Array(64 * 1024).buffer;
+    const socket = new PausableSocket();
+    const pipe = webSocketPipe(socket, { inboxLimit: WS_INBOX_BYTES });
+    for (let i = 0; i < 16; i++) socket.emit("message", { data: chunk() }); // 1 MiB queued
+    expect(socket.pauses).toBe(1);
+    // ws may still deliver what it had buffered after pause(); the pipe drains it and resumes below 256 KiB.
+    for (let i = 0; i < 13; i++) await pipe.receive();
+    expect(socket.resumes).toBe(1);
+    expect(pipe.closed).toBe(false);
+    // A socket that keeps pushing (a browser-style peer, or one ignoring pause) hits the cap and ends the channel.
+    for (let i = 0; i < 64 && !pipe.closed; i++) socket.emit("message", { data: chunk() });
+    expect(pipe.closed).toBe(true);
+    expect(socket.closed).toEqual([4100, "daemon.slow_consumer"]);
+    expect(pipe.closeReason).toMatchObject({ code: "daemon.slow_consumer" });
   });
 });
 

@@ -13,11 +13,19 @@ export interface WebSocketLike {
   addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
   addEventListener(type: "close", listener: (event: { code: number; reason: string }) => void): void;
   addEventListener(type: "error", listener: (event: unknown) => void): void;
+  /** The `ws` package can stop reading the socket (TCP backpressure); browsers cannot, and leave these out. */
+  pause?(): void;
+  resume?(): void;
 }
 
 /** wire 6.4: a deliberate channel close by the daemon; the reason text carries the `daemon.*` code. */
 export const CHANNEL_CLOSE_CODE = 4100;
 const OPEN = 1;
+/** Bytes a pipe queues for a reader that is not reading (the relay path's `ConnPipe` limit). */
+export const WS_INBOX_BYTES = 4 * 1024 * 1024;
+/** Where a pausable socket stops reading, and where it starts again. */
+const PAUSE_BYTES = 1024 * 1024;
+const RESUME_BYTES = 256 * 1024;
 /** WebSocket close reasons are at most 123 bytes of UTF-8. */
 const MAX_REASON_BYTES = 123;
 
@@ -46,11 +54,19 @@ export interface WebSocketPipeOptions {
   text?(text: string): ErrorShape | undefined;
   /** The close code `close(reason)` uses. Default 4100 (a daemon closing a direct channel); viewers use 1000. */
   closeCode?: number;
+  /**
+   * Queued bytes beyond which the pipe closes with `daemon.slow_consumer`. The daemon sets `WS_INBOX_BYTES`; a
+   * viewer leaves it unset, since a browser cannot pause the socket and its reader always drains.
+   */
+  inboxLimit?: number;
 }
 
 export function webSocketPipe(socket: WebSocketLike, options: WebSocketPipeOptions = {}): FramePipe {
   socket.binaryType = "arraybuffer";
   const inbox: Uint8Array[] = [];
+  const inboxLimit = options.inboxLimit ?? Number.POSITIVE_INFINITY;
+  let queued = 0;
+  let paused = false;
   let waiter: ((value: Uint8Array | undefined) => void) | undefined;
   let closed = false;
   let closeReason: ErrorShape | undefined;
@@ -77,7 +93,14 @@ export function webSocketPipe(socket: WebSocketLike, options: WebSocketPipeOptio
     },
     receive() {
       const next = inbox.shift();
-      if (next) return Promise.resolve(next);
+      if (next) {
+        queued -= next.byteLength;
+        if (paused && queued <= RESUME_BYTES && !closed) {
+          paused = false;
+          socket.resume?.();
+        }
+        return Promise.resolve(next);
+      }
       if (closed) return Promise.resolve(undefined);
       return new Promise((resolve) => {
         waiter = resolve;
@@ -111,7 +134,20 @@ export function webSocketPipe(socket: WebSocketLike, options: WebSocketPipeOptio
     if (w) {
       waiter = undefined;
       w(bytes);
-    } else inbox.push(bytes);
+      return;
+    }
+    // Nobody is reading (the connection is at its in-flight cap, or `--confirm` holds message 1): queue, stop
+    // reading the socket where the library allows it, and end the channel rather than queue without bound.
+    if (queued + bytes.byteLength > inboxLimit) {
+      pipe.close({ code: "daemon.slow_consumer", message: "The peer sent more than the daemon could queue." });
+      return;
+    }
+    queued += bytes.byteLength;
+    inbox.push(bytes);
+    if (!paused && queued >= PAUSE_BYTES && socket.pause) {
+      paused = true;
+      socket.pause();
+    }
   });
   socket.addEventListener("close", (event) => {
     finish(event.reason ? { code: event.reason, message: `Closed by the other side (${event.code}).` } : undefined);

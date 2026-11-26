@@ -92,6 +92,13 @@ export class PeerStore {
     return { ...record };
   }
 
+  /** Put back what `add` replaced: the earlier record of the same key, or nothing (a pairing rolled back). */
+  async restore(peerId: string, previous: PeerRecord | undefined): Promise<void> {
+    if (previous) this.#peers.set(peerId, { ...previous });
+    else this.#peers.delete(peerId);
+    await this.#persist();
+  }
+
   /** Record a session-mode connection. Returns false when the peer is gone (revoked meanwhile). */
   async touch(peerId: string): Promise<boolean> {
     const peer = this.#peers.get(peerId);

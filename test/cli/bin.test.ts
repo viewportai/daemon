@@ -1,6 +1,7 @@
 /**
  * The real entry point as a process (through tsx, so it runs before `make build`): `up` starts a detached `serve`,
  * `down` stops it, exit codes reach the shell, the log is 0600, and the owner token appears in no output or log.
+ * Kept to a few spawns: everything else runs in process (cli.test.ts, lifecycle.test.ts).
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
@@ -52,12 +53,6 @@ afterAll(async () => {
 });
 
 describe("viewport-daemon as a process", () => {
-  test("--help exits 0, no command exits 2, status on an empty home exits 3", async () => {
-    expect((await vpd(["--help"])).code).toBe(0);
-    expect((await vpd([])).code).toBe(2);
-    expect((await vpd(["status", "--home", home])).code).toBe(3);
-  });
-
   test("up, status, run, down", async () => {
     const up = await vpd(["up", "--home", home, "--direct", "127.0.0.1:0", "--json"]);
     expect(up.code).toBe(0);
@@ -84,23 +79,12 @@ describe("viewport-daemon as a process", () => {
     const down = await vpd(["down", "--home", home, "--json"]);
     expect(down.code).toBe(0);
     expect(JSON.parse(down.out)).toMatchObject({ stopped: true, pid: status.pid });
-    expect((await vpd(["status", "--home", home])).code).toBe(3);
+    expect((await vpd(["status", "--home", home])).code).toBe(3); // exit codes reach the shell
 
     expect((await fs.stat(path.join(home, "daemon.log"))).mode & 0o777).toBe(0o600);
     const token = (await fs.readFile(path.join(home, "token"), "utf8")).trim();
     const log = await fs.readFile(path.join(home, "daemon.log"), "utf8");
     for (const text of [up.out, up.err, again.out, ran.out, ran.err, down.out, log]) expect(text).not.toContain(token);
     expect(log).toContain("daemon ready");
-  });
-
-  test("up fails with exit 4 when isolation is required and unavailable", async () => {
-    const other = await tempHome();
-    try {
-      const up = await vpd(["up", "--home", other, "--direct", "127.0.0.1:0", "--child-isolation", "home"]);
-      expect(up.code).toBe(4);
-      expect(up.err).toContain("isolation");
-    } finally {
-      await cleanup(other);
-    }
   });
 });

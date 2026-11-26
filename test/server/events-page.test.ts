@@ -3,7 +3,9 @@ import type { Logger } from "../../src/logger.js";
 import { MAX_MESSAGE_BYTES } from "../../src/protocol/constants.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { Connection, type Hub } from "../../src/server/connection.js";
+import { eventRecord } from "../../src/server/wire.js";
 import { waitFor } from "../helpers.js";
+import { budget } from "../timing.js";
 
 const SESSION = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const noop = () => {};
@@ -43,8 +45,16 @@ describe("session.events shapes lazily and reads the store in bounded batches (r
           }),
         ),
     };
+    let shapes = 0;
     const hub = {
       supervisor: { get: async () => session },
+      // Counts the work: every event shaped for a page.
+      records: {
+        get: (sessionId: string, event: SessionEvent) => {
+          shapes += 1;
+          return eventRecord(sessionId, event);
+        },
+      },
       logger,
       localApprovals: false,
       localPairing: true,
@@ -89,10 +99,13 @@ describe("session.events shapes lazily and reads the store in bounded batches (r
       expect(result.data.events.length).toBeGreaterThan(0);
       expect(result.data.more).toBe(true);
     }
-    // One read holds a few hundred KiB, never a 180 MB page.
+    // The work, independent of the machine: one read holds a few hundred KiB, never a 180 MB page, and each
+    // request shapes the event it sends plus the one that did not fit, never the whole page.
     expect(largestRead).toBeLessThanOrEqual(512 * 1024);
-    expect(worstStall).toBeLessThan(200);
-    expect(elapsed).toBeLessThan(32 * 200);
+    expect(shapes).toBeLessThanOrEqual(32 * 3);
+    // The time, with budget() loosening it under coverage.
+    expect(worstStall).toBeLessThan(budget(200));
+    expect(elapsed).toBeLessThan(budget(32 * 200));
     expect(Math.max(peakHeap, process.memoryUsage().heapUsed) - heapBefore).toBeLessThan(256 * 1024 * 1024);
   }, 30_000);
 });

@@ -1,7 +1,7 @@
 import { type Clock, isoNow } from "./clock.js";
 import type { Logger } from "./logger.js";
 import { isTerminalStatus, type Status } from "./protocol/common.js";
-import type { SessionEvent, SessionEventInit } from "./protocol/events.js";
+import { type SessionEvent, SessionEventInit } from "./protocol/events.js";
 import type { SessionInfo } from "./protocol/info.js";
 import type { EventPage, EventQuery, Store } from "./store/types.js";
 import { type Deferred, deferred } from "./util/queue.js";
@@ -61,17 +61,39 @@ export class SessionCore {
     return this.#ended.promise;
   }
 
-  /** Sequence an event. Events after the terminal status are dropped: the log is closed. */
+  /**
+   * Sequence an event. Events after the terminal status are dropped: the log is closed. Every event is checked
+   * against `SessionEventInit` first, and fields the schema does not name are stripped, so a runner can never write
+   * an unknown field; an invalid event is logged as an `error` event in its place.
+   */
   emit(init: SessionEventInit): SessionEvent | undefined {
     if (this.terminal) {
-      this.deps.logger.debug("event after session end dropped", { session_id: this.id, type: init.type });
+      this.deps.logger.debug("event after session end dropped", { session_id: this.id, type: String(init?.type) });
       return undefined;
     }
-    const event = { ...init, seq: ++this.#seq, at: isoNow(this.deps.clock) } as SessionEvent;
+    const parsed = SessionEventInit.safeParse(init);
+    const body: SessionEventInit = parsed.success ? parsed.data : this.#invalid(init, parsed.error.issues);
+    const event = { ...body, seq: ++this.#seq, at: isoNow(this.deps.clock) } as SessionEvent;
     this.#info.last_seq = event.seq;
     this.#queue.push(event);
     this.#schedule();
     return event;
+  }
+
+  #invalid(init: unknown, issues: readonly { path: PropertyKey[]; message: string }[]): SessionEventInit {
+    const type = (init as { type?: unknown } | null)?.type;
+    const name = typeof type === "string" ? type.slice(0, 64) : typeof type;
+    const issue = issues[0];
+    const where = issue ? issue.path.map(String).join(".").slice(0, 128) : "";
+    this.deps.logger.warn("invalid event replaced by an error event", { session_id: this.id, type: name, path: where });
+    return {
+      type: "error",
+      error: {
+        code: "daemon.runner_failed",
+        message: `The runner emitted an invalid ${name} event${where ? ` (at ${where})` : ""}.`,
+        details: { event_type: name, ...(where ? { path: where } : {}) },
+      },
+    };
   }
 
   /** Change status: emits `status` and rewrites the record. No-op if unchanged or already terminal. */

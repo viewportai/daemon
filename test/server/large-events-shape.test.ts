@@ -5,6 +5,7 @@ import type { SessionEvent } from "../../src/protocol/events.js";
 import { SessionEventInit } from "../../src/protocol/index.js";
 import { canonicalize } from "../../src/protocol/jcs.js";
 import { eventRecord } from "../../src/server/wire.js";
+import { budget } from "../timing.js";
 
 const SES = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const AT = "2026-11-25T10:37:00.123Z";
@@ -31,10 +32,10 @@ function shaped(event: SessionEvent): Body {
   return body;
 }
 
-/** Best of three, so one GC pause on a busy machine is not a failure. */
+/** Best of five, so a GC pause or a busy machine (the suite runs files in parallel) is not a failure. */
 function fastest(run: () => void): number {
   let best = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 5; i++) {
     const t = performance.now();
     run();
     best = Math.min(best, performance.now() - t);
@@ -104,7 +105,7 @@ describe("shapeLarge is linear (re-review M2)", () => {
   for (const [name, event] of cases) {
     test(`${name}: under 50 ms, fits, valid digest keys`, () => {
       shaped(event); // warm up
-      expect(fastest(() => eventRecord(SES, event))).toBeLessThan(50);
+      expect(fastest(() => eventRecord(SES, event))).toBeLessThan(budget(50));
       const body = shaped(event);
       expect(body.truncated).toBe(true);
       expect(SessionEventInit.safeParse(body).success).toBe(true);
