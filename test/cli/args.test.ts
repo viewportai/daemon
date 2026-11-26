@@ -130,10 +130,9 @@ describe("output helpers", () => {
 });
 
 describe("test runner registration", () => {
-  test("off unless VIEWPORT_DAEMON_TEST_RUNNERS=1", () => {
-    expect(testRunners({})).toEqual([]);
-    expect(testRunners({ VIEWPORT_DAEMON_TEST_RUNNERS: "true" })).toEqual([]);
-    expect(testRunners({ VIEWPORT_DAEMON_TEST_RUNNERS: "1" }).map((r) => r.name)).toEqual(["test-script"]);
+  test("off unless serve gets --test-runners", () => {
+    expect(testRunners(false)).toEqual([]);
+    expect(testRunners(true).map((r) => r.name)).toEqual(["test-script"]);
   });
 
   test("scripts", () => {

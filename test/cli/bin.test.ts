@@ -26,7 +26,6 @@ function vpd(
       env: {
         ...process.env,
         NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-        VIEWPORT_DAEMON_TEST_RUNNERS: "1",
         ...env,
       },
       stdio: ["ignore", "pipe", "pipe"],

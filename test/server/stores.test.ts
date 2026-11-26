@@ -115,6 +115,25 @@ describe("PeerStore", () => {
     expect(reloaded.get(added.peer_id)).toBeUndefined();
   });
 
+  test("restore is a compare and set against the record add wrote (round 3 L3)", async () => {
+    const store = new PeerStore({ clock: new FakeClock(), dir: await home() });
+    const key = await createIdentity();
+    const previous = await store.add({ publicKey: key.publicKey, role: "viewer", name: "phone" });
+    // Pairing A re-pairs the key as a controller; before it rolls back, pairing B pairs the same key again.
+    const a = await store.add({ publicKey: key.publicKey, role: "controller", name: "a" });
+    const b = await store.add({ publicKey: key.publicKey, role: "viewer", name: "b" });
+    expect(await store.restore(a.peer_id, previous, a)).toBe(false);
+    expect(store.get(a.peer_id)).toMatchObject({ role: "viewer", name: "b" });
+    // A revoke between add and rollback stands: the rollback does not resurrect the earlier record.
+    expect(await store.remove(b.peer_id)).toBe(true);
+    expect(await store.restore(b.peer_id, previous, b)).toBe(false);
+    expect(store.get(b.peer_id)).toBeUndefined();
+    // Uncontended, the rollback puts back exactly what add replaced.
+    const c = await store.add({ publicKey: key.publicKey, role: "controller" });
+    expect(await store.restore(c.peer_id, previous, c)).toBe(true);
+    expect(store.get(c.peer_id)).toEqual(previous);
+  });
+
   test("unsafe names are dropped; a record whose key does not match its id is refused", async () => {
     const dir = await home();
     const store = new PeerStore({ clock: new FakeClock(), dir });

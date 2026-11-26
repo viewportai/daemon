@@ -20,11 +20,13 @@ export function smallJsonBytes(text: string): number {
 }
 
 /**
- * The encoded size of a string as a JSON value. A string with nothing to escape costs a regex scan and a native
- * UTF-8 count; only one with escapes is walked in JS. Never builds the JSON text.
+ * The encoded size of a string as a JSON value. A well-formed string is measured natively (a string with nothing to
+ * escape without building its JSON); a lone surrogate would send JSON.stringify down a slow path, so that one is
+ * walked once in JS.
  */
 export function jsonStringBytes(text: string): number {
-  if (text.length < 256 || NEEDS_ESCAPE.test(text) || !(text as string & { isWellFormed(): boolean }).isWellFormed())
-    return smallJsonBytes(text);
-  return Buffer.byteLength(text, "utf8") + 2;
+  if (text.length < 256) return smallJsonBytes(text);
+  if (!(text as string & { isWellFormed(): boolean }).isWellFormed()) return smallJsonBytes(text);
+  if (!NEEDS_ESCAPE.test(text)) return Buffer.byteLength(text, "utf8") + 2;
+  return Buffer.byteLength(JSON.stringify(text), "utf8");
 }

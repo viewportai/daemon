@@ -125,11 +125,7 @@ export const pairCommand: Command = {
       if (push.type === "pair.pending" || push.type === "pair.paired") emit(push);
     });
     void daemon.closed.then(() => emit({ type: "closed" }));
-    const interrupted = new AbortController();
-    const offInterrupt = io.onInterrupt(() => {
-      interrupted.abort();
-      emit({ type: "interrupted" });
-    });
+    const offInterrupt = io.onInterrupt(() => emit({ type: "interrupted" }));
     let expiry: ReturnType<typeof setTimeout> | undefined;
     try {
       const offer = await daemon.request("pair.offer", fields).catch((error: unknown) => {
@@ -153,16 +149,29 @@ export const pairCommand: Command = {
         io.stderr.write(`Single use, ${shownRole}, expires ${when(offer.expires_at)}. Treat it like a password.\n`);
       }
       if (!wait) return EXIT.ok;
-      out.note("Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)");
+      // What Ctrl-C leaves behind. Without --confirm the offer stays redeemable. With it, this connection is the
+      // only one that can confirm, so once it goes the daemon refuses every viewer of this link until it expires.
+      const expires = when(offer.expires_at);
+      const afterStop = confirm
+        ? `Nobody is left to confirm, so the daemon refuses every viewer of this link until it expires (${expires}). Run pair again for a new link.`
+        : `The link stays valid until ${expires}: a viewer can still pair with it (see peers ls).`;
+      out.note(
+        confirm
+          ? "Waiting for a viewer... (Ctrl-C stops waiting and refuses this link: nobody is left to confirm)"
+          : "Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)",
+      );
       expiry = setTimeout(() => emit({ type: "expired" }), Math.max(0, Date.parse(offer.expires_at) - Date.now()));
 
+      /** An event read while a prompt was open, handled before reading the next one. */
+      let carried: Next | undefined;
       for (;;) {
-        const event = await next();
+        const event = carried ?? (await next());
+        carried = undefined;
         switch (event.type) {
           case "expired":
             throw new CliError("The link expired before a viewer paired.", EXIT.error, "daemon.pair_offer_invalid");
           case "interrupted":
-            out.note("Stopped waiting.");
+            out.note(`Stopped waiting. ${afterStop}`);
             return EXIT.interrupted;
           case "closed":
             throw new CliError("The daemon closed the connection.", EXIT.error, "daemon.shutting_down");
@@ -177,10 +186,36 @@ export const pairCommand: Command = {
           }
           case "pair.pending": {
             if (event.offer_id !== offer.offer_id) continue;
-            const confirmed = await askOperator(ctx, event, interrupted.signal);
-            await daemon
-              .request("pair.confirm", { offer_id: event.offer_id, peer_id: event.peer_id, confirmed })
-              .catch(() => {});
+            // The prompt races the next event: a newer request for this offer (the asked viewer left and another
+            // came), Ctrl-C, expiry or the daemon closing aborts it.
+            const prompt = new AbortController();
+            const answered = askOperator(ctx, event, prompt.signal).then((confirmed) => ({ confirmed }));
+            const interrupting = next().then((other) => ({ other }));
+            const first = await Promise.race([answered, interrupting]);
+            if ("other" in first) {
+              prompt.abort();
+              await answered;
+              carried = first.other;
+              if (first.other.type === "pair.pending" && first.other.offer_id === offer.offer_id) {
+                out.note("That viewer left before you answered; a new request came in.");
+              }
+              continue;
+            }
+            // An event that reaches the race's reader later goes back to the front of the queue for the loop.
+            void interrupting.then(({ other }) => queue.unshift(other));
+            const { confirmed } = first;
+            try {
+              await daemon.request("pair.confirm", { offer_id: event.offer_id, peer_id: event.peer_id, confirmed });
+            } catch (error) {
+              const why = error instanceof RequestError ? error.message : String(error);
+              const code = error instanceof RequestError ? error.code : "cli.pair_confirm_failed";
+              throw new CliError(
+                `Could not ${confirmed ? "confirm" : "refuse"} the pairing: ${why} The viewer may have left or the answer ` +
+                  `came too late; nothing was stored. ${afterStop}`,
+                EXIT.error,
+                code,
+              );
+            }
             if (!confirmed) {
               throw new CliError(
                 "Not confirmed: the viewer was refused (daemon.pair_not_confirmed). Run pair again for a new link.",
@@ -219,7 +254,7 @@ async function askOperator(ctx: Context, push: PairPendingPush, signal: AbortSig
     );
   }
   const answer = await readLine(io.stdin, left, signal);
-  if (answer === undefined) out.note("\nNo answer in time.");
+  if (answer === undefined && !signal.aborted) out.note("\nNo answer in time.");
   return /^\s*y(es)?\s*$/i.test(answer ?? "");
 }
 

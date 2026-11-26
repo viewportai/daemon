@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { EXIT } from "../../src/cli/exit.js";
 import { nodeIO } from "../../src/cli/io.js";
+import { processStartTime } from "../../src/cli/proc.js";
+import { LEGACY_TEST_RUNNERS_ENV, TEST_RUNNER_NAME, TEST_RUNNERS_WARNING } from "../../src/cli/test-runner.js";
 import { createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
 import { sandboxFor } from "../../src/sandbox/index.js";
 import { createTestRelay, type TestRelay } from "../../src/testing/index.js";
@@ -134,6 +136,64 @@ describe("up and down in process", () => {
     );
     expect(lock).toMatchObject({ ok: false, detail: expect.stringContaining("stale") });
     await fs.rm(path.join(dir, "writer.lock"));
+  });
+
+  test("an inherited VIEWPORT_DAEMON_TEST_RUNNERS=1 does not reach up's daemon; only --test-runners does (round 3 M4)", async () => {
+    const dir = await home();
+    const inherited = terminal({ [LEGACY_TEST_RUNNERS_ENV]: "1" }, ENTRY);
+    const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], inherited);
+    expect(up.code).toBe(0);
+    closers.push(() => cli(["down", "--home", dir]));
+    const status = up.json[0] as { runners: { name: string }[]; warnings: string[] };
+    expect(status.runners.map((r) => r.name)).not.toContain(TEST_RUNNER_NAME);
+    expect(status.warnings).not.toContain(TEST_RUNNERS_WARNING);
+    expect((await cli(["down", "--home", dir])).code).toBe(0);
+
+    const flagged = await cli(
+      ["up", "--json", "--home", dir, "--direct", "127.0.0.1:0", "--test-runners"],
+      terminal({}, ENTRY),
+    );
+    expect(flagged.code).toBe(0);
+    const on = flagged.json[0] as { runners: { name: string }[]; warnings: string[] };
+    expect(on.runners.map((r) => r.name)).toContain(TEST_RUNNER_NAME);
+    expect(on.warnings).toContain(TEST_RUNNERS_WARNING);
+    const doctor = await cli(["doctor", "--home", dir]);
+    expect(doctor.out).toContain(`Warning: ${TEST_RUNNERS_WARNING}`);
+    expect(await fs.readFile(path.join(dir, "daemon.log"), "utf8")).toContain(TEST_RUNNERS_WARNING);
+    // Hidden from help.
+    expect((await cli(["serve", "--help"])).out).not.toContain("--test-runners");
+  });
+
+  test("down signals only a pid tied to the daemon: lock, daemon.json and process start time must agree (round 3 L5)", async () => {
+    const dir = await home();
+    const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], terminal({}, ENTRY));
+    expect(up.code).toBe(0);
+    closers.push(() => cli(["down", "--home", dir]));
+    const pid = (up.json[0] as { pid: number }).pid;
+    const statePath = path.join(dir, "daemon.json");
+    const lockPath = path.join(dir, "writer.lock");
+    const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { process_start: string | null };
+    expect(state.process_start).toBe(await processStartTime(pid));
+    const lock = await fs.readFile(lockPath, "utf8");
+
+    // A pid reused by another process has another start time.
+    await fs.writeFile(statePath, JSON.stringify({ ...state, process_start: "ps:Thu Jan  1 00:00:00 1970" }));
+    const reused = await cli(["down", "--home", dir]);
+    expect(reused.code).toBe(EXIT.error);
+    expect(reused.err).toContain(`Refusing to signal pid ${pid}`);
+    expect(reused.err).toContain("start time");
+    // A lock that names no pid is not agreement.
+    await fs.writeFile(statePath, JSON.stringify(state));
+    await fs.writeFile(lockPath, "{}");
+    const noLock = await cli(["down", "--home", dir]);
+    expect(noLock.code).toBe(EXIT.error);
+    expect(noLock.err).toContain("names no pid");
+    expect((await cli(["status", "--home", dir])).code).toBe(0); // still running: nothing was signalled
+
+    await fs.writeFile(lockPath, lock);
+    const down = await cli(["down", "--home", dir]);
+    expect(down.code).toBe(0);
+    expect(down.out).toContain(`Stopped the daemon (pid ${pid}).`);
   });
 
   // `--child-isolation home` is the startup failure only where no sandbox backend exists.

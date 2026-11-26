@@ -17,7 +17,8 @@ import { CliError, EXIT } from "./exit.js";
 import type { CliIO, HomePaths } from "./io.js";
 import { LocalDaemon } from "./local.js";
 import { type Output, table } from "./output.js";
-import { testRunners } from "./test-runner.js";
+import { processStartTime } from "./proc.js";
+import { LEGACY_TEST_RUNNERS_ENV, TEST_RUNNER_NAME, TEST_RUNNERS_WARNING, testRunners } from "./test-runner.js";
 
 export interface Context {
   io: CliIO;
@@ -75,6 +76,11 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     description: "Require child isolation (home fails with exit 4 until the sandbox ships)",
   },
   "log-level": { type: "string", value: "<level>", description: "debug, info, warn or error (default info)" },
+  "test-runners": {
+    type: "boolean",
+    hidden: true,
+    description: "Register the test-script runner (the CLI's own tests only; it can fake tool calls and approvals)",
+  },
 };
 
 const FORWARDED = Object.keys(DAEMON_FLAGS);
@@ -178,7 +184,10 @@ export interface DaemonState {
   relay: { url: string; status: string; hub?: string; error?: { code: string; message: string } } | null;
   local_approvals: boolean;
   local_pairing: boolean;
+  test_runners: boolean;
   log: string;
+  /** When this process started (`processStartTime`), so `down` never signals a process that reused the pid. */
+  process_start: string | null;
 }
 
 const FATAL_RELAY_CLOSE = new Set([4001, 4003, 4010]);
@@ -294,7 +303,14 @@ export const serveCommand: Command = {
           : {}),
     };
     const logger = lineLogger(io, config.logLevel);
-    const supervisor = createSupervisor({ home: paths.home, logger, runners: testRunners(io.env) });
+    const withTestRunners = bool(ctx, "test-runners");
+    if (withTestRunners) {
+      logger.warn(TEST_RUNNERS_WARNING);
+      if (!out.json) io.stderr.write(`WARNING: ${TEST_RUNNERS_WARNING}\n`);
+    }
+    // Measured before the socket listens, so daemon.json is written as soon as a client can see the daemon.
+    const processStart = (await processStartTime(process.pid)) ?? null;
+    const supervisor = createSupervisor({ home: paths.home, logger, runners: testRunners(withTestRunners) });
     let server: DaemonServer;
     try {
       await supervisor.list({ limit: 1 }); // take the store's writer lock now, so a second daemon fails fast
@@ -324,7 +340,9 @@ export const serveCommand: Command = {
       relay: config.relay ? { url: config.relay.url, status: "connecting" } : null,
       local_approvals: config.localApprovals,
       local_pairing: config.localPairing,
+      test_runners: withTestRunners,
       log: paths.log,
+      process_start: processStart,
     };
     let writes: Promise<unknown> = Promise.resolve();
     const saveState = () => {
@@ -428,7 +446,8 @@ export const upCommand: Command = {
       child = spawn(program!, [...lead, "serve", "--home", paths.home, ...forwarded], {
         detached: true,
         stdio: ["ignore", log.fd, log.fd],
-        env: { ...io.env },
+        // Only flags turn on test runners; an inherited variable never reaches the daemon.
+        env: Object.fromEntries(Object.entries(io.env).filter(([key]) => key !== LEGACY_TEST_RUNNERS_ENV)),
         cwd: paths.home,
       });
     } finally {
@@ -489,13 +508,47 @@ async function readPid(file: string): Promise<number | undefined> {
   return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 
+/**
+ * `down` signals only a pid it can tie to the daemon that answers: the store's writer lock and daemon.json both name
+ * it, daemon.json is the answering daemon's, and the process started when serve recorded (a reused pid has another
+ * start time). Anything else is refused; the operator stops it by hand.
+ */
+async function verifyDaemonPid(paths: HomePaths, pid: number, daemonId: string | undefined): Promise<void> {
+  const refuse = (why: string) =>
+    new CliError(
+      `Refusing to signal pid ${pid}: ${why}. Stop the daemon where it was started.`,
+      EXIT.error,
+      "cli.pid_mismatch",
+    );
+  const lock = (await readJson(paths.lock).catch(() => undefined)) as { pid?: number } | undefined;
+  if (lock?.pid !== pid) {
+    throw refuse(`${paths.lock} ${lock?.pid === undefined ? "names no pid" : `says ${lock.pid}`}, not ${pid}`);
+  }
+  const state = (await readJson(paths.state).catch(() => undefined)) as Partial<DaemonState> | undefined;
+  if (state?.pid !== pid) throw refuse(`${paths.state} ${state ? `says pid ${state.pid}` : "is missing"}`);
+  if (daemonId !== undefined && state.daemon_id !== daemonId) {
+    throw refuse(`${paths.state} belongs to ${state.daemon_id}, but ${daemonId} answers on ${paths.socket}`);
+  }
+  const started = await processStartTime(pid);
+  const recorded = state.process_start ?? undefined;
+  if (started !== recorded) {
+    throw refuse(
+      recorded === undefined
+        ? `${paths.state} records no process start time`
+        : `its start time (${started ?? "unknown"}) is not the one serve recorded (${recorded}); the pid may have been reused`,
+    );
+  }
+}
+
 export const downCommand: Command = {
   spec: {
     name: "down",
     summary: "Stop the background daemon (SIGTERM; running sessions are stopped) and wait for it to exit.",
     usage: "down [flags]",
     flags: { timeout: { type: "string", value: "<seconds>", description: "How long to wait (default 15)" } },
-    details: "Not running: exits 0. The pid comes from <home>/daemon.pid and must match the store's writer lock.",
+    details:
+      "Not running: exits 0. The pid comes from <home>/daemon.pid and must match the store's writer lock, daemon.json\n" +
+      "and the process start time serve recorded; otherwise down refuses to signal it.",
   },
   async run(ctx) {
     const { out, paths } = ctx;
@@ -513,10 +566,7 @@ export const downCommand: Command = {
         `A daemon answers on ${paths.socket} but there is no ${paths.pid}; stop it where it was started.`,
       );
     }
-    const lock = (await readJson(paths.lock).catch(() => undefined)) as { pid?: number } | undefined;
-    if (lock?.pid !== undefined && lock.pid !== pid) {
-      throw new CliError(`${paths.pid} says ${pid} but ${paths.lock} says ${lock.pid}; refusing to signal either.`);
-    }
+    await verifyDaemonPid(paths, pid, daemon.hello?.daemon.id);
     process.kill(pid, "SIGTERM");
     const deadline = Date.now() + timeoutS * 1000;
     while (alive(pid)) {
@@ -630,6 +680,9 @@ function statusCommandFor(doctor: boolean): Command {
       const sameDaemon = state?.daemon_id === hello.daemon.id ? state : undefined;
       const warnings: string[] = [];
       if (hello.child_isolation === "none") warnings.push(NO_ISOLATION_WARNING);
+      if (sameDaemon?.test_runners || hello.runners.some((r) => r.name === TEST_RUNNER_NAME)) {
+        warnings.push(TEST_RUNNERS_WARNING);
+      }
       if (sameDaemon?.local_approvals) {
         warnings.push(
           `The local token answers approvals (--local-approvals): any process that can read ${paths.token} can approve tool calls.`,

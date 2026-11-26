@@ -25,7 +25,7 @@ import { deferred } from "../util/queue.js";
 import { Connection, type Hub, type OfferHooks } from "./connection.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
-import { PeerStore, peerInfoOf } from "./peers.js";
+import { type PeerRecord, PeerStore, peerInfoOf } from "./peers.js";
 import { bearerMatches, loadOrCreateToken } from "./token.js";
 import { EventRecordCache, shapeInfo } from "./wire.js";
 
@@ -149,6 +149,8 @@ export interface DaemonServer {
 
 const PROBE_BUDGET_MS = 3_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+/** How often a held pairing checks whether its viewer is still there while the operator decides. */
+const PIPE_POLL_MS = 200;
 /** Direct channels still in their handshake: at most this many in all, and per remote address. */
 export const MAX_PENDING_HANDSHAKES = 64;
 export const MAX_PENDING_HANDSHAKES_PER_ADDRESS = 8;
@@ -205,6 +207,8 @@ class Server implements DaemonServer {
   readonly #offerHooks = new Map<string, OfferHooks>();
   /** Offers with a `--confirm` prompt open (wire 5.3): at most one prompt per offer. */
   readonly #confirming = new Set<string>();
+  /** Offers between `redeem` and the end of their commit (pruning skips them). */
+  readonly #redeeming = new Set<string>();
   readonly #watch = new AbortController();
   readonly #http: http.Server[] = [];
   readonly #sockets = new Set<{ terminate(): void }>();
@@ -363,7 +367,7 @@ class Server implements DaemonServer {
       }
       this.#confirming.add(offer.offerId);
       try {
-        await this.#confirm(offer, { peerId, ...(name ? { name } : {}) }, confirm);
+        await this.#confirm(offer, { peerId, ...(name ? { name } : {}) }, confirm, pipe);
         await this.#commit(offer, { peerId, remoteStatic, ...(name ? { name } : {}) }, pipe);
       } finally {
         this.#confirming.delete(offer.offerId);
@@ -385,18 +389,36 @@ class Server implements DaemonServer {
     const { peerId, remoteStatic, name } = viewer;
     const left = () => new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
     if (pipe.closed) throw left();
-    await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
-    if (pipe.closed) {
-      await this.#offers.unredeem(offer);
-      throw left();
+    // Mid-redeem, nothing prunes this offer's waiter or hooks (round 3 L3): a rollback revives it with its
+    // --confirm hook, so the next redeemer is asked about too.
+    this.#redeeming.add(offer.offerId);
+    try {
+      await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
+      if (pipe.closed) {
+        await this.#unredeem(offer);
+        throw left();
+      }
+      const previous = this.#peers.get(peerId);
+      const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+      if (pipe.closed) {
+        await this.#peers.restore(peerId, previous, peer);
+        await this.#unredeem(offer);
+        throw left();
+      }
+      this.#announce(offer, peer, previous);
+    } finally {
+      this.#redeeming.delete(offer.offerId);
     }
-    const previous = this.#peers.get(peerId);
-    const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
-    if (pipe.closed) {
-      await this.#peers.restore(peerId, previous);
-      await this.#offers.unredeem(offer);
-      throw left();
-    }
+  }
+
+  /** Revive an offer whose commit could not finish, but only with its waiter and hooks intact; else it stays used. */
+  async #unredeem(offer: Offer): Promise<void> {
+    if (!this.#pending.has(offer.offerId)) return;
+    await this.#offers.unredeem(offer);
+  }
+
+  #announce(offer: Offer, peer: PeerRecord, previous: PeerRecord | undefined): void {
+    const peerId = peer.peer_id;
     this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
     if (previous && previous.role !== peer.role) {
       // A role is fixed when a connection authenticates (wire 3.2): the peer's older connections hold the old one.
@@ -417,8 +439,26 @@ class Server implements DaemonServer {
     offer: Offer,
     peer: { peerId: string; name?: string },
     confirm: (request: PairConfirmRequest, context: { signal: AbortSignal; deadline: number }) => unknown,
+    pipe: FramePipe,
   ): Promise<void> {
     const controller = new AbortController();
+    // The viewer leaving mid-prompt cancels the question (round 3 L6): the offer was never redeemed, so it stays
+    // unused and the next viewer can be asked. FramePipe has no close event; its `closed` flag is polled.
+    let watcher: ReturnType<Clock["setTimeout"]> | undefined;
+    let viewerLeft = false;
+    const gone = new Promise<false>((resolve) => {
+      const check = () => {
+        if (controller.signal.aborted) return;
+        if (pipe.closed) {
+          viewerLeft = true;
+          controller.abort();
+          resolve(false);
+          return;
+        }
+        watcher = this.#clock.setTimeout(check, PIPE_POLL_MS);
+      };
+      check();
+    });
     const budget = Math.min(PAIR_CONFIRM_TIMEOUT_MS, offer.expiresAt - this.#clock.now());
     const deadline = this.#clock.now() + Math.max(0, budget);
     let timer: ReturnType<Clock["setTimeout"]> | undefined;
@@ -447,11 +487,17 @@ class Server implements DaemonServer {
           ),
         ).then((v) => v === true),
         timeout,
+        gone,
       ]);
     } catch {
       ok = false;
     } finally {
       if (timer) this.#clock.clearTimeout(timer);
+      if (watcher) this.#clock.clearTimeout(watcher);
+      controller.abort();
+    }
+    if (viewerLeft) {
+      throw new DaemonError("channel.protocol_error", "The viewer left before the pairing was confirmed.");
     }
     if (!ok) throw new DaemonError("daemon.pair_not_confirmed", "The operator did not confirm this pairing.");
   }
@@ -554,9 +600,13 @@ class Server implements DaemonServer {
     return this.#pending.size;
   }
 
-  /** Forget waiters of offers that expired, were cancelled or were used elsewhere (final review L3). */
+  /**
+   * Forget waiters of offers that expired, were cancelled or were used elsewhere (final review L3). Never an offer
+   * mid-redeem: it is marked used until its commit either finishes or is rolled back (round 3 L3).
+   */
   #prunePending(): void {
     for (const offerId of [...this.#pending.keys()]) {
+      if (this.#redeeming.has(offerId)) continue;
       try {
         this.#offers.get(offerId);
       } catch {

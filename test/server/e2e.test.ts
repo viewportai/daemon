@@ -348,6 +348,55 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     });
   }
 
+  test("confirm: an owner pair.offer between redeem and rollback keeps the offer's --confirm hook (round 3 L3)", async () => {
+    const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
+    const link = decodePairLink(data.link as string);
+    const v = await viewer();
+    const [vPipe, dPipe] = memoryPipePair();
+    const target = OfferStore.prototype as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const original = target.redeem!;
+    const spy = vi.spyOn(target, "redeem").mockImplementationOnce(async function (this: unknown, ...args: unknown[]) {
+      const result = await original.apply(this, args);
+      // Mid-redeem: another offer prunes waiters, then the viewer goes, so the commit rolls back.
+      await owner.ok("pair.offer", { direct_url: server.directUrl });
+      vPipe.close();
+      return result;
+    } as never);
+    try {
+      void server.acceptPipe(dPipe);
+      const opened = await openChannel(vPipe, {
+        identity: v.identity,
+        daemonPublicKey: link.daemonPublicKey,
+        payload: { client: { name: "t", version: "1" } },
+        pair: { offerId: link.offerId, psk: await derivePairPsk(link.secret, link.offerId) },
+      });
+      void opened.channel.send(JSON.stringify({ type: "ping", id: "1" })).catch(() => {});
+      const asked = await owner.until((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
+      await owner.ok("pair.confirm", { offer_id: data.offer_id, peer_id: asked.peer_id, confirmed: true });
+      await waitFor(() => spy.mock.calls.length > 0 && vPipe.closed);
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(server.peers()).toEqual([]);
+    // The revived offer still asks: the next redeemer waits for a confirmation instead of being stored unasked.
+    const next = await viewer();
+    const pairing = pairNew(next, data.link as string);
+    pairing.catch(() => {});
+    const prompts = () => owner.messages.filter((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
+    const settled = pairing.then(
+      () => "paired",
+      () => "refused",
+    );
+    await Promise.race([waitFor(() => prompts().length === 2, 5_000), settled]);
+    expect(prompts()).toHaveLength(2);
+    const askedAgain = prompts()[1]!;
+    expect(server.peers()).toEqual([]);
+    await owner.ok("pair.confirm", { offer_id: data.offer_id, peer_id: askedAgain.peer_id, confirmed: false });
+    await expect(pairing).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
+    expect(server.peers()).toEqual([]);
+  });
+
   test("confirm: the offering connection closing refuses the pairing", async () => {
     const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
     const refused = pairNew(await viewer(), data.link as string);

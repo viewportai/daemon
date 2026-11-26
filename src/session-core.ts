@@ -184,7 +184,7 @@ export class SessionCore {
 /** One stored event encodes to at most this much JSON (round 3 M2). A bigger one is stored as an error event. */
 export const MAX_STORED_EVENT_BYTES = 8 * 1024 * 1024;
 /** At most this many JSON values (object entries and array items) in one event, so shaping it stays cheap. */
-export const MAX_EVENT_VALUES = 100_000;
+export const MAX_EVENT_VALUES = 50_000;
 /** At most this deep: every walker over an event is recursive, and a cycle ends here. */
 export const MAX_EVENT_DEPTH = 64;
 

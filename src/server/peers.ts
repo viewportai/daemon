@@ -36,6 +36,8 @@ export class PeerStore {
   readonly #dir: string | undefined;
   readonly #clock: Clock;
   readonly #peers = new Map<string, PeerRecord>();
+  /** The copy `add` returned -> the record it stored, so `restore` can tell whether that record is still current. */
+  readonly #issued = new WeakMap<PeerRecord, PeerRecord>();
   #writing: Promise<void> = Promise.resolve();
   #opened: Promise<void> | undefined;
 
@@ -89,14 +91,23 @@ export class PeerStore {
     };
     this.#peers.set(record.peer_id, record);
     await this.#persist();
-    return { ...record };
+    const copy = { ...record };
+    this.#issued.set(copy, record);
+    return copy;
   }
 
-  /** Put back what `add` replaced: the earlier record of the same key, or nothing (a pairing rolled back). */
-  async restore(peerId: string, previous: PeerRecord | undefined): Promise<void> {
+  /**
+   * Put back what `add` replaced: the earlier record of the same key, or nothing (a pairing rolled back). A compare
+   * and set against the record that `add` returned: if anything replaced or removed it since (another pairing of the
+   * same key, a revoke), that newer state stands and this returns false.
+   */
+  async restore(peerId: string, previous: PeerRecord | undefined, added: PeerRecord): Promise<boolean> {
+    const current = this.#peers.get(peerId);
+    if (current === undefined || current !== this.#issued.get(added)) return false;
     if (previous) this.#peers.set(peerId, { ...previous });
     else this.#peers.delete(peerId);
     await this.#persist();
+    return true;
   }
 
   /** Record a session-mode connection. Returns false when the peer is gone (revoked meanwhile). */

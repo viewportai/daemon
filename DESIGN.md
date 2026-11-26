@@ -470,7 +470,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   stale-lock checks), `run`, `start`, `ls`, `attach`, `stop`, `approve` / `deny` (local approvals only, answers carry
   the digest), `pair` (D1 `--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
   codes 0/1/2/3 not running/4 isolation unavailable/130; only the local socket after start; relay tokens from env or
-  a 0600 file; `test-script` runner only with `VIEWPORT_DAEMON_TEST_RUNNERS=1`; example `cli-quickstart`
+  a 0600 file; `test-script` runner only with the hidden `serve --test-runners` flag (status, doctor and the log warn); example `cli-quickstart`
 - [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd, `legacy/src/cli/service-commands.ts`), `logs`
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)

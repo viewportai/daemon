@@ -6,8 +6,17 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { WebSocket as WsSocket } from "ws";
 import { EXIT } from "../../src/cli/exit.js";
-import { connect, createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
+import { TEST_RUNNERS_WARNING } from "../../src/cli/test-runner.js";
+import {
+  connect,
+  createIdentity,
+  directTransport,
+  memoryPairedDaemonStore,
+  pair,
+  type WebSocketCtor,
+} from "../../src/client/index.js";
 import { sandboxFor } from "../../src/sandbox/index.js";
 import { NO_ISOLATION_WARNING } from "../../src/server/serve.js";
 import { cleanup, cli, type Ran, serving, tempHome, terminal, until } from "./helpers.js";
@@ -86,7 +95,11 @@ describe("serve and status", () => {
       runners: expect.arrayContaining([expect.objectContaining({ name: "test-script", available: sandboxed })]),
     });
     expect(ran.json[0]!.warnings).not.toContain(NO_ISOLATION_WARNING);
+    // serving() passes --test-runners: status says so loudly (round 3 M4).
+    expect(ran.json[0]!.warnings).toContain(TEST_RUNNERS_WARNING);
+    expect(daemon.t.stderr()).toContain(TEST_RUNNERS_WARNING);
     const human = await run(["status"]);
+    expect(human.out).toContain(`Warning: ${TEST_RUNNERS_WARNING}`);
     expect(human.out).toMatch(/Isolation\s+home/);
     expect(human.out).not.toContain(NO_ISOLATION_WARNING);
   });
@@ -372,12 +385,100 @@ describe("pairing", () => {
     await expect(refused).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
   });
 
+  /** A viewer whose WebSocket the test can cut mid-prompt. */
+  const leavingViewer = async (link: string, name: string) => {
+    const sockets: WsSocket[] = [];
+    class Captured extends WsSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    }
+    const pairing = pair(link, {
+      ...(await viewer()),
+      name,
+      transports: (record) => [
+        directTransport(record.direct_url!, { WebSocket: Captured as unknown as WebSocketCtor }),
+      ],
+    });
+    pairing.catch(() => {});
+    return { pairing, leave: () => sockets[0]?.close() };
+  };
+
+  test("pair --confirm: a viewer leaving mid-prompt releases the offer; the next viewer is asked instead (round 3 L6)", async () => {
+    const t = terminal();
+    const running = run(["pair", "--confirm"], t);
+    await until(() => t.stdout().includes("#v=1"));
+    const link = t.stdout().trim();
+    const first = await leavingViewer(link, "gone");
+    await until(() => t.stderr().includes("request from gone"));
+    first.leave();
+    // The daemon cancels the held question, so the offer is free for the next viewer. Before the fix the offer
+    // stayed "already waiting for a confirmation" until the 120 s deadline.
+    let second: Promise<{ peerId: string; close(): void }> | undefined;
+    const deadline = Date.now() + 5_000;
+    while (!second) {
+      const attempt = pair(link, { ...(await viewer()), name: "next" });
+      const outcome = await Promise.race([
+        attempt.then(
+          () => "paired",
+          (e: { details?: { reject?: { code?: string } } }) => e.details?.reject?.code ?? "error",
+        ),
+        until(() => t.stderr().includes("request from next"), 1_000).then(
+          () => "asked",
+          () => "waiting",
+        ),
+      ]);
+      if (outcome === "asked") second = attempt;
+      else if (Date.now() > deadline) throw new Error(`the next viewer was never asked (${outcome})`);
+      else await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(t.stderr()).toContain("That viewer left before you answered");
+    t.stdin.write("y\n");
+    const client = await second;
+    const ran = await running;
+    expect(ran.code).toBe(0);
+    expect(ran.out).toContain("Paired with next (controller)");
+    client.close();
+  });
+
+  test("pair --confirm: a failed pair.confirm exits with an error at once, not at expiry (round 3 L6)", async () => {
+    const t = terminal();
+    const running = run(["pair", "--confirm"], t);
+    await until(() => t.stdout().includes("#v=1"));
+    const first = await leavingViewer(t.stdout().trim(), "late");
+    await until(() => t.stderr().includes("[y/N]"));
+    first.leave();
+    await new Promise((r) => setTimeout(r, 1_000)); // the daemon notices within a few 200 ms polls
+    t.stdin.write("y\n");
+    const ran = await Promise.race([
+      running,
+      new Promise<"still waiting">((r) => setTimeout(() => r("still waiting"), 5_000)),
+    ]);
+    expect(ran).not.toBe("still waiting");
+    const done = ran as Ran;
+    expect(done.code).toBe(EXIT.error);
+    expect(done.err).toContain("Could not confirm the pairing");
+    expect(done.err).toContain("Nobody is left to confirm");
+  });
+
   test("Ctrl-C stops waiting with 130; an unreachable target fails", async () => {
     const t = terminal();
     const pairing = run(["pair"], t);
     await until(() => t.stdout().includes("#v=1"));
     t.interrupt();
-    expect((await pairing).code).toBe(EXIT.interrupted);
+    const stopped = await pairing;
+    expect(stopped.code).toBe(EXIT.interrupted);
+    expect(stopped.err).toContain("The link stays valid until");
+    // With --confirm, Ctrl-C leaves nobody to confirm: the message says the link now refuses viewers (round 3 L6).
+    const ct = terminal();
+    const confirming = run(["pair", "--confirm"], ct);
+    await until(() => ct.stdout().includes("#v=1"));
+    ct.interrupt();
+    const refused = await confirming;
+    expect(refused.code).toBe(EXIT.interrupted);
+    expect(refused.err).toContain("Nobody is left to confirm");
+    expect(refused.err).not.toContain("stays valid");
     const unreachable = await run(["pair", "--json", "--direct", "ws://127.0.0.1:1/v1/connect"]);
     expect(unreachable.code).toBe(1);
     expect(unreachable.json[0]).toMatchObject({ error: { code: "daemon.pair_target_unreachable" } });

@@ -1,7 +1,7 @@
 import { PassThrough } from "node:stream";
 import type { CliIO } from "../../src/cli/io.js";
 import { main } from "../../src/cli/main.js";
-import { TEST_RUNNERS_ENV } from "../../src/cli/test-runner.js";
+import { LEGACY_TEST_RUNNERS_ENV } from "../../src/cli/test-runner.js";
 
 export { cleanup, tempHome } from "../server/helpers.js";
 
@@ -36,7 +36,7 @@ export function terminal(env: Record<string, string | undefined> = {}, entry: st
       },
     },
     stdin,
-    env: { ...process.env, [TEST_RUNNERS_ENV]: "1", VIEWPORT_HOME: undefined, ...env },
+    env: { ...process.env, [LEGACY_TEST_RUNNERS_ENV]: undefined, VIEWPORT_HOME: undefined, ...env },
     cwd: process.cwd(),
     onInterrupt(handler) {
       handlers.add(handler);
@@ -83,11 +83,11 @@ export async function until(predicate: () => boolean, timeoutMs = 10_000): Promi
   }
 }
 
-/** `serve` in process on a home, with the scripted test runner; `stop()` is its Ctrl-C. */
+/** `serve` in process on a home, with the scripted test runner (`--test-runners`); `stop()` is its Ctrl-C. */
 export async function serving(home: string, flags: string[] = [], env: Record<string, string> = {}) {
   const t = terminal(env);
   const direct = flags.includes("--no-direct") ? [] : ["--direct", "127.0.0.1:0"];
-  const done = main(["serve", "--home", home, ...direct, "--json", ...flags], t.io);
+  const done = main(["serve", "--home", home, ...direct, "--json", "--test-runners", ...flags], t.io);
   let exited: number | undefined;
   void done.then((code) => {
     exited = code;

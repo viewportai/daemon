@@ -12,6 +12,8 @@ export interface FlagSpec {
   /** Placeholder in help, e.g. `<url>`. */
   value?: string;
   description: string;
+  /** Accepted but left out of `--help` (test-only switches). */
+  hidden?: boolean;
 }
 
 export interface CommandSpec {
@@ -107,10 +109,12 @@ export function parseArgs(spec: CommandSpec, argv: readonly string[]): Parsed {
 
 /** `--help` text for one command. */
 export function commandHelp(program: string, spec: CommandSpec): string {
-  const rows = Object.entries({ ...spec.flags, ...GLOBAL_FLAGS }).map(([name, f]) => [
-    `${f.short ? `-${f.short}, ` : "    "}--${name}${f.value ? ` ${f.value}` : ""}`,
-    f.description,
-  ]);
+  const rows = Object.entries({ ...spec.flags, ...GLOBAL_FLAGS })
+    .filter(([, f]) => !f.hidden)
+    .map(([name, f]) => [
+      `${f.short ? `-${f.short}, ` : "    "}--${name}${f.value ? ` ${f.value}` : ""}`,
+      f.description,
+    ]);
   const width = Math.max(...rows.map(([left]) => left!.length));
   const lines = [
     `Usage: ${program} ${spec.usage}`,

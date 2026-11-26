@@ -76,11 +76,14 @@ class Sizer {
     if (text.length < BIG_STRING) return { bytes: smallJsonBytes(text), plain: false };
     let known = this.#big.get(text);
     if (!known) {
-      // Sized by one native count or one linear walk; the JSON text is built only if a digest needs it.
-      known =
-        !NEEDS_ESCAPE.test(text) && wellFormed(text)
-          ? { bytes: Buffer.byteLength(text, "utf8") + 2, plain: true }
-          : { bytes: smallJsonBytes(text), plain: false };
+      // A well-formed string is sized natively (its JSON text kept for the digest). A lone surrogate sends
+      // JSON.stringify down a slow path, so that one is walked once in JS instead and never digested by JCS.
+      if (!wellFormed(text)) known = { bytes: smallJsonBytes(text), plain: false };
+      else if (!NEEDS_ESCAPE.test(text)) known = { bytes: Buffer.byteLength(text, "utf8") + 2, plain: true };
+      else {
+        const json = JSON.stringify(text);
+        known = { bytes: Buffer.byteLength(json, "utf8"), plain: false, json };
+      }
       this.#big.set(text, known);
     }
     return known;

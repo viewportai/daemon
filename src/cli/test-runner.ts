@@ -1,7 +1,8 @@
 /**
- * A scripted runner for the CLI's own integration tests, registered only when the `serve` process has
- * `VIEWPORT_DAEMON_TEST_RUNNERS=1`. Off by default; children never see the variable (every `VIEWPORT_*` is scrubbed,
- * wire 7). The prompt is the script: a JSON array of steps.
+ * A scripted runner for the CLI's own integration tests, registered only when `serve` gets the hidden
+ * `--test-runners` flag (tests pass it explicitly). It can fake any tool call or approval, so nothing in the
+ * environment turns it on, and `status`, `doctor` and the serve log warn whenever it is on. The prompt is the
+ * script: a JSON array of steps.
  *
  *   [{"say":"hi"},{"tool":"Bash","args":{"command":"ls"},"approval":true},{"wait":true},{"exit":3}]
  */
@@ -9,11 +10,14 @@ import { DaemonError } from "../errors.js";
 import type { AnyRunner, Runner } from "../runners/types.js";
 import { callTool, exit, type FakeStep, fail, fakeRunner, output, say, waitForInput } from "../testing/fake-runner.js";
 
-export const TEST_RUNNERS_ENV = "VIEWPORT_DAEMON_TEST_RUNNERS";
+/** The old environment switch. It does nothing now; `up` still strips it from the child's environment. */
+export const LEGACY_TEST_RUNNERS_ENV = "VIEWPORT_DAEMON_TEST_RUNNERS";
 export const TEST_RUNNER_NAME = "test-script";
+export const TEST_RUNNERS_WARNING =
+  "Test runners are on (--test-runners): the test-script runner can fake any tool call or approval. Never use this outside tests.";
 
-export function testRunners(env: Readonly<Record<string, string | undefined>>): AnyRunner[] {
-  return env[TEST_RUNNERS_ENV] === "1" ? [scriptRunner()] : [];
+export function testRunners(enabled: boolean): AnyRunner[] {
+  return enabled ? [scriptRunner()] : [];
 }
 
 function scriptRunner(): Runner {

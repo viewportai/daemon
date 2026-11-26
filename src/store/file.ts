@@ -160,6 +160,8 @@ class FileStore implements Store {
   }
 
   async close(): Promise<void> {
+    // Appends in flight finish first, so no log handle is opened after the ones below are closed.
+    await Promise.all([...this.#appending.values()]);
     await Promise.all([...this.#handles.keys()].map((id) => this.#closeHandle(id)));
     await this.#lock?.release();
     this.#lock = undefined;

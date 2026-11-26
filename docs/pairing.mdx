@@ -50,7 +50,10 @@ Compare every group with what the viewer shows:
 All groups match? [y/N] (118 s)
 ```
 
-Anything but `y`, or no answer in time, refuses the viewer with `daemon.pair_not_confirmed` and exits 1.
+Anything but `y`, or no answer in time, refuses the viewer with `daemon.pair_not_confirmed` and exits 1. If the
+viewer leaves while you decide, the daemon drops the question and the link stays unused: the next viewer gets a new
+prompt. An answer the daemon can no longer take exits 1 at once. Ctrl-C with `--confirm` leaves nobody to confirm,
+so the daemon refuses every viewer of that link until it expires; run `vpd pair` again for a new one.
 
 ```bash
 vpd peers ls                               # paired viewers, role, name, last seen
