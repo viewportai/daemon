@@ -19,6 +19,12 @@ export interface ListQuery {
   before?: string;
 }
 
+export interface EventQuery {
+  afterSeq: number;
+  limit: number;
+  maxBytes?: number;
+}
+
 export interface EventPage {
   /** Stored events with `seq > afterSeq`, in order, at most `limit`. */
   events: SessionEvent[];
@@ -41,7 +47,11 @@ export interface Store {
   listSessions(query: ListQuery): Promise<SessionInfo[]>;
   /** Appends in order. Callers append each session's events from a single writer, in `seq` order. */
   appendEvents(sessionId: string, events: readonly SessionEvent[]): Promise<void>;
-  readEvents(sessionId: string, query: { afterSeq: number; limit: number }): Promise<EventPage>;
+  /**
+   * Stored events with `seq > afterSeq`, at most `limit`. With `maxBytes`, stops once the events read so far
+   * encode to at least that many bytes (always at least one event), so one read never holds an unbounded page.
+   */
+  readEvents(sessionId: string, query: EventQuery): Promise<EventPage>;
 }
 
 export const matchesList = (info: SessionInfo, query: ListQuery): boolean =>

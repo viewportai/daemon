@@ -14,6 +14,7 @@ corepack pnpm exec tsx scripts/run-examples.ts pair-direct   # one of them
 
 | Example | What it proves | Docs |
 |---|---|---|
+| `cli-quickstart` | The CLI on a temp home: `up`, `run` mirrors the exit code, `start`, `ls`, `stop`, `pair` printing "Paired with phone (viewer)" once a viewer redeems the link over the direct channel, `peers ls`, `peers revoke`, `down` | [Quickstart](./quickstart.mdx#cli) |
 | `quickstart` | A supervisor starts an agent session, a policy allows one tool call and denies another, the caller reads messages and the result; a plain command runs through the same supervisor | [Quickstart](./quickstart.mdx) |
 | `pair-direct` | A daemon serves on a temp home and offers a link; a viewer pairs over the direct channel with its own identity and store, both sides confirm full fingerprints in groups of 4, then the viewer reconnects in session mode and lists sessions | [Pairing](./pairing.mdx) |
 | `pair-relay` | A daemon with no listening port registers on a relay; a viewer pairs through the relay link, reconnects through the relay and streams a session | [Pairing](./pairing.mdx#relay) |

@@ -45,7 +45,7 @@ viewport-daemon run -- npm test                 # start and wait: streamed to yo
 viewport-daemon start claude-code "fix the build"   # start a session detached, prints its id
 viewport-daemon ls                              # sessions
 viewport-daemon attach ses_01JDQ...             # live stream, Ctrl-C detaches
-viewport-daemon pair --relay wss://relay.example.com   # link + QR; prints "Paired with <name> (<role>)"
+viewport-daemon pair --relay wss://relay.example.com   # link (QR later); prints "Paired with <name> (<role>)"
 viewport-daemon down                            # stop the background daemon
 ```
 
@@ -317,6 +317,13 @@ and `SessionInfo` is shaped to at most 24 KiB (8 pending entries plus a count, 2
 dropped attributes), because otherwise one oversized field blocked paging, silently dropped `session.updated`, or
 broke `sessions.list`.
 
+CLI over the local socket (Nov 25, additive under wire 9): `pair.offer` takes `watch` and `confirm`; the offering
+connection gets `pair.paired`, and with `confirm` it gets `pair.pending` and answers `pair.confirm` (owner role, gated
+like `pair.offer` by `local_pairing`; a closed connection refuses). This is how `vpd pair --confirm` and "Paired with"
+work without the CLI holding the daemon. Consequence: `local_pairing: false` also refuses `vpd pair`, so such a
+daemon pairs nothing until restarted. `status` reads endpoints and relay state from `<home>/daemon.json`, written by
+`serve` (0600), since `hello` carries neither.
+
 Also from FOUNDATIONS 2.3 and the owner: retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by
 the same caller with the winning decision returns the original result; daemon restarts fail running sessions with
 `daemon.interrupted_by_restart` and agents continue through `session.start.resume` (added) with an idempotency
@@ -349,7 +356,8 @@ src/
   client/              connect(): viewer side of L2/L3 over direct or relay, pairing
   testing/             fakeRunner + step builders, createTestSupervisor, FakeClock, SequentialIds, vitest matchers,
                        pairedViewer(), an in-process relay stand-in speaking L1 (daemon never depends on relay)
-  cli/                 viewport-daemon: up, down, status, start, run, ls, attach, logs, pair, peers, relay, service, doctor
+  cli/                 viewport-daemon: up, down, serve, status, doctor, run, start, ls, attach, stop, approve, deny,
+                       pair, peers ls|revoke (main.ts in process, bin.ts the entry, local.ts the socket client)
 spec/
   schemas/daemon/      protocol/v1.json, event/v1.json (generated from zod, CI diff-checked)
   conformance/         noise/ (official vectors for the two suites), channel/, relay/ (shared with the relay repo)
@@ -451,7 +459,13 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   against `../relay/dist`
 - [ ] Client auto-reconnect (RemoteSession resume across channels), `pairedViewer()`
 - [x] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
-- [ ] CLI (`up`, `down`, `start`, `run`, ...; `legacy/src/cli/service-commands.ts`)
+- [x] CLI `viewport-daemon` / `vpd` (Nov 25): `up` (detached `serve`, log 0600), `down` (pid file checked against the
+  writer lock), `serve`, `status` / `doctor` (endpoints, relay state, isolation, the interim warning, file-mode and
+  stale-lock checks), `run`, `start`, `ls`, `attach`, `stop`, `approve` / `deny` (local approvals only, answers carry
+  the digest), `pair` (D1 `--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
+  codes 0/1/2/3 not running/4 isolation unavailable/130; only the local socket after start; relay tokens from env or
+  a 0600 file; `test-script` runner only with `VIEWPORT_DAEMON_TEST_RUNNERS=1`; example `cli-quickstart`
+- [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd, `legacy/src/cli/service-commands.ts`), `logs`
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
 - [ ] release-please, CI (pnpm + make check on Node 22/24, actions pinned by SHA); `.github/workflows/ci.yml` is still the 0.31 npm workflow

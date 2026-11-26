@@ -15,6 +15,51 @@ the [wire protocol](./reference/wire-protocol.mdx), sections 4 and 5; this page 
 Both are 130-bit fingerprints. `fingerprint("vpd" | "vpp", publicKey)` from `@viewportai/daemon/client` computes
 them.
 
+## From the CLI
+
+`vpd pair` asks the running daemon for a single-use link over the local socket, prints it, and waits until a
+viewer redeems it.
+
+```bash
+vpd pair                                   # controller, 10 minutes, every reachable target
+vpd pair --role viewer --ttl 2m            # watch-only peer, short-lived link
+vpd pair --relay wss://relay.example.com   # offer this relay instead of the default
+vpd pair --console https://console.example.com   # the same link, opened by another Console
+vpd pair --confirm                         # compare fingerprints before the peer is stored
+```
+
+```text
+http://127.0.0.1:7071/pair#v=1&k=...&o=off_01...&s=...&d=ws%3A%2F%2F127.0.0.1%3A7070%2Fv1%2Fconnect&n=build-box
+Single use, controller, expires 2026-11-25 10:47:00. Treat it like a password.
+Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)
+Paired with phone (controller)
+```
+
+`--no-wait` prints the link and exits. With `--json` the steps are JSON lines: `{"type":"offer",...}`, then
+`{"type":"pending",...}` with `--confirm`, then `{"type":"paired","peer":{...}}`. No QR code is printed yet; open the
+link on the other device or paste it into Console.
+
+With `--confirm`, the daemon holds the viewer's first request and the CLI shows both full fingerprints in groups of
+4. Answer `y` only if every group matches what the viewer shows, within 120 seconds:
+
+```text
+Pairing request from phone for role controller.
+Compare every group with what the viewer shows:
+  peer   vpp_ b5ws ku77 bqhu i6xc alw5 qq4d 4g
+  daemon vpd_ qlnl gku2 5x73 jes2 oyxy ph3p 3u
+All groups match? [y/N] (118 s)
+```
+
+Anything but `y`, or no answer in time, refuses the viewer with `daemon.pair_not_confirmed` and exits 1.
+
+```bash
+vpd peers ls                               # paired viewers, role, name, last seen
+vpd peers revoke vpp_b5wsku77bqhui6xcalw5qq4d4g   # removes it and closes its channels
+```
+
+A daemon started with `--no-local-pairing` refuses `pair.offer` on the local socket, and therefore `vpd pair` too:
+nothing can pair with it until it restarts without the flag.
+
 ## Offers and links
 
 `server.pair()` creates a single-use offer, exactly as the `pair.offer` request does over the local socket. It

@@ -4,6 +4,7 @@ import type { SessionInfo } from "../protocol/info.js";
 import {
   type CreateResult,
   type EventPage,
+  type EventQuery,
   type IdempotencyIntent,
   type ListQuery,
   matchesList,
@@ -14,6 +15,8 @@ import {
 export function memoryStore(): Store {
   const sessions = new Map<string, SessionInfo>();
   const events = new Map<string, SessionEvent[]>();
+  /** The JSON size of each stored event, parallel to `events`, for `maxBytes` reads. */
+  const sizes = new Map<string, number[]>();
   const intents = new Map<string, { sessionId: string; digest: string }>();
   const clone = <T>(value: T): T => structuredClone(value);
 
@@ -28,6 +31,7 @@ export function memoryStore(): Store {
       }
       sessions.set(info.id, clone(info));
       events.set(info.id, []);
+      sizes.set(info.id, []);
       return { created: true };
     },
     async updateSession(info) {
@@ -49,13 +53,26 @@ export function memoryStore(): Store {
       const log = events.get(sessionId);
       if (!log) throw new DaemonError("daemon.session_not_found", `No session ${sessionId}.`);
       log.push(...batch.map(clone));
+      sizes.get(sessionId)!.push(...batch.map((e) => Buffer.byteLength(JSON.stringify(e), "utf8")));
     },
-    async readEvents(sessionId, { afterSeq, limit }): Promise<EventPage> {
+    async readEvents(sessionId, { afterSeq, limit, maxBytes }: EventQuery): Promise<EventPage> {
       const log = events.get(sessionId);
       if (!log) throw new DaemonError("daemon.session_not_found", `No session ${sessionId}.`);
+      const bytes = sizes.get(sessionId)!;
       const start = log.findIndex((e) => e.seq > afterSeq);
+      let end = start < 0 ? start : Math.min(log.length, start + limit);
+      if (start >= 0 && maxBytes !== undefined) {
+        let total = 0;
+        for (let i = start; i < end; i++) {
+          total += bytes[i]!;
+          if (total >= maxBytes) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
       return {
-        events: start < 0 ? [] : log.slice(start, start + limit).map(clone),
+        events: start < 0 ? [] : log.slice(start, end).map(clone),
         earliestSeq: log[0]?.seq ?? 0,
         latestSeq: log.at(-1)?.seq ?? 0,
       };

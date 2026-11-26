@@ -30,6 +30,11 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
 
 ## Not yet enforced: child isolation
 
+**Today, agents the daemon starts can read `~/.viewport`.** That includes the local token, the daemon identity,
+offers, peers, and Console's home, plus viewer key stores such as browser profiles. An agent that reads them can
+approve its own tool calls or pair itself. `serve()` says so at startup (a process warning with code
+`VIEWPORT_NO_CHILD_ISOLATION`, and a `warn` on your logger).
+
 The protocol specifies that every child runs in an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) that
 cannot read the daemon home or any viewer's key store, and can write only to its `cwd`, the temp directory and its
 runner's state directory. **0.32 does not do this yet.** Children run as your user with your user's file access.

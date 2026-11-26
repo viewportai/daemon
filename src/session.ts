@@ -64,8 +64,8 @@ export class Session implements AsyncIterable<SessionEvent> {
   }
 
   /** One page of stored events with `seq > afterSeq` (wire 3.3 `session.events`). */
-  page(afterSeq: number, limit: number): Promise<EventPage> {
-    return this.#core.readEvents(afterSeq, limit);
+  page(afterSeq: number, limit: number, options: { maxBytes?: number } = {}): Promise<EventPage> {
+    return this.#core.readEvents(afterSeq, limit, options);
   }
 
   [Symbol.asyncIterator](): AsyncIterator<SessionEvent> {

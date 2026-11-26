@@ -3,7 +3,7 @@ import type { Logger } from "./logger.js";
 import { isTerminalStatus, type Status } from "./protocol/common.js";
 import type { SessionEvent, SessionEventInit } from "./protocol/events.js";
 import type { SessionInfo } from "./protocol/info.js";
-import type { EventPage, Store } from "./store/types.js";
+import type { EventPage, EventQuery, Store } from "./store/types.js";
 import { type Deferred, deferred } from "./util/queue.js";
 
 export type EventListener = (event: SessionEvent) => void;
@@ -95,8 +95,8 @@ export class SessionCore {
     return () => this.#listeners.delete(listener);
   }
 
-  readEvents(afterSeq: number, limit: number): Promise<EventPage> {
-    return this.deps.store.readEvents(this.id, { afterSeq, limit });
+  readEvents(afterSeq: number, limit: number, options: Pick<EventQuery, "maxBytes"> = {}): Promise<EventPage> {
+    return this.deps.store.readEvents(this.id, { afterSeq, limit, ...options });
   }
 
   /** Resolves once everything emitted so far is persisted and fanned out. */

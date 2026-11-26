@@ -212,3 +212,48 @@ describe("pair, reconnect, stream, approve", () => {
     ).rejects.toThrow("cancelled");
   });
 });
+
+describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", () => {
+  test("watch: the offering connection gets pair.paired", async () => {
+    const data = await owner.ok("pair.offer", { direct_url: server.directUrl, watch: true });
+    const client = await pairNew(await viewer(), data.link as string);
+    const push = await owner.until((m) => m.type === "pair.paired");
+    expect(push).toMatchObject({ offer_id: data.offer_id, peer: { peer_id: client.peerId, name: "phone" } });
+    client.close();
+  });
+
+  test("confirm: pair.pending holds the viewer until pair.confirm; a refusal closes with pair_not_confirmed", async () => {
+    const yes = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true, role: "viewer" });
+    const pairing = pairNew(await viewer(), yes.link as string);
+    const pending = await owner.until((m) => m.type === "pair.pending" && m.offer_id === yes.offer_id);
+    expect(pending).toMatchObject({ role: "viewer", name: "phone", daemon_id: server.daemon.id });
+    expect(Date.parse(pending.deadline as string)).toBeGreaterThan(Date.now());
+    const wrong = await owner.request("pair.confirm", {
+      offer_id: yes.offer_id,
+      peer_id: `vpp_${"a".repeat(26)}`,
+      confirmed: true,
+    });
+    expect(wrong.error?.code).toBe("daemon.pair_offer_invalid");
+    await owner.ok("pair.confirm", { offer_id: yes.offer_id, peer_id: pending.peer_id, confirmed: true });
+    const client = await pairing;
+    expect(client.peerId).toBe(pending.peer_id);
+    await owner.until((m) => m.type === "pair.paired" && m.offer_id === yes.offer_id);
+    client.close();
+
+    const no = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
+    const refused = pairNew(await viewer(), no.link as string);
+    const asked = await owner.until((m) => m.type === "pair.pending" && m.offer_id === no.offer_id);
+    await owner.ok("pair.confirm", { offer_id: no.offer_id, peer_id: asked.peer_id, confirmed: false });
+    await expect(refused).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
+    expect(server.peers().map((p) => p.peer_id)).not.toContain(asked.peer_id);
+  });
+
+  test("confirm: the offering connection closing refuses the pairing", async () => {
+    const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
+    const refused = pairNew(await viewer(), data.link as string);
+    await owner.until((m) => m.type === "pair.pending");
+    owner.close();
+    await expect(refused).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
+    owner = await LocalClient.owner(server, home);
+  });
+});

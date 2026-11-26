@@ -1,0 +1,208 @@
+/**
+ * In process: `serve --relay` against the test relay (registration, pairing through the relay, refusals), and `up` /
+ * `down` with a real detached child, so their code paths count.
+ */
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, test } from "vitest";
+import { EXIT } from "../../src/cli/exit.js";
+import { nodeIO } from "../../src/cli/io.js";
+import { createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
+import { createTestRelay, type TestRelay } from "../../src/testing/index.js";
+import { cleanup, cli, serving, tempHome, terminal, until } from "./helpers.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const ENTRY = [process.execPath, "--import", import.meta.resolve("tsx"), path.join(ROOT, "src/cli/bin.ts")];
+
+const homes: string[] = [];
+const closers: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  for (const close of closers.splice(0).reverse()) await close();
+  for (const home of homes.splice(0)) await cleanup(home);
+});
+
+async function home(): Promise<string> {
+  const dir = await tempHome();
+  homes.push(dir);
+  return dir;
+}
+
+async function relay(): Promise<TestRelay> {
+  const r = await createTestRelay({
+    daemonTokens: ["daemon-secret-token"],
+    viewerTokens: ["viewer-token-abcdefghijklmnop"],
+  });
+  closers.push(() => r.close());
+  return r;
+}
+
+const relayStatus = async (dir: string) =>
+  ((await cli(["status", "--json", "--home", dir])).json[0]!.relay ?? {}) as { status?: string; url?: string };
+
+describe("serve --relay", () => {
+  test("registers with a token file, pairs a viewer through the relay, never prints the daemon token", async () => {
+    const r = await relay();
+    const dir = await home();
+    const tokenFile = path.join(dir, "relay-token");
+    await fs.writeFile(tokenFile, "daemon-secret-token\n", { mode: 0o600 });
+    const d = await serving(dir, ["--no-direct", "--relay", r.url, "--relay-token-file", tokenFile], {
+      VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN: "viewer-token-abcdefghijklmnop",
+    });
+    closers.push(() => d.stop());
+    for (let i = 0; i < 100 && (await relayStatus(dir)).status !== "registered"; i++)
+      await new Promise((x) => setTimeout(x, 30));
+    const status = await cli(["status", "--json", "--home", dir]);
+    expect(status.json[0]).toMatchObject({ direct_url: null, relay: { url: r.url, status: "registered" } });
+
+    const t = terminal();
+    const pairing = cli(["pair", "--json", "--home", dir], t);
+    await until(() => t.lines().some((l) => l.type === "offer"));
+    const link = t.lines().find((l) => l.type === "offer")!.link as string;
+    expect(link).toContain(`r=${encodeURIComponent(r.url)}`);
+    expect(link).toContain("t=viewer-token-abcdefghijklmnop");
+    expect(link).not.toContain("d=");
+    const client = await pair(link, {
+      identity: await createIdentity(),
+      store: memoryPairedDaemonStore(),
+      name: "far",
+    });
+    expect(client.via).toBe("relay");
+    expect((await pairing).out).toContain('"type":"paired"');
+    client.close();
+    for (const text of [t.stdout(), t.stderr(), status.out, d.t.stdout(), d.t.stderr()]) {
+      expect(text).not.toContain("daemon-secret-token");
+    }
+  });
+
+  test("a refused token is final (failed); an unreachable relay is retried (waiting); both warn", async () => {
+    const r = await relay();
+    const refused = await home();
+    const d1 = await serving(refused, ["--relay", r.url], { VIEWPORT_DAEMON_RELAY_TOKEN: "wrong" });
+    closers.push(() => d1.stop());
+    for (let i = 0; i < 100 && (await relayStatus(refused)).status !== "failed"; i++)
+      await new Promise((x) => setTimeout(x, 30));
+    const s1 = await cli(["status", "--json", "--home", refused]);
+    expect(s1.json[0]).toMatchObject({ relay: { status: "failed" } });
+    expect((s1.json[0]!.warnings as string[]).some((w) => w.includes("is failed"))).toBe(true);
+
+    const offline = await home();
+    const d2 = await serving(offline, ["--relay", "ws://127.0.0.1:1"]);
+    closers.push(() => d2.stop());
+    for (let i = 0; i < 100 && (await relayStatus(offline)).status !== "waiting"; i++)
+      await new Promise((x) => setTimeout(x, 30));
+    expect((await cli(["status", "--home", offline])).out).toMatch(/Relay\s+ws:\/\/127\.0\.0\.1:1 \(waiting\)/);
+  });
+
+  test("a token file others can read is refused", async () => {
+    const dir = await home();
+    const loose = path.join(dir, "loose-token");
+    await fs.writeFile(loose, "x\n", { mode: 0o644 });
+    await fs.chmod(loose, 0o644);
+    const ran = await cli(["serve", "--home", dir, "--relay", "ws://127.0.0.1:1", "--relay-token-file", loose]);
+    expect(ran.code).toBe(EXIT.error);
+    expect(ran.err).toContain("chmod 600");
+    const missing = await cli(["serve", "--home", dir, "--relay", "ws://127.0.0.1:1", "--relay-token-file", "/nope"]);
+    expect(missing.err).toContain("cannot read");
+  });
+});
+
+describe("up and down in process", () => {
+  test("up starts a detached serve, down stops it; doctor flags a stale lock", async () => {
+    const dir = await home();
+    const up = await cli(
+      ["up", "--json", "--home", dir, "--direct", "127.0.0.1:0", "--log-level", "debug"],
+      terminal({}, ENTRY),
+    );
+    expect(up.code).toBe(0);
+    const status = up.json[0] as { pid: number; running: boolean };
+    expect(status.running).toBe(true);
+    closers.push(() => cli(["down", "--home", dir]));
+    expect(status.pid).not.toBe(process.pid);
+    expect((await fs.stat(path.join(dir, "daemon.log"))).mode & 0o777).toBe(0o600);
+
+    const down = await cli(["down", "--home", dir]);
+    expect(down.code).toBe(0);
+    expect(down.out).toContain(`Stopped the daemon (pid ${status.pid}).`);
+
+    await fs.writeFile(path.join(dir, "writer.lock"), JSON.stringify({ pid: 2 ** 22 + 7 }), { mode: 0o600 });
+    const doctor = await cli(["doctor", "--json", "--home", dir]);
+    expect(doctor.code).toBe(EXIT.notRunning);
+    const lock = (doctor.json[0]!.checks as { name: string; ok: boolean; detail: string }[]).find(
+      (c) => c.name === "lock",
+    );
+    expect(lock).toMatchObject({ ok: false, detail: expect.stringContaining("stale") });
+    await fs.rm(path.join(dir, "writer.lock"));
+  });
+
+  test("up reports a child that exits during startup, with its exit code", async () => {
+    const dir = await home();
+    const up = await cli(
+      ["up", "--home", dir, "--direct", "127.0.0.1:0", "--child-isolation", "home"],
+      terminal({}, ENTRY),
+    );
+    expect(up.code).toBe(EXIT.isolationUnavailable);
+    expect(up.err).toContain("exited during startup");
+  });
+});
+
+describe("nodeIO", () => {
+  test("interrupt and resize handlers come off again", () => {
+    const io = nodeIO();
+    expect(io.entry[0]).toBe(process.execPath);
+    const before = process.listenerCount("SIGTERM");
+    const off = io.onInterrupt(() => {}, { terminate: true });
+    expect(process.listenerCount("SIGTERM")).toBe(before + 1);
+    off();
+    expect(process.listenerCount("SIGTERM")).toBe(before);
+    const offResize = io.onResize!(() => {});
+    offResize();
+    expect(process.listenerCount("SIGWINCH")).toBe(0);
+  });
+});
+
+describe("terminal and token edges", () => {
+  test("run in a TTY: raw keys reach the session, resizes are sent, raw mode is restored", async () => {
+    const dir = await home();
+    const d = await serving(dir);
+    closers.push(() => d.stop());
+    const t = terminal();
+    const raw: boolean[] = [];
+    let resize: (() => void) | undefined;
+    Object.assign(t.stdin, { isTTY: true, setRawMode: (on: boolean) => raw.push(on) });
+    Object.assign(t.io.stdout, { isTTY: true, columns: 120, rows: 40 });
+    t.io.onResize = (handler) => {
+      resize = handler;
+      return () => {
+        resize = undefined;
+      };
+    };
+    const running = cli(["run", "--home", dir, "test-script", JSON.stringify([{ wait: true }, { say: "bye" }])], t);
+    await until(() => raw.length === 1 && resize !== undefined);
+    resize!();
+    t.stdin.write("hello");
+    const ran = await running;
+    expect(ran.code).toBe(0);
+    expect(ran.out).toContain("> hello");
+    expect(ran.out).toContain("bye");
+    expect(raw).toEqual([true, false]);
+  });
+
+  test("a token others can read, or a wrong token, is refused with exit 1", async () => {
+    const dir = await home();
+    const d = await serving(dir);
+    closers.push(() => d.stop());
+    const tokenFile = path.join(dir, "token");
+    const original = await fs.readFile(tokenFile, "utf8");
+    await fs.chmod(tokenFile, 0o644);
+    const loose = await cli(["ls", "--home", dir]);
+    expect(loose.code).toBe(EXIT.error);
+    expect(loose.err).toContain("chmod 600");
+    await fs.chmod(tokenFile, 0o600);
+    await fs.writeFile(tokenFile, `${"x".repeat(43)}\n`);
+    const wrong = await cli(["ls", "--json", "--home", dir]);
+    expect(wrong.json[0]).toMatchObject({ error: { code: "daemon.forbidden" }, exit_code: 1 });
+    expect(wrong.out).not.toContain(original.trim());
+    await fs.writeFile(tokenFile, original);
+  });
+});

@@ -471,11 +471,49 @@
             },
             "name": {
               "type": "string"
+            },
+            "watch": {
+              "type": "boolean"
+            },
+            "confirm": {
+              "type": "boolean"
             }
           },
           "required": [
             "type",
             "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pair.confirm"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "offer_id": {
+              "type": "string",
+              "pattern": "^off_[0-9A-HJKMNP-TV-Z]{26}$"
+            },
+            "peer_id": {
+              "type": "string",
+              "pattern": "^vpp_[a-z2-7]{26}$"
+            },
+            "confirmed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "offer_id",
+            "peer_id",
+            "confirmed"
           ]
         },
         {
@@ -602,6 +640,12 @@
             },
             {
               "$ref": "#/$defs/ByePush"
+            },
+            {
+              "$ref": "#/$defs/PairPendingPush"
+            },
+            {
+              "$ref": "#/$defs/PairPairedPush"
             }
           ]
         }
@@ -1396,6 +1440,107 @@
       "required": [
         "type",
         "reason"
+      ]
+    },
+    "PairPendingPush": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "pair.pending"
+        },
+        "offer_id": {
+          "type": "string",
+          "pattern": "^off_[0-9A-HJKMNP-TV-Z]{26}$"
+        },
+        "peer_id": {
+          "type": "string",
+          "pattern": "^vpp_[a-z2-7]{26}$"
+        },
+        "daemon_id": {
+          "type": "string",
+          "pattern": "^vpd_[a-z2-7]{26}$"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "viewer",
+            "controller"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[^\u0000-\u001f-­؜᠎​-‏‪-‮⁠-⁯﻿￹-￻󠀀-󠁿]*$",
+          "maxLength": 128
+        },
+        "deadline": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+        }
+      },
+      "required": [
+        "type",
+        "offer_id",
+        "peer_id",
+        "daemon_id",
+        "role",
+        "deadline"
+      ]
+    },
+    "PairPairedPush": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "pair.paired"
+        },
+        "offer_id": {
+          "type": "string",
+          "pattern": "^off_[0-9A-HJKMNP-TV-Z]{26}$"
+        },
+        "peer": {
+          "$ref": "#/$defs/PeerInfo"
+        }
+      },
+      "required": [
+        "type",
+        "offer_id",
+        "peer"
+      ]
+    },
+    "PeerInfo": {
+      "type": "object",
+      "properties": {
+        "peer_id": {
+          "type": "string",
+          "pattern": "^vpp_[a-z2-7]{26}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "viewer",
+            "controller"
+          ]
+        },
+        "paired_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+        },
+        "last_seen_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+        }
+      },
+      "required": [
+        "peer_id",
+        "role",
+        "paired_at"
       ]
     }
   },

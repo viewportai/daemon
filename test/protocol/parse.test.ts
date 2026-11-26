@@ -39,6 +39,7 @@ describe("parseRequest", () => {
         "approval.get",
         "approval.respond",
         "hello",
+        "pair.confirm",
         "pair.offer",
         "peer.leave",
         "peers.list",

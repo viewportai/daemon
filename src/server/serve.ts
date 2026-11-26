@@ -22,7 +22,7 @@ import type { RequestOf } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
 import type { Supervisor } from "../supervisor.js";
 import { deferred } from "../util/queue.js";
-import { Connection, type Hub } from "./connection.js";
+import { Connection, type Hub, type OfferHooks } from "./connection.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
 import { PeerStore, peerInfoOf } from "./peers.js";
@@ -200,6 +200,8 @@ class Server implements DaemonServer {
   readonly #home: string | undefined;
   readonly #connections = new Set<Connection>();
   readonly #pending = new Map<string, { resolve(peer: PeerInfo): void }>();
+  /** Hooks of offers made over the local socket with `watch` or `confirm`, by offer id. */
+  readonly #offerHooks = new Map<string, OfferHooks>();
   readonly #watch = new AbortController();
   readonly #http: http.Server[] = [];
   readonly #sockets = new Set<{ terminate(): void }>();
@@ -248,6 +250,7 @@ class Server implements DaemonServer {
     if (this.#o.childIsolation === "home") {
       throw new DaemonError("daemon.runner_unavailable", "child isolation is not implemented yet");
     }
+    warnNoIsolation(this.#logger, this.#home);
     const identity = await this.#supervisor.identity();
     const name = this.#o.name ?? os.hostname();
     if (!PeerName.safeParse(name).success) {
@@ -272,7 +275,7 @@ class Server implements DaemonServer {
       clock: this.#clock,
       ...(this.#o.backpressure ? { backpressure: this.#o.backpressure } : {}),
       records: new EventRecordCache(),
-      offer: (request) => this.#offerRequest(request),
+      offer: (request, hooks) => this.#offerRequest(request, hooks),
       peers: () => this.#peers.list(),
       revoke: (peerId, o) => this.#revoke(peerId, o?.keep),
     };
@@ -343,7 +346,8 @@ class Server implements DaemonServer {
     }
     const offer = this.#offers.get(preamble.offer_id);
     const name = payload.name;
-    if (this.#o.confirmPair) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) });
+    const confirm = this.#offerHooks.get(offer.offerId)?.confirm ?? this.#o.confirmPair;
+    if (confirm) await this.#confirm(offer, { peerId, ...(name ? { name } : {}) }, confirm);
     if (pipe.closed) {
       throw new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
     }
@@ -362,12 +366,18 @@ class Server implements DaemonServer {
     }
     this.#pending.get(offer.offerId)?.resolve(peerInfoOf(peer));
     this.#pending.delete(offer.offerId);
+    this.#offerHooks.get(offer.offerId)?.paired?.(offer.offerId, peerInfoOf(peer));
+    this.#offerHooks.delete(offer.offerId);
   }
 
-  async #confirm(offer: Offer, peer: { peerId: string; name?: string }): Promise<void> {
-    const confirm = this.#o.confirmPair!;
+  async #confirm(
+    offer: Offer,
+    peer: { peerId: string; name?: string },
+    confirm: (request: PairConfirmRequest, context: { signal: AbortSignal; deadline: number }) => unknown,
+  ): Promise<void> {
     const controller = new AbortController();
     const budget = Math.min(PAIR_CONFIRM_TIMEOUT_MS, offer.expiresAt - this.#clock.now());
+    const deadline = this.#clock.now() + Math.max(0, budget);
     let timer: ReturnType<Clock["setTimeout"]> | undefined;
     const timeout = new Promise<false>((resolve) => {
       timer = this.#clock.setTimeout(
@@ -390,7 +400,7 @@ class Server implements DaemonServer {
               role: offer.role,
               ...(peer.name ? { name: peer.name } : {}),
             },
-            { signal: controller.signal },
+            { signal: controller.signal, deadline },
           ),
         ).then((v) => v === true),
         timeout,
@@ -403,14 +413,17 @@ class Server implements DaemonServer {
     if (!ok) throw new DaemonError("daemon.pair_not_confirmed", "The operator did not confirm this pairing.");
   }
 
-  #offerRequest(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">> {
+  #offerRequest(request: RequestOf<"pair.offer">, hooks?: OfferHooks): Promise<ResultDataOf<"pair.offer">> {
     return this.pair({
       ...(request.role ? { role: request.role } : {}),
       ...(request.ttl_ms ? { ttlMs: request.ttl_ms } : {}),
       ...(request.relay_url ? { relayUrl: request.relay_url } : {}),
       ...(request.direct_url ? { directUrl: request.direct_url } : {}),
       ...(request.name !== undefined ? { name: request.name } : {}),
-    }).then(({ offerId, link, expiresAt }) => ({ offer_id: offerId, link, expires_at: expiresAt }));
+    }).then(({ offerId, link, expiresAt }) => {
+      if (hooks) this.#offerHooks.set(offerId, hooks);
+      return { offer_id: offerId, link, expires_at: expiresAt };
+    });
   }
 
   async pair(
@@ -507,6 +520,8 @@ class Server implements DaemonServer {
         this.#pending.delete(offerId);
       }
     }
+    for (const offerId of [...this.#offerHooks.keys()])
+      if (!this.#pending.has(offerId)) this.#offerHooks.delete(offerId);
   }
 
   revoke(peerId: string): Promise<void> {
@@ -821,4 +836,18 @@ async function clearStaleSocket(socketPath: string): Promise<void> {
   });
   if (live) throw new DaemonError("daemon.store_locked", `Another daemon is serving ${socketPath}.`);
   await fs.rm(socketPath, { force: true });
+}
+
+export const NO_ISOLATION_WARNING =
+  "Child isolation is not enforced yet: agents this daemon starts run as your OS user and can read the daemon home " +
+  "(the local token, the identity, offers, peers) and viewer key stores such as browser profiles. An agent that " +
+  "reads them can approve its own tool calls. Run agents you do not trust under a separate OS user. See docs/security.mdx.";
+let warnedNoIsolation = false;
+
+/** Said once per process, on the logger and as a process warning, until the W9 sandbox exists (wire 7). */
+function warnNoIsolation(logger: Logger, home: string | undefined): void {
+  logger.warn(NO_ISOLATION_WARNING, { child_isolation: "none", ...(home ? { home } : {}) });
+  if (warnedNoIsolation) return;
+  warnedNoIsolation = true;
+  process.emitWarning(NO_ISOLATION_WARNING, { code: "VIEWPORT_NO_CHILD_ISOLATION" });
 }

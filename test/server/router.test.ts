@@ -438,6 +438,18 @@ describe("child isolation (wire 7)", () => {
   });
 });
 
+describe("interim isolation warning", () => {
+  test("serve() warns that agents are unsandboxed and can read ~/.viewport", async () => {
+    const supervisor = createTestSupervisor();
+    closers.push(() => supervisor.close());
+    const warnings: string[] = [];
+    const logger = { debug() {}, info() {}, warn: (m: string) => warnings.push(m), error() {} };
+    const server = await serve(supervisor, { direct: false, socket: false, logger });
+    closers.push(() => server.close());
+    expect(warnings.join(" ")).toMatch(/not enforced.*can read the daemon home/s);
+  });
+});
+
 describe("pair offers (final review L3)", () => {
   test("waiters of expired offers are pruned", async () => {
     const { server, supervisor } = await setup();

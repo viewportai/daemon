@@ -1,0 +1,56 @@
+import type { CliIO } from "./io.js";
+
+/** Human or machine output for one command. Machine output goes to stdout only. */
+export class Output {
+  constructor(
+    readonly io: CliIO,
+    readonly json: boolean,
+  ) {}
+
+  /** One JSON document (or one JSON line of a stream). */
+  data(value: unknown): void {
+    this.io.stdout.write(`${JSON.stringify(value)}\n`);
+  }
+
+  /** A human line on stdout; nothing in JSON mode. */
+  line(text = ""): void {
+    if (!this.json) this.io.stdout.write(`${text}\n`);
+  }
+
+  /** A human notice on stderr; nothing in JSON mode. */
+  note(text: string): void {
+    if (!this.json) this.io.stderr.write(`${text}\n`);
+  }
+
+  /** Both modes: `value` as JSON, or `text` for humans. */
+  result(value: unknown, text: string): void {
+    if (this.json) this.data(value);
+    else this.io.stdout.write(`${text}\n`);
+  }
+}
+
+/** Left-aligned columns. */
+export function table(header: string[], rows: string[][]): string {
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
+  const line = (cells: string[]) =>
+    cells
+      .map((c, i) => (i === cells.length - 1 ? c : c.padEnd(widths[i]!)))
+      .join("  ")
+      .trimEnd();
+  return [line(header), ...rows.map(line)].join("\n");
+}
+
+/** `vpp_b5wsku77...` as `vpp_ b5ws ku77 ...`: the 26 characters in groups of 4 (wire 5.3). */
+export function groups(id: string): string {
+  const [prefix, body] = [id.slice(0, 4), id.slice(4)];
+  return `${prefix} ${(body.match(/.{1,4}/g) ?? []).join(" ")}`;
+}
+
+/** `2026-11-25T10:37:00.123Z` as local `2026-11-25 10:37:00`. */
+export function when(iso: string | undefined): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}

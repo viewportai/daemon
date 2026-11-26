@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
 import type { Action } from "../protocol/common.js";
 import { MAX_EVENT_PUSH_BYTES, MAX_INLINE_ARGS_BYTES, MAX_MESSAGE_BYTES } from "../protocol/constants.js";
-import type { SessionEvent } from "../protocol/events.js";
+import { type SessionEvent, SessionEventInit } from "../protocol/events.js";
 import type { PendingApprovalInfo, SessionInfo } from "../protocol/info.js";
 import { canonicalize } from "../protocol/jcs.js";
 import type { EventPush } from "../protocol/pushes.js";
 
 /** Egress shaping: what the store holds in full, the wire carries within its limits (wire 2, 3.3, 3.8). */
 
-const argsTooLarge = (action: Action): boolean => {
+const argsTooLarge = (action: Action, sizer: Sizer): boolean => {
+  // JCS and JSON encode JSON data to the same length (same escapes, same numbers, only key order differs), so a
+  // cheap size check rules out the large case before any canonical text is built.
+  if (sizer.value(action.args) > MAX_INLINE_ARGS_BYTES) return true;
   try {
     return Buffer.byteLength(canonicalize(action.args), "utf8") > MAX_INLINE_ARGS_BYTES;
   } catch {
@@ -17,8 +20,8 @@ const argsTooLarge = (action: Action): boolean => {
 };
 
 /** wire 3.8 step 9: args over 16 KiB of JCS become `{}` with `args_truncated: true`; the digest stays. */
-export function shapeAction<T extends { action: Action; args_truncated?: true }>(item: T): T {
-  if (!argsTooLarge(item.action)) return item;
+export function shapeAction<T extends { action: Action; args_truncated?: true }>(item: T, sizer = new Sizer()): T {
+  if (!argsTooLarge(item.action, sizer)) return item;
   return { ...item, action: { ...item.action, args: {} }, args_truncated: true };
 }
 
@@ -31,14 +34,183 @@ export const MAX_INFO_PENDING = 8;
 export const MAX_INFO_ARGS_BYTES = 2 * 1024;
 /** Strings the size rules cut keep this many code points (wire 3.6, 3.7 step 2). */
 export const CUT_CODE_POINTS = 1024;
-/** Last resort, beyond the listed steps: strings left after them keep this many code points. */
-const LAST_RESORT_CODE_POINTS = 128;
+/** wire 3.6 last resort and wire 3.7 step 4: strings left after the listed steps keep this many code points. */
+export const LAST_RESORT_CODE_POINTS = 128;
 
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+
+/** The first `points` code points of `text` (a lone surrogate counts as one). O(points), never O(length). */
 const cut = (text: string, points: number): string => {
   if (text.length <= points) return text; // at most `length` code points
-  const all = [...text];
-  return all.length <= points ? text : all.slice(0, points).join("");
+  let i = 0;
+  for (let n = 0; n < points && i < text.length; n++) {
+    i += isHigh(text.charCodeAt(i)) && i + 1 < text.length && isLow(text.charCodeAt(i + 1)) ? 2 : 1;
+  }
+  return text.slice(0, i);
 };
+
+/** Strings at least this long are measured once per shaping and never re-encoded for their size or digest. */
+const BIG_STRING = 256;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching the characters JSON must escape is the point
+const NEEDS_ESCAPE = /["\\\u0000-\u001f]/;
+const wellFormed = (text: string): boolean => (text as string & { isWellFormed(): boolean }).isWellFormed();
+
+interface StringInfo {
+  bytes: number;
+  plain: boolean;
+  json?: string;
+}
+
+/**
+ * JSON sizes for one shaping, without serialising a large string twice. A well-formed string with nothing to
+ * escape encodes as itself in quotes, so its size is its UTF-8 length plus 2: no 10 MB copy is ever built.
+ */
+class Sizer {
+  readonly #big = new Map<string, StringInfo>();
+
+  /** Size and encoding of a string: `plain` ones encode as `"` + text + `"`; others keep their JSON text. */
+  info(text: string): StringInfo {
+    if (text.length < BIG_STRING) {
+      const json = JSON.stringify(text);
+      return { bytes: Buffer.byteLength(json, "utf8"), plain: false, json };
+    }
+    let known = this.#big.get(text);
+    if (!known) {
+      if (!NEEDS_ESCAPE.test(text) && wellFormed(text)) {
+        known = { bytes: Buffer.byteLength(text, "utf8") + 2, plain: true };
+      } else {
+        const json = JSON.stringify(text);
+        known = { bytes: Buffer.byteLength(json, "utf8"), plain: false, json };
+      }
+      this.#big.set(text, known);
+    }
+    return known;
+  }
+
+  string(text: string): number {
+    return this.info(text).bytes;
+  }
+
+  /** Exactly `Buffer.byteLength(JSON.stringify(value))` for JSON data. */
+  value(value: unknown): number {
+    if (value === null) return 4;
+    switch (typeof value) {
+      case "string":
+        return this.string(value);
+      case "number":
+      case "boolean":
+        return JSON.stringify(value).length;
+      case "object": {
+        if (typeof (value as { toJSON?: unknown }).toJSON === "function") return jsonBytes(value);
+        let total = 2;
+        let first = true;
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            total += (first ? 0 : 1) + (item === undefined || typeof item === "function" ? 4 : this.value(item));
+            first = false;
+          }
+          return total;
+        }
+        for (const [key, item] of Object.entries(value)) {
+          if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+          total += (first ? 0 : 1) + this.string(key) + 1 + this.value(item);
+          first = false;
+        }
+        return total;
+      }
+      default:
+        return jsonBytes(value);
+    }
+  }
+
+  /**
+   * `fieldDigest`, streamed: JCS pieces go straight into the hash, and a plain large string is hashed in place
+   * rather than copied into one big canonical text. Falls back to `fieldDigest` for what JCS cannot encode.
+   */
+  digest(value: unknown): string {
+    const hash = createHash("sha256");
+    let pending = "";
+    const write = (piece: string) => {
+      pending += piece;
+      if (pending.length >= 65_536) {
+        hash.update(pending, "utf8");
+        pending = "";
+      }
+    };
+    const walk = (v: unknown): boolean => {
+      if (v === null || typeof v === "boolean") write(JSON.stringify(v));
+      else if (typeof v === "string") {
+        const known = this.info(v);
+        if (known.plain) {
+          hash.update(pending, "utf8");
+          pending = "";
+          hash.update('"', "utf8").update(v, "utf8").update('"', "utf8");
+        } else if (!wellFormed(v)) return false;
+        else if (known.json!.length >= 65_536) {
+          hash.update(pending, "utf8").update(known.json!, "utf8");
+          pending = "";
+        } else write(known.json!);
+      } else if (typeof v === "number") {
+        if (!Number.isFinite(v)) return false;
+        write(JSON.stringify(v));
+      } else if (Array.isArray(v)) {
+        write("[");
+        for (let i = 0; i < v.length; i++) {
+          if (i > 0) write(",");
+          if (!walk(v[i] === undefined ? null : v[i])) return false;
+        }
+        write("]");
+      } else if (typeof v === "object") {
+        const proto = Object.getPrototypeOf(v);
+        if (proto !== Object.prototype && proto !== null) return false;
+        const entries = Object.entries(v as Record<string, unknown>)
+          .filter(([, item]) => item !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        write("{");
+        for (let i = 0; i < entries.length; i++) {
+          const [key, item] = entries[i]!;
+          if (!wellFormed(key)) return false;
+          write(`${i > 0 ? "," : ""}${JSON.stringify(key)}:`);
+          if (!walk(item)) return false;
+        }
+        write("}");
+      } else return false;
+      return true;
+    };
+    if (!walk(value)) return fieldDigest(value);
+    hash.update(pending, "utf8");
+    return `sha256:${hash.digest("hex")}`;
+  }
+}
+
+/**
+ * The longest code-point prefix of `text` whose JSON encoding (quotes included) is at most `budget` bytes. Walks at
+ * most `budget` code points, so a 10 MB string costs what the budget costs. Mirrors `JSON.stringify` escaping.
+ */
+function prefixWithin(text: string, budget: number): string {
+  let used = 2;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    let width: number;
+    let step = 1;
+    if (c === 0x22 || c === 0x5c) width = 2;
+    else if (c < 0x20) width = c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6;
+    else if (c < 0x80) width = 1;
+    else if (c < 0x800) width = 2;
+    else if (isHigh(c) && i + 1 < text.length && isLow(text.charCodeAt(i + 1))) {
+      width = 4;
+      step = 2;
+    } else if (isHigh(c) || isLow(c))
+      width = 6; // lone surrogate: \udxxx
+    else width = 3;
+    if (used + width > budget) break;
+    used += width;
+    i += step;
+  }
+  return text.slice(0, i);
+}
 
 const jcsBytes = (value: unknown): number => {
   try {
@@ -130,9 +302,10 @@ export function shapeInfo(info: SessionInfo): SessionInfo {
 /** The `event` push (and `session.events` item) for a stored event. Same input, same bytes, on both paths. */
 export function eventRecord(sessionId: string, event: SessionEvent): Omit<EventPush, "type"> {
   const { seq, at, ...body } = event;
-  const shaped = body.type === "approval_requested" ? shapeAction(body) : body;
+  const sizer = new Sizer();
+  const shaped = body.type === "approval_requested" ? shapeAction(body, sizer) : body;
   const record = { session_id: sessionId, seq, at, event: shaped } as Omit<EventPush, "type">;
-  return shapeLarge(record);
+  return shapeLarge(record, sizer);
 }
 
 /**
@@ -193,126 +366,208 @@ const BULK_FIELDS: Record<string, readonly ("content" | "result" | "args")[]> = 
   tool_call: ["result", "args"],
 };
 /** Step 3: containers emptied, in order. */
-const CONTAINERS = ["args", "result", "error.details", "action.args"] as const;
+const CONTAINERS = [["args"], ["result"], ["error", "details"], ["action", "args"]] as const;
 /** Top-level fields step 2 never cuts: enums and kinds. Ids (`*_id`) and digests are kept at any depth. */
 const KEPT_TOP = new Set(["type", "status", "previous", "decision", "resolved_by", "role", "stream"]);
-const PATH = /^[a-z_]+(\.[a-z_]+)*$/;
+/** Top-level fields step 4 never cuts. Digests (`*_digest`) are kept at any depth. */
+const KEPT_LAST = new Set(["type", "status", "previous", "decision", "role", "stream"]);
+const SEGMENT = /^[a-z_]+$/;
+/** `"sha256:" + 64 hex`, quoted. */
+const DIGEST_VALUE_BYTES = 73;
+/** `,"truncated":true` and `,"truncated_digests":{}`. */
+const TRUNCATION_BYTES = 17 + 23;
+
+type Path = readonly (string | number)[];
 
 const isContainer = (v: unknown): v is object => typeof v === "object" && v !== null;
-const keptName = (key: string): boolean =>
-  key.endsWith("_id") || key.endsWith("_digest") || key === "truncated_digests";
+const keptName = (key: string | number): boolean =>
+  typeof key === "string" && (key.endsWith("_id") || key.endsWith("_digest"));
+const isDigest = (key: string | number): boolean => typeof key === "string" && key.endsWith("_digest");
 
-/** The dotted path of every string under `value`, in JCS key order, depth first. */
-function stringsOf(value: unknown, prefix: string, out: string[]): string[] {
+/**
+ * The `truncated_digests` key for a cut at `path`: the dotted path when every segment is `[a-z_]+`, else its
+ * longest such prefix (the enclosing field, whose original value the digest then covers), so every key matches the
+ * schema's `^[a-z_]+(\.[a-z_]+)*$`. Undefined only for a top-level key outside the schema (a pre-validation log).
+ */
+function digestKey(path: Path): Path | undefined {
+  let n = 0;
+  while (n < path.length && typeof path[n] === "string" && SEGMENT.test(path[n] as string)) n++;
+  return n === 0 ? undefined : path.slice(0, n);
+}
+
+/** Every string under `value` longer than `min` UTF-16 units, with its path, in JCS key order, depth first. */
+function stringsOf(value: unknown, prefix: (string | number)[], min: number, out: [Path, string][]): [Path, string][] {
   if (!isContainer(value)) return out;
-  const keys = Array.isArray(value)
+  const keys: (string | number)[] = Array.isArray(value)
     ? value.map((_, i) => i)
     : Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const key of keys) {
     const child = (value as Record<string | number, unknown>)[key];
-    const path = prefix === "" ? String(key) : `${prefix}.${key}`;
-    if (typeof child === "string") out.push(path);
-    else stringsOf(child, path, out);
+    if (typeof child === "string") {
+      if (child.length > min) out.push([[...prefix, key], child]);
+    } else if (isContainer(child)) {
+      prefix.push(key);
+      stringsOf(child, prefix, min, out);
+      prefix.pop();
+    }
   }
   return out;
 }
 
-const getPath = (body: Record<string, unknown>, path: string): unknown =>
-  path.split(".").reduce<unknown>((v, k) => (isContainer(v) ? (v as Record<string, unknown>)[k] : undefined), body);
-
-/** Replace a value at a dotted path, copying the objects along the way (the stored event is never mutated). */
-function setPath(body: Record<string, unknown>, path: string, value: unknown): void {
-  const keys = path.split(".");
-  let node: Record<string, unknown> = body;
-  for (const key of keys.slice(0, -1)) {
-    const next = node[key];
-    if (!isContainer(next)) return;
-    const copy = (Array.isArray(next) ? [...next] : { ...next }) as Record<string, unknown>;
-    node[key] = copy;
-    node = copy;
-  }
-  node[keys.at(-1)!] = value;
-}
+const getPath = (body: unknown, path: Path): unknown =>
+  path.reduce<unknown>((v, k) => (isContainer(v) ? (v as Record<string | number, unknown>)[k] : undefined), body);
 
 /**
  * wire 3.7 "Large events": any event push but `output` whose encoding exceeds 48 KiB is shortened, field by field,
  * until it fits. Step 1: the type's bulk fields (`message.content`; `tool_call.result`, then `args`), a string to its
- * longest code-point prefix that fits, `args` to `{}`, a non-string `result` to `null`. Step 2: every other string
- * (not top-level enums, not ids or digests) to 1024 code points, in JCS key order, depth first. Step 3: what is left
- * under `args`, `result`, `error.details` and `action.args` to `{}` (or `[]`). Each shortened field's original
- * digest goes in `truncated_digests` under its dotted path. Deterministic: no clock, no randomness, so push and
- * `session.events` agree byte for byte. A last resort beyond step 3 cuts ids too; only an id of tens of KiB
- * (unbounded `call_id`) reaches it.
+ * longest code-point prefix that fits, `args` to `{}`, a non-string `result` to `null`. Step 2: every other string at
+ * any path (not top-level enums, not ids or digests) to 1024 code points, in JCS key order, depth first. Step 3:
+ * what is left under `args`, `result`, `error.details` and `action.args` to `{}` (or `[]`). Step 4: the strings
+ * step 2 skipped, ids included, to 128 code points, except the top-level enums and digests. Each shortened field's
+ * original digest goes in `truncated_digests` under its dotted path (see `digestKey` for paths with array indices or
+ * other keys). When the body is still over twice the budget after step 1, the step 3 containers that are over the
+ * budget on their own are emptied before step 2, so a huge container is dropped in one move. Deterministic: no clock, no randomness, so push and `session.events` agree byte
+ * for byte. Sizes are tracked incrementally: the record is serialised once up front and once per return.
  */
-export function shapeLarge(record: Omit<EventPush, "type">): Omit<EventPush, "type"> {
-  if (record.event.type === "output" || fits(record)) return record;
-  const body: Record<string, unknown> = { ...record.event };
-  const digests: Record<string, string> = {};
-  const current = () => ({ ...record, event: body }) as Omit<EventPush, "type">;
-  const mark = (path: string, original: unknown) => {
-    digests[path] ??= fieldDigest(original);
-    body.truncated = true;
-    body.truncated_digests = { ...digests };
+export function shapeLarge(record: Omit<EventPush, "type">, sizer = new Sizer()): Omit<EventPush, "type"> {
+  if (record.event.type === "output") return record;
+  const pushSize = (event: unknown) => sizer.value({ type: "event", ...record, event });
+  if (pushSize(record.event) <= MAX_EVENT_PUSH_BYTES) return record;
+  const original = record.event as unknown as Record<string, unknown>;
+  const { truncated: _flag, truncated_digests: prior, ...rest } = original;
+  const body: Record<string, unknown> = rest;
+  const copied = new WeakSet<object>([body]);
+  const digests = new Map<string, string>(Object.entries((prior ?? {}) as Record<string, string>));
+  const stringBytes = (text: string) => sizer.string(text);
+  const entryBytes = (key: string) => stringBytes(key) + 1 + DIGEST_VALUE_BYTES;
+  let digestBytes = 0;
+  for (const key of digests.keys()) digestBytes += entryBytes(key);
+  let size = pushSize(body);
+  const overhead = () => (digests.size === 0 ? 0 : TRUNCATION_BYTES + digestBytes + digests.size - 1);
+
+  const assemble = (): Omit<EventPush, "type"> => {
+    const event = {
+      ...body,
+      truncated: true,
+      ...(digests.size > 0 ? { truncated_digests: Object.fromEntries(digests) } : {}),
+    };
+    return { ...record, event } as Omit<EventPush, "type">;
   };
+  /** The estimate says it fits; one real encoding confirms before returning. */
+  const done = (): Omit<EventPush, "type"> | undefined => {
+    if (size + overhead() > MAX_EVENT_PUSH_BYTES) return undefined;
+    const out = assemble();
+    return fits(out) ? out : undefined;
+  };
+  const mark = (path: Path) => {
+    const key = digestKey(path);
+    if (!key) return;
+    const dotted = key.join(".");
+    if (digests.has(dotted)) return;
+    digests.set(dotted, sizer.digest(getPath(original, key)));
+    digestBytes += entryBytes(dotted);
+  };
+  /** Replace a value, copying each container on the way once (the stored event is never mutated). */
+  const setPath = (path: Path, value: unknown) => {
+    let node = body as Record<string | number, unknown>;
+    for (const key of path.slice(0, -1)) {
+      let next = node[key];
+      if (!isContainer(next)) return;
+      if (!copied.has(next)) {
+        next = Array.isArray(next) ? [...next] : { ...next };
+        copied.add(next as object);
+        node[key] = next;
+      }
+      node = next as Record<string | number, unknown>;
+    }
+    node[path.at(-1)!] = value;
+  };
+  const bulk: readonly string[] = BULK_FIELDS[record.event.type] ?? [];
 
   // Step 1.
-  for (const field of BULK_FIELDS[record.event.type] ?? []) {
-    const original = body[field];
-    if (original === undefined || original === null || original === "") continue;
-    if (field === "args" && isContainer(original) && Object.keys(original).length === 0) continue;
-    mark(field, original);
-    if (typeof original === "string") {
-      const points = [...original];
-      let lo = 0;
-      let hi = points.length;
-      while (lo < hi) {
-        const mid = Math.ceil((lo + hi) / 2);
-        body[field] = points.slice(0, mid).join("");
-        if (fits(current())) lo = mid;
-        else hi = mid - 1;
-      }
-      body[field] = points.slice(0, lo).join("");
+  for (const field of bulk) {
+    const value = body[field];
+    if (value === undefined || value === null || value === "") continue;
+    if (field === "args" && isContainer(value) && Object.keys(value).length === 0) continue;
+    mark([field]);
+    const before = sizer.value(value);
+    if (typeof value === "string") {
+      const shorter = prefixWithin(value, MAX_EVENT_PUSH_BYTES - (size - before) - overhead());
+      body[field] = shorter;
+      size += stringBytes(shorter) - before;
     } else {
       body[field] = field === "args" ? {} : null;
+      size += (field === "args" ? 2 : 4) - before;
     }
-    if (fits(current())) return current();
+    const out = done();
+    if (out) return out;
   }
 
-  // Step 2.
-  const cutStrings = (keep: (path: string) => boolean, points: number): boolean => {
-    for (const path of stringsOf(body, "", [])) {
-      if (!PATH.test(path) || path.startsWith("truncated_digests") || keep(path)) continue;
-      const original = getPath(body, path) as string;
-      const shorter = cut(original, points);
-      if (shorter === original) continue;
-      mark(path, original);
-      setPath(body, path, shorter);
-      if (fits(current())) return true;
+  /** What step 2 leaves alone: top-level enums and bulk fields, ids and digests at any depth. */
+  const skippedByStep2 = (path: Path): boolean =>
+    (path.length === 1 && (KEPT_TOP.has(path[0] as string) || bulk.includes(path[0] as string))) || path.some(keptName);
+  const step2 = (): Omit<EventPush, "type"> | undefined => {
+    for (const [path, text] of stringsOf(body, [], CUT_CODE_POINTS, [])) {
+      if (skippedByStep2(path)) continue;
+      const shorter = cut(text, CUT_CODE_POINTS);
+      if (shorter === text) continue;
+      mark(path);
+      setPath(path, shorter);
+      size += stringBytes(shorter) - stringBytes(text);
+      const out = done();
+      if (out) return out;
     }
-    return false;
+    return undefined;
   };
-  const bulk = BULK_FIELDS[record.event.type] ?? [];
-  const kept = (path: string) => {
-    const segments = path.split(".");
-    if (segments.length === 1 && (KEPT_TOP.has(path) || (bulk as readonly string[]).includes(path))) return true;
-    return segments.some(keptName);
+  /** Step 3; with `over`, only containers whose own encoding is over that many bytes. */
+  const step3 = (over = -1): Omit<EventPush, "type"> | undefined => {
+    for (const path of CONTAINERS) {
+      const value = getPath(body, path);
+      if (!isContainer(value) || Object.keys(value).length === 0) continue;
+      const bytes = sizer.value(value);
+      if (over >= 0 && bytes <= over) continue;
+      const dotted = path.join(".");
+      for (const key of [...digests.keys()]) {
+        if (!key.startsWith(`${dotted}.`)) continue;
+        digests.delete(key);
+        digestBytes -= entryBytes(key);
+      }
+      mark(path);
+      setPath(path, Array.isArray(value) ? [] : {});
+      size += 2 - bytes;
+      if (dotted === "action.args" && body.args_truncated !== true) {
+        body.args_truncated = true;
+        size += 22; // ,"args_truncated":true
+      }
+      const out = done();
+      if (out) return out;
+    }
+    return undefined;
   };
-  if (cutStrings(kept, CUT_CODE_POINTS)) return current();
+  // Still over twice the budget: first drop the containers that could never fit on their own, so step 2 does not
+  // cut thousands of strings inside a container that step 3 would empty anyway.
+  const huge = size + overhead() > 2 * MAX_EVENT_PUSH_BYTES;
+  const shaped = (huge ? step3(MAX_EVENT_PUSH_BYTES) : undefined) ?? step2() ?? step3();
+  if (shaped) return shaped;
 
-  // Step 3.
-  for (const path of CONTAINERS) {
-    const value = getPath(body, path);
-    if (!isContainer(value) || Object.keys(value).length === 0) continue;
-    for (const key of Object.keys(digests)) if (key.startsWith(`${path}.`)) delete digests[key];
-    mark(path, getPath(record.event as unknown as Record<string, unknown>, path));
-    setPath(body, path, Array.isArray(value) ? [] : {});
-    if (path === "action.args") body.args_truncated = true;
-    if (fits(current())) return current();
+  // Step 4: the strings step 2 skipped, ids included; never the top-level enums or digests.
+  for (const [path, text] of stringsOf(body, [], LAST_RESORT_CODE_POINTS, [])) {
+    if (!skippedByStep2(path) || (path.length === 1 && KEPT_LAST.has(path[0] as string))) continue;
+    if (path.some(isDigest)) continue;
+    const shorter = cut(text, LAST_RESORT_CODE_POINTS);
+    if (shorter === text) continue;
+    mark(path);
+    setPath(path, shorter);
+    size += stringBytes(shorter) - stringBytes(text);
+    const out = done();
+    if (out) return out;
   }
-
-  // Beyond the contract: only unbounded ids get here.
-  cutStrings((path) => path.split(".").length === 1 && KEPT_TOP.has(path), CUT_CODE_POINTS);
-  return current();
+  // Beyond the contract: a log written before emit validated events can carry unknown fields. Drop them.
+  const known = SessionEventInit.safeParse(body);
+  if (known.success) {
+    for (const key of Object.keys(body)) if (!(key in known.data)) delete body[key];
+  }
+  return assemble();
 }
 
 export const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");

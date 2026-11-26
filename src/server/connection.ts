@@ -19,7 +19,12 @@ import type { ResultDataOf } from "../protocol/results.js";
 import type { Session } from "../session.js";
 import type { Supervisor } from "../supervisor.js";
 import { type BackpressureLimits, type EventMeta, type L3Sink, Outbound } from "./outbound.js";
-import { type EventRecordCache, eventRecord, fitItems, shapeInfo } from "./wire.js";
+import type { PairConfirmRequest } from "./serve.js";
+import { type EventRecordCache, eventRecord, fitItems, jsonBytes, shapeInfo } from "./wire.js";
+
+/** `session.events` reads the store in batches of at most this many events and about this many bytes. */
+const EVENTS_READ_BATCH = 32;
+const EVENTS_READ_BYTES = 256 * 1024;
 
 /** Requests one connection may have running at once; beyond it the transport stops reading. */
 export const MAX_INFLIGHT_REQUESTS = 32;
@@ -37,10 +42,19 @@ export interface Hub {
   backpressure?: Partial<BackpressureLimits>;
   /** Shaped event records shared by every connection, keyed by (session, seq). */
   records?: EventRecordCache;
-  offer(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">>;
+  /** `pair.offer`. `hooks` come from the requesting connection when it asked for `watch` or `confirm`. */
+  offer(request: RequestOf<"pair.offer">, hooks?: OfferHooks): Promise<ResultDataOf<"pair.offer">>;
   peers(): PeerInfo[];
   /** Remove a peer and close its channels, except `keep` (closed by its caller after the result). */
   revoke(peerId: string, options?: { keep?: Connection }): Promise<void>;
+}
+
+/** What a local connection hears about its own offer (`pair.offer` with `watch` or `confirm`). */
+export interface OfferHooks {
+  /** Asked once the viewer's first message decrypted (wire 5.3). False or a throw refuses. */
+  confirm?: (request: PairConfirmRequest, context: { signal: AbortSignal; deadline: number }) => Promise<boolean>;
+  /** The peer was stored. */
+  paired?: (offerId: string, peer: PeerInfo) => void;
 }
 
 const VIEWER: readonly RequestType[] = [
@@ -65,6 +79,7 @@ const CONTROLLER: readonly RequestType[] = [
 const OWNER: readonly RequestType[] = [
   ...CONTROLLER.filter((t) => t !== "approval.respond" && t !== "peer.leave"),
   "pair.offer",
+  "pair.confirm",
   "peers.list",
   "peers.revoke",
 ];
@@ -73,7 +88,7 @@ const OWNER: readonly RequestType[] = [
 export function allowed(role: Role, type: RequestType, hub: Pick<Hub, "localApprovals" | "localPairing">): boolean {
   if (role === "owner") {
     if (type === "approval.respond") return hub.localApprovals;
-    if (type === "pair.offer") return hub.localPairing;
+    if (type === "pair.offer" || type === "pair.confirm") return hub.localPairing;
     return OWNER.includes(type);
   }
   return (role === "controller" ? CONTROLLER : VIEWER).includes(type);
@@ -105,6 +120,8 @@ export class Connection {
   /** Messages a transport delivered after the cap; normally empty, since transports stop reading first. */
   readonly #backlog: string[] = [];
   #waiters: (() => void)[] = [];
+  /** `pair.pending` questions this connection has not answered, by offer id. */
+  readonly #confirms = new Map<string, { peerId: string; answer(confirmed: boolean): void }>();
 
   constructor(hub: Hub, sink: L3Sink, auth: { role: Role; peerId?: string }) {
     this.#hub = hub;
@@ -222,6 +239,8 @@ export class Connection {
     for (const wake of this.#waiters.splice(0)) wake();
     for (const controller of this.#subscriptions.values()) controller.abort();
     this.#subscriptions.clear();
+    for (const pending of this.#confirms.values()) pending.answer(false);
+    this.#confirms.clear();
     this.#out.close();
     this.#sink.close(reason);
   }
@@ -279,7 +298,16 @@ export class Connection {
       case "approval.get":
         return this.#approval(request);
       case "pair.offer":
-        return this.#hub.offer(request);
+        return this.#hub.offer(request, this.#offerHooks(request));
+      case "pair.confirm": {
+        const pending = this.#confirms.get(request.offer_id);
+        if (!pending || pending.peerId !== request.peer_id) {
+          throw new DaemonError("daemon.pair_offer_invalid", "No pairing of this offer and peer waits for an answer.");
+        }
+        this.#confirms.delete(request.offer_id);
+        pending.answer(request.confirmed);
+        return {};
+      }
       case "peers.list":
         return { peers: this.#hub.peers() };
       case "peers.revoke":
@@ -294,6 +322,35 @@ export class Connection {
         return undefined;
       }
     }
+  }
+
+  /** `watch` and `confirm` (local socket): this connection hears about, and decides, its own offer. */
+  #offerHooks(request: RequestOf<"pair.offer">): OfferHooks | undefined {
+    if (!request.watch && !request.confirm) return undefined;
+    const paired = (offerId: string, peer: PeerInfo) => this.push({ type: "pair.paired", offer_id: offerId, peer });
+    if (!request.confirm) return { paired };
+    const confirm: NonNullable<OfferHooks["confirm"]> = (asked, { signal, deadline }) =>
+      new Promise<boolean>((resolve) => {
+        if (this.#closed) return resolve(false);
+        const answer = (confirmed: boolean) => {
+          signal.removeEventListener("abort", abort);
+          if (this.#confirms.get(asked.offerId)?.answer === answer) this.#confirms.delete(asked.offerId);
+          resolve(confirmed);
+        };
+        const abort = () => answer(false);
+        signal.addEventListener("abort", abort, { once: true });
+        this.#confirms.set(asked.offerId, { peerId: asked.peerId, answer });
+        this.push({
+          type: "pair.pending",
+          offer_id: asked.offerId,
+          peer_id: asked.peerId,
+          daemon_id: asked.daemonId,
+          role: asked.role,
+          ...(asked.name ? { name: asked.name } : {}),
+          deadline: new Date(deadline).toISOString(),
+        });
+      });
+    return { paired, confirm };
   }
 
   async #hello(request: RequestOf<"hello">): Promise<ResultDataOf<"hello">> {
@@ -337,15 +394,43 @@ export class Connection {
     return { type: "result", id: "x".repeat(64), ok: true, data };
   }
 
+  /**
+   * One result of at most 60 KiB (wire 3.3). The store is read in small batches capped by bytes, and each event is
+   * shaped only when it is next in line, so a page of large events costs about one result's worth of work.
+   */
   async #events(request: RequestOf<"session.events">): Promise<ResultDataOf<"session.events">> {
     const session = await this.#session(request.session_id);
-    const page = await session.page(request.after_seq, request.limit ?? DEFAULT_EVENTS_LIMIT);
-    const records = page.events.map((e) => this.#record(session.id, e));
-    const base = { earliest_seq: page.earliestSeq, latest_seq: page.latestSeq, more: false };
-    const events = fitItems((items: typeof records) => this.#envelope({ events: items, ...base }), records);
-    if (events.length === 0 && records.length > 0) throw tooLarge("event", records[0]!.seq);
-    const last = events.at(-1)?.seq ?? request.after_seq;
-    return { events: events as ResultDataOf<"session.events">["events"], ...base, more: last < page.latestSeq };
+    const limit = request.limit ?? DEFAULT_EVENTS_LIMIT;
+    type Item = ResultDataOf<"session.events">["events"][number];
+    const events: Item[] = [];
+    let base: { earliest_seq: number; latest_seq: number; more: boolean } | undefined;
+    let size = 0;
+    let after = request.after_seq;
+    let full = false;
+    while (!full && events.length < limit && !this.#closed) {
+      const want = Math.min(EVENTS_READ_BATCH, limit - events.length);
+      const page = await session.page(after, want, { maxBytes: EVENTS_READ_BYTES });
+      if (!base) {
+        base = { earliest_seq: page.earliestSeq, latest_seq: page.latestSeq, more: false };
+        size = jsonBytes(this.#envelope({ events: [], ...base }));
+      }
+      for (const event of page.events) {
+        if (event.seq > base.latest_seq) break;
+        const record = this.#record(session.id, event) as Item;
+        const add = jsonBytes(record) + (events.length > 0 ? 1 : 0);
+        if (size + add > MAX_MESSAGE_BYTES) {
+          if (events.length === 0) throw tooLarge("event", event.seq);
+          full = true;
+          break;
+        }
+        size += add;
+        events.push(record);
+        after = event.seq;
+      }
+      if (page.events.length === 0 || after >= base.latest_seq) break;
+    }
+    base ??= { earliest_seq: 0, latest_seq: 0, more: false };
+    return { events, ...base, more: after < base.latest_seq };
   }
 
   async #subscribe(request: RequestOf<"session.subscribe">): Promise<undefined> {

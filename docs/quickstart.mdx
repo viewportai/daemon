@@ -1,17 +1,17 @@
 ---
 title: Quickstart
-description: Supervise an agent from code, then pair a viewer and drive the same daemon from another process.
+description: Run the daemon from the CLI or supervise agents from code, then pair a viewer and drive the same daemon from another process.
 ---
 
-`@viewportai/daemon` runs agent processes on your machine and streams them to viewers. Two halves:
+`@viewportai/daemon` runs agent processes on your machine and streams them to viewers. Three ways in:
 
+- **CLI** (`viewport-daemon`, alias `vpd`): a background daemon you start, pair and drive from a terminal.
 - **Library** (`@viewportai/daemon`): a supervisor that starts sessions, records every event, and asks before tool
   calls.
 - **Viewer** (`@viewportai/daemon/client`): pairs with a daemon by key and controls its sessions over an
   end-to-end encrypted channel. Browser-safe.
 
-Status: `0.32.0` is in development. The library, the server, the viewer client and the relay client work. The
-`viewport-daemon` CLI does not exist yet; the bin exits with an error.
+Status: `0.32.0` is in development. The CLI, the library, the server, the viewer client and the relay client work.
 
 ## Install
 
@@ -21,6 +21,64 @@ pnpm add @anthropic-ai/claude-agent-sdk   # only for the claude-code runner
 ```
 
 Node 22 or later. On Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to ignore.
+
+## CLI
+
+Start a background daemon. Its local API is the Unix socket `~/.viewport/daemon/daemon.sock`, guarded by the token
+in `~/.viewport/daemon/token` (0600). Every other command talks to the daemon only through that socket.
+
+```bash
+npx @viewportai/daemon up                  # detached daemon; log in ~/.viewport/daemon/daemon.log
+vpd status                                 # daemon_id, endpoints, relay state, child isolation, warnings
+vpd run -- npm test                        # start and wait: streamed here and to viewers, exits with its code
+vpd start claude-code "fix the build"      # background session, prints its id
+vpd ls                                     # sessions, newest first
+vpd attach ses_01JDQ...                    # live stream; Ctrl-C detaches, the session keeps running
+vpd stop ses_01JDQ...
+vpd down                                   # stop the daemon and every session
+```
+
+`serve` runs the same daemon in the foreground, for a service manager or a container. `up` and `serve` take
+`--direct host:port` (default `127.0.0.1:7070`, port 0 picks one) or `--no-direct`, `--relay <url>`,
+`--name`, `--console <url>`, `--local-approvals` and `--no-local-pairing`. A relay token never goes on the command
+line, where `ps` would show it: set `VIEWPORT_DAEMON_RELAY_TOKEN`, or pass `--relay-token-file` with a 0600 file.
+
+```bash
+VIEWPORT_DAEMON_RELAY_TOKEN=... vpd up --relay wss://relay.example.com --no-direct
+vpd up --home /srv/vpd --direct 0.0.0.0:7070      # another home; or set VIEWPORT_HOME
+```
+
+`run` forwards your keys to the session's terminal when stdin is a TTY. Otherwise Ctrl-C interrupts the session
+and a second Ctrl-C stops it. Answering approvals from the terminal needs a daemon started with
+`--local-approvals`; by default only paired controllers answer, so an agent running as your user cannot approve its
+own tool calls with the local token.
+
+```bash
+vpd up --local-approvals
+vpd approve apr_01JDQ... --reason "read-only"   # fetches the full action and answers with its digest
+vpd deny apr_01JDQ...
+```
+
+Every command takes `--json`. Commands print one JSON document; `run`, `attach` and `pair` print JSON lines
+(the wire's event pushes, then a final `{"type":"result",...}`). Errors become `{"error":{code,message},"exit_code"}`
+on stdout.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Error: the daemon refused, a request failed, a timeout |
+| 2 | Usage: bad flags or arguments |
+| 3 | The daemon is not running |
+| 4 | Child isolation unavailable (`--child-isolation home` until the sandbox ships) |
+| 130 | Interrupted while waiting (`pair`) |
+
+`run` and `attach` exit with the session's own code once it ends (128 + n for signal n). `down` exits 0 when
+nothing is running. `vpd doctor` adds checks: file modes, a stale writer lock, Node, PTY support.
+
+Until child isolation ships, `status` repeats the daemon's warning: agents run as your OS user and can read the
+daemon home. See [Security](./security.mdx).
+
+Next for the CLI: [Pairing](./pairing.mdx) with `vpd pair`.
 
 ## Library
 

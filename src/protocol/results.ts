@@ -51,6 +51,7 @@ export const ResultData = {
     more: z.boolean(),
   }),
   "pair.offer": z.object({ offer_id: OfferId, link: z.string(), expires_at: Timestamp }),
+  "pair.confirm": Empty,
   "peers.list": z.object({ peers: z.array(PeerInfo) }),
   "peers.revoke": Empty,
   "peer.leave": Empty,

@@ -32,7 +32,8 @@ export async function loadOrCreateToken(file: string): Promise<string> {
   return token;
 }
 
-async function readToken(file: string): Promise<string | undefined> {
+/** Read an existing token (same checks as `loadOrCreateToken`); undefined when the file does not exist. */
+export async function readToken(file: string): Promise<string | undefined> {
   let handle: fs.FileHandle;
   try {
     handle = await fs.open(file, "r");

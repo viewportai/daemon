@@ -12,6 +12,7 @@ import { SessionInfo } from "../protocol/info.js";
 import {
   type CreateResult,
   type EventPage,
+  type EventQuery,
   type IdempotencyIntent,
   type ListQuery,
   matchesList,
@@ -144,7 +145,7 @@ class FileStore implements Store {
   /** The log can be ahead of the record (events are appended before the record is rewritten). */
   async #lastSeqOnDisk(id: string, fallback: number): Promise<number> {
     let last = fallback;
-    for await (const event of this.#lines(id)) last = Math.max(last, event.seq);
+    for await (const { event } of this.#lines(id)) last = Math.max(last, event.seq);
     return last;
   }
 
@@ -232,14 +233,14 @@ class FileStore implements Store {
     await handle?.close();
   }
 
-  async *#lines(sessionId: string): AsyncGenerator<SessionEvent> {
+  async *#lines(sessionId: string): AsyncGenerator<{ event: SessionEvent; size: number }> {
     const stream = createReadStream(this.#logPath(sessionId), { encoding: "utf8" });
     const lines = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
     try {
       for await (const line of lines) {
         if (line.trim() === "") continue;
         try {
-          yield JSON.parse(line) as SessionEvent;
+          yield { event: JSON.parse(line) as SessionEvent, size: Buffer.byteLength(line, "utf8") };
         } catch {
           // A torn final line after a crash: everything before it is intact.
           return;
@@ -253,16 +254,20 @@ class FileStore implements Store {
     }
   }
 
-  async readEvents(sessionId: string, { afterSeq, limit }: { afterSeq: number; limit: number }): Promise<EventPage> {
+  async readEvents(sessionId: string, { afterSeq, limit, maxBytes }: EventQuery): Promise<EventPage> {
     const info = this.#sessions.get(sessionId);
     if (!info) throw new DaemonError("daemon.session_not_found", `No session ${sessionId}.`);
     const latestSeq = this.#lastSeq.get(sessionId) ?? info.last_seq;
     const events: SessionEvent[] = [];
     let earliestSeq = 0;
-    for await (const event of this.#lines(sessionId)) {
+    let bytes = 0;
+    for await (const { event, size } of this.#lines(sessionId)) {
       if (earliestSeq === 0) earliestSeq = event.seq;
       if (event.seq > latestSeq || events.length >= limit) break;
-      if (event.seq > afterSeq) events.push(event);
+      if (event.seq <= afterSeq) continue;
+      events.push(event);
+      bytes += size;
+      if (maxBytes !== undefined && bytes >= maxBytes) break;
     }
     return { events, earliestSeq, latestSeq };
   }

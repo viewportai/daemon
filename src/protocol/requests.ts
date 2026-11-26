@@ -5,6 +5,7 @@ import {
   Base64Url,
   Decision,
   Dimension,
+  OfferId,
   PeerId,
   PeerName,
   PeerRole,
@@ -113,6 +114,17 @@ export const PairOfferRequest = request("pair.offer", {
   relay_url: z.string().url().optional(),
   direct_url: z.string().url().optional(),
   name: z.string().optional(),
+  /** Local socket: push `pair.paired` to this connection when the offer is redeemed. */
+  watch: z.boolean().optional(),
+  /** Local socket: this connection confirms the pairing (`pair.pending`, then `pair.confirm`); implies `watch`. */
+  confirm: z.boolean().optional(),
+});
+
+/** The operator's answer to a `pair.pending` push, from the connection that made the offer with `confirm`. */
+export const PairConfirmRequest = request("pair.confirm", {
+  offer_id: OfferId,
+  peer_id: PeerId,
+  confirmed: z.boolean(),
 });
 
 export const PeersListRequest = request("peers.list", {});
@@ -135,6 +147,7 @@ export const Request = z
     ApprovalRespondRequest,
     ApprovalGetRequest,
     PairOfferRequest,
+    PairConfirmRequest,
     PeersListRequest,
     PeersRevokeRequest,
     PeerLeaveRequest,
