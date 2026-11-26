@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { type Clock, isoNow, systemClock } from "../clock.js";
 import { DaemonError } from "../errors.js";
 import { acquireWriterLock, ensurePrivateDir, readJson, type WriterLock, writeAtomicJson } from "../fs/atomic.js";
@@ -44,6 +42,12 @@ class FileStore implements Store {
   readonly #handles = new Map<string, fs.FileHandle>();
   /** Last appended seq per session, so reads can stop early. */
   readonly #lastSeq = new Map<string, number>();
+  /** Sparse seq -> byte offset index per log, built lazily from the file and extended by every append. */
+  readonly #indexes = new Map<string, Promise<LogIndex>>();
+  /** Serializes appends per session, so index offsets follow file order. */
+  readonly #appending = new Map<string, Promise<unknown>>();
+  /** Daemon-wide cap on concurrent log reads. */
+  readonly #reads = new Semaphore(MAX_CONCURRENT_READS);
   #lock: WriterLock | undefined;
   /** Serializes record creation so an idempotency key is bound once. */
   #creating: Promise<unknown> = Promise.resolve();
@@ -81,10 +85,10 @@ class FileStore implements Store {
             details: { file: path.join(this.#sessionsDir, name) },
           });
         }
-        await this.#repairTail(parsed.data.id);
+        const tail = await this.#repairTail(parsed.data.id);
+        this.#lastSeq.set(parsed.data.id, Math.max(tail, parsed.data.last_seq));
         const info = await this.#recover(parsed.data);
         this.#sessions.set(info.id, info);
-        this.#lastSeq.set(info.id, await this.#lastSeqOnDisk(info.id, info.last_seq));
       }
     } catch (error) {
       await this.close();
@@ -100,7 +104,7 @@ class FileStore implements Store {
       code: "daemon.interrupted_by_restart",
       message: "The daemon stopped while this session was running. Its outcome is unknown; it was not restarted.",
     };
-    const seq = await this.#lastSeqOnDisk(info.id, info.last_seq);
+    const seq = this.#lastSeq.get(info.id) ?? info.last_seq;
     const events: SessionEvent[] = [
       { type: "error", error, seq: seq + 1, at },
       { type: "status", status: "failed", previous: info.status, seq: seq + 2, at },
@@ -119,34 +123,40 @@ class FileStore implements Store {
     return recovered;
   }
 
-  /** A crash can leave a torn final line. Cut it so the next append starts on a fresh line. */
-  async #repairTail(id: string): Promise<void> {
+  /**
+   * A crash can leave a torn final line. Cut it so the next append starts on a fresh line, and return the seq of the
+   * last complete line (0 if there is none). Reads backwards in growing windows, so a long final line is found whole.
+   */
+  async #repairTail(id: string): Promise<number> {
     let handle: fs.FileHandle;
     try {
       handle = await fs.open(this.#logPath(id), "r+");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
       throw error;
     }
     try {
-      const { size } = await handle.stat();
-      const length = Math.min(size, 1024 * 1024);
-      const tail = new Uint8Array(length);
-      await handle.read(tail, 0, length, size - length);
-      if (length === 0 || tail[length - 1] === 0x0a) return;
-      const cut = tail.lastIndexOf(0x0a);
-      await handle.truncate(cut < 0 ? size - length : size - length + cut + 1);
-      await handle.sync();
+      let { size } = await handle.stat();
+      const last = new Uint8Array(1);
+      if (size > 0) await handle.read(last, 0, 1, size - 1);
+      if (size > 0 && last[0] !== 0x0a) {
+        const cut = await lastNewline(handle, size);
+        size = cut + 1;
+        await handle.truncate(size);
+        await handle.sync();
+      }
+      if (size === 0) return 0;
+      const start = (await lastNewline(handle, size - 1)) + 1;
+      const line = new Uint8Array(size - 1 - start);
+      await handle.read(line, 0, line.length, start);
+      try {
+        return (JSON.parse(Buffer.from(line).toString("utf8")) as SessionEvent).seq;
+      } catch {
+        return 0;
+      }
     } finally {
       await handle.close();
     }
-  }
-
-  /** The log can be ahead of the record (events are appended before the record is rewritten). */
-  async #lastSeqOnDisk(id: string, fallback: number): Promise<number> {
-    let last = fallback;
-    for await (const { event } of this.#lines(id)) last = Math.max(last, event.seq);
-    return last;
   }
 
   async close(): Promise<void> {
@@ -155,6 +165,8 @@ class FileStore implements Store {
     this.#lock = undefined;
     this.#sessions.clear();
     this.#lastSeq.clear();
+    this.#indexes.clear();
+    this.#appending.clear();
   }
 
   #assertOpen(): void {
@@ -216,14 +228,36 @@ class FileStore implements Store {
     await this.#append(sessionId, events);
   }
 
-  async #append(sessionId: string, events: readonly SessionEvent[]): Promise<void> {
-    if (events.length === 0) return;
+  #append(sessionId: string, events: readonly SessionEvent[]): Promise<void> {
+    if (events.length === 0) return Promise.resolve();
+    const previous = this.#appending.get(sessionId) ?? Promise.resolve();
+    const next = previous.then(() => this.#appendNow(sessionId, events));
+    const settled = next.catch(() => {});
+    this.#appending.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.#appending.get(sessionId) === settled) this.#appending.delete(sessionId);
+    });
+    return next;
+  }
+
+  async #appendNow(sessionId: string, events: readonly SessionEvent[]): Promise<void> {
+    const index = await this.#index(sessionId);
     let handle = this.#handles.get(sessionId);
     if (!handle) {
       handle = await fs.open(this.#logPath(sessionId), "a", 0o600);
       this.#handles.set(sessionId, handle);
     }
-    await handle.write(events.map((e) => `${JSON.stringify(e)}\n`).join(""));
+    const lines = events.map((e) => `${JSON.stringify(e)}\n`);
+    try {
+      await handle.write(lines.join(""));
+    } catch (error) {
+      // Part of the batch may be on disk: rebuild the index from the file on next use.
+      this.#indexes.delete(sessionId);
+      throw error;
+    }
+    events.forEach((event, i) => {
+      index.add(event.seq, Buffer.byteLength(lines[i]!, "utf8"));
+    });
     this.#lastSeq.set(sessionId, events.at(-1)?.seq ?? 0);
   }
 
@@ -233,42 +267,217 @@ class FileStore implements Store {
     await handle?.close();
   }
 
-  async *#lines(sessionId: string): AsyncGenerator<{ event: SessionEvent; size: number }> {
-    const stream = createReadStream(this.#logPath(sessionId), { encoding: "utf8" });
-    const lines = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
-    try {
-      for await (const line of lines) {
-        if (line.trim() === "") continue;
-        try {
-          yield { event: JSON.parse(line) as SessionEvent, size: Buffer.byteLength(line, "utf8") };
-        } catch {
-          // A torn final line after a crash: everything before it is intact.
-          return;
-        }
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    } finally {
-      lines.close();
-      stream.destroy();
+  #index(sessionId: string): Promise<LogIndex> {
+    let index = this.#indexes.get(sessionId);
+    if (!index) {
+      index = buildIndex(this.#logPath(sessionId));
+      this.#indexes.set(sessionId, index);
+      index.catch(() => {
+        if (this.#indexes.get(sessionId) === index) this.#indexes.delete(sessionId);
+      });
     }
+    return index;
   }
 
+  /**
+   * Seeks to the nearest indexed offset at or before `afterSeq + 1` and streams forward, stopping at `limit`,
+   * `maxBytes` or the latest appended event. A read costs about one index stride plus the page, wherever it starts.
+   */
   async readEvents(sessionId: string, { afterSeq, limit, maxBytes }: EventQuery): Promise<EventPage> {
     const info = this.#sessions.get(sessionId);
     if (!info) throw new DaemonError("daemon.session_not_found", `No session ${sessionId}.`);
-    const latestSeq = this.#lastSeq.get(sessionId) ?? info.last_seq;
-    const events: SessionEvent[] = [];
-    let earliestSeq = 0;
-    let bytes = 0;
-    for await (const { event, size } of this.#lines(sessionId)) {
-      if (earliestSeq === 0) earliestSeq = event.seq;
-      if (event.seq > latestSeq || events.length >= limit) break;
-      if (event.seq <= afterSeq) continue;
-      events.push(event);
-      bytes += size;
-      if (maxBytes !== undefined && bytes >= maxBytes) break;
+    const release = await this.#reads.acquire();
+    try {
+      const index = await this.#index(sessionId);
+      const latestSeq = this.#lastSeq.get(sessionId) ?? info.last_seq;
+      const events: SessionEvent[] = [];
+      if (index.size === 0 || limit <= 0) return { events, earliestSeq: index.firstSeq, latestSeq };
+      let bytes = 0;
+      for await (const line of readLines(this.#logPath(sessionId), index.seek(afterSeq + 1), index.size)) {
+        if (line.trim() === "") continue;
+        let event: SessionEvent;
+        try {
+          event = JSON.parse(line) as SessionEvent;
+        } catch {
+          break; // a torn line: everything before it is intact
+        }
+        if (event.seq > latestSeq) break;
+        if (event.seq <= afterSeq) continue;
+        events.push(event);
+        bytes += Buffer.byteLength(line, "utf8");
+        if (events.length >= limit || (maxBytes !== undefined && bytes >= maxBytes)) break;
+      }
+      return { events, earliestSeq: index.firstSeq, latestSeq };
+    } finally {
+      release();
     }
-    return { events, earliestSeq, latestSeq };
+  }
+}
+
+/** Concurrent reads across the whole daemon (one store per daemon). Each holds at most one page plus a chunk. */
+export const MAX_CONCURRENT_READS = 8;
+/** An index entry at least every this many lines, and at least every this many bytes. */
+const INDEX_EVERY_LINES = 32;
+const INDEX_EVERY_BYTES = 256 * 1024;
+const CHUNK_BYTES = 64 * 1024;
+
+/** Sparse seq -> byte offset entries over one log. Entry 0 is the first line. */
+class LogIndex {
+  readonly seqs: number[] = [];
+  readonly offsets: number[] = [];
+  firstSeq = 0;
+  /** Bytes of complete lines covered (where the next line starts). */
+  size = 0;
+  #lines = 0;
+  #bytes = 0;
+
+  /** Record a complete line starting at `size`. */
+  add(seq: number, length: number): void {
+    if (this.seqs.length === 0) this.firstSeq = seq;
+    if (this.due()) {
+      this.seqs.push(seq);
+      this.offsets.push(this.size);
+      this.#lines = 0;
+      this.#bytes = 0;
+    }
+    this.#lines += 1;
+    this.#bytes += length;
+    this.size += length;
+  }
+
+  /** Whether the next line gets an entry (so its seq must be known). */
+  due(): boolean {
+    return this.seqs.length === 0 || this.#lines >= INDEX_EVERY_LINES || this.#bytes >= INDEX_EVERY_BYTES;
+  }
+
+  /** Skip a line whose seq is not needed (no entry falls on it). */
+  skip(length: number): void {
+    this.#lines += 1;
+    this.#bytes += length;
+    this.size += length;
+  }
+
+  /** Offset of the last entry whose seq is at most `seq` (0 if none). */
+  seek(seq: number): number {
+    let lo = 0;
+    let hi = this.seqs.length - 1;
+    let found = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.seqs[mid]! <= seq) {
+        found = this.offsets[mid]!;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+}
+
+/**
+ * Rebuild an index from the log: one linear pass that parses only the lines an entry falls on. A torn final line
+ * (no newline) is not covered; an unparseable line ends the index, as it ends every read.
+ */
+async function buildIndex(file: string): Promise<LogIndex> {
+  const index = new LogIndex();
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(file, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return index;
+    throw error;
+  }
+  try {
+    const { size } = await handle.stat();
+    for await (const line of chunkedLines(handle, 0, size)) {
+      const length = line.length + 1;
+      if (!index.due() || line.length === 0) {
+        index.skip(length);
+        continue;
+      }
+      let seq: number;
+      try {
+        seq = (JSON.parse(line.toString("utf8")) as SessionEvent).seq;
+      } catch {
+        break;
+      }
+      index.add(seq, length);
+    }
+    // Appends go to the end of the file, past anything unreadable: the next entry must carry its true offset.
+    index.size = size;
+    return index;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Complete lines (without the newline) of `file` in [start, end), decoded. */
+async function* readLines(file: string, start: number, end: number): AsyncGenerator<string> {
+  const handle = await fs.open(file, "r");
+  try {
+    for await (const line of chunkedLines(handle, start, end)) yield line.toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Lines (without the newline) in [start, end), read in fixed chunks. A yielded buffer may be a view of the chunk:
+ * use it before pulling the next line. A trailing fragment without a newline (a torn line) is not yielded.
+ */
+async function* chunkedLines(handle: fs.FileHandle, start: number, end: number): AsyncGenerator<Buffer> {
+  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+  let pending: Buffer[] = [];
+  for (let position = start; position < end; ) {
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(CHUNK_BYTES, end - position), position);
+    if (bytesRead === 0) return;
+    position += bytesRead;
+    let from = 0;
+    for (let nl = chunk.indexOf(0x0a, from); nl >= 0 && nl < bytesRead; nl = chunk.indexOf(0x0a, from)) {
+      const piece = chunk.subarray(from, nl);
+      from = nl + 1;
+      if (pending.length === 0) yield piece;
+      else {
+        const whole = Buffer.concat([...pending, piece]);
+        pending = [];
+        yield whole;
+      }
+    }
+    if (from < bytesRead) pending.push(Buffer.from(chunk.subarray(from, bytesRead)));
+  }
+}
+
+/** Offset of the last newline before `end` (-1 if none), reading backwards in growing windows. */
+async function lastNewline(handle: fs.FileHandle, end: number): Promise<number> {
+  let window = CHUNK_BYTES;
+  for (let to = end; to > 0; ) {
+    const from = Math.max(0, to - window);
+    const buffer = Buffer.allocUnsafe(to - from);
+    await handle.read(buffer, 0, buffer.length, from);
+    const at = buffer.lastIndexOf(0x0a);
+    if (at >= 0) return from + at;
+    to = from;
+    window = Math.min(window * 2, 8 * 1024 * 1024);
+  }
+  return -1;
+}
+
+/** A counting semaphore: `acquire` resolves with a release function once a permit is free. */
+class Semaphore {
+  #free: number;
+  readonly #waiting: (() => void)[] = [];
+  constructor(permits: number) {
+    this.#free = permits;
+  }
+  async acquire(): Promise<() => void> {
+    if (this.#free > 0) this.#free -= 1;
+    else await new Promise<void>((resolve) => this.#waiting.push(resolve));
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#free += 1;
+    };
   }
 }

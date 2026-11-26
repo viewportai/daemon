@@ -5,6 +5,7 @@ import { type SessionEvent, SessionEventInit } from "../protocol/events.js";
 import type { PendingApprovalInfo, SessionInfo } from "../protocol/info.js";
 import { canonicalize } from "../protocol/jcs.js";
 import type { EventPush } from "../protocol/pushes.js";
+import { smallJsonBytes } from "../util/json-size.js";
 
 /** Egress shaping: what the store holds in full, the wire carries within its limits (wire 2, 3.3, 3.8). */
 
@@ -68,28 +69,25 @@ interface StringInfo {
  */
 class Sizer {
   readonly #big = new Map<string, StringInfo>();
+  readonly #containers = new WeakMap<object, number>();
 
   /** Size and encoding of a string: `plain` ones encode as `"` + text + `"`; others keep their JSON text. */
   info(text: string): StringInfo {
-    if (text.length < BIG_STRING) {
-      const json = JSON.stringify(text);
-      return { bytes: Buffer.byteLength(json, "utf8"), plain: false, json };
-    }
+    if (text.length < BIG_STRING) return { bytes: smallJsonBytes(text), plain: false };
     let known = this.#big.get(text);
     if (!known) {
-      if (!NEEDS_ESCAPE.test(text) && wellFormed(text)) {
-        known = { bytes: Buffer.byteLength(text, "utf8") + 2, plain: true };
-      } else {
-        const json = JSON.stringify(text);
-        known = { bytes: Buffer.byteLength(json, "utf8"), plain: false, json };
-      }
+      // Sized by one native count or one linear walk; the JSON text is built only if a digest needs it.
+      known =
+        !NEEDS_ESCAPE.test(text) && wellFormed(text)
+          ? { bytes: Buffer.byteLength(text, "utf8") + 2, plain: true }
+          : { bytes: smallJsonBytes(text), plain: false };
       this.#big.set(text, known);
     }
     return known;
   }
 
   string(text: string): number {
-    return this.info(text).bytes;
+    return text.length < BIG_STRING ? smallJsonBytes(text) : this.info(text).bytes;
   }
 
   /** Exactly `Buffer.byteLength(JSON.stringify(value))` for JSON data. */
@@ -99,9 +97,13 @@ class Sizer {
       case "string":
         return this.string(value);
       case "number":
+        return Number.isFinite(value) ? String(value).length : 4;
       case "boolean":
-        return JSON.stringify(value).length;
+        return value ? 4 : 5;
       case "object": {
+        // Containers are never mutated during one shaping (changes copy them), so each is walked once.
+        const known = this.#containers.get(value);
+        if (known !== undefined) return known;
         if (typeof (value as { toJSON?: unknown }).toJSON === "function") return jsonBytes(value);
         let total = 2;
         let first = true;
@@ -110,13 +112,17 @@ class Sizer {
             total += (first ? 0 : 1) + (item === undefined || typeof item === "function" ? 4 : this.value(item));
             first = false;
           }
-          return total;
+        } else {
+          const record = value as Record<string, unknown>;
+          for (const key in record) {
+            if (!Object.hasOwn(record, key)) continue;
+            const item = record[key];
+            if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+            total += (first ? 0 : 1) + this.string(key) + 1 + this.value(item);
+            first = false;
+          }
         }
-        for (const [key, item] of Object.entries(value)) {
-          if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
-          total += (first ? 0 : 1) + this.string(key) + 1 + this.value(item);
-          first = false;
-        }
+        this.#containers.set(value, total);
         return total;
       }
       default:
@@ -147,10 +153,13 @@ class Sizer {
           pending = "";
           hash.update('"', "utf8").update(v, "utf8").update('"', "utf8");
         } else if (!wellFormed(v)) return false;
-        else if (known.json!.length >= 65_536) {
-          hash.update(pending, "utf8").update(known.json!, "utf8");
-          pending = "";
-        } else write(known.json!);
+        else {
+          known.json ??= JSON.stringify(v);
+          if (known.json.length >= 65_536) {
+            hash.update(pending, "utf8").update(known.json, "utf8");
+            pending = "";
+          } else write(known.json);
+        }
       } else if (typeof v === "number") {
         if (!Number.isFinite(v)) return false;
         write(JSON.stringify(v));
@@ -164,14 +173,17 @@ class Sizer {
       } else if (typeof v === "object") {
         const proto = Object.getPrototypeOf(v);
         if (proto !== Object.prototype && proto !== null) return false;
-        const entries = Object.entries(v as Record<string, unknown>)
-          .filter(([, item]) => item !== undefined)
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        // The default sort compares UTF-16 code units: the JCS key order.
+        const record = v as Record<string, unknown>;
+        const keys = Object.keys(record).sort();
         write("{");
-        for (let i = 0; i < entries.length; i++) {
-          const [key, item] = entries[i]!;
+        let first = true;
+        for (const key of keys) {
+          const item = record[key];
+          if (item === undefined) continue;
           if (!wellFormed(key)) return false;
-          write(`${i > 0 ? "," : ""}${JSON.stringify(key)}:`);
+          write(`${first ? "" : ","}${JSON.stringify(key)}:`);
+          first = false;
           if (!walk(item)) return false;
         }
         write("}");
@@ -398,9 +410,7 @@ function digestKey(path: Path): Path | undefined {
 /** Every string under `value` longer than `min` UTF-16 units, with its path, in JCS key order, depth first. */
 function stringsOf(value: unknown, prefix: (string | number)[], min: number, out: [Path, string][]): [Path, string][] {
   if (!isContainer(value)) return out;
-  const keys: (string | number)[] = Array.isArray(value)
-    ? value.map((_, i) => i)
-    : Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const keys: (string | number)[] = Array.isArray(value) ? value.map((_, i) => i) : Object.keys(value).sort(); // UTF-16 code unit order, as JCS
   for (const key of keys) {
     const child = (value as Record<string | number, unknown>)[key];
     if (typeof child === "string") {
@@ -566,6 +576,16 @@ export function shapeLarge(record: Omit<EventPush, "type">, sizer = new Sizer())
   const known = SessionEventInit.safeParse(body);
   if (known.success) {
     for (const key of Object.keys(body)) if (!(key in known.data)) delete body[key];
+  }
+  // Still over (digests a pre-validation log carried, or very many cuts): give up digests, earliest first.
+  // `truncated: true` stays, so a viewer still knows the event is not whole.
+  for (const key of [...digests.keys()]) {
+    if (size + overhead() <= MAX_EVENT_PUSH_BYTES) {
+      const out = assemble();
+      if (fits(out)) return out;
+    }
+    digests.delete(key);
+    digestBytes -= entryBytes(key);
   }
   return assemble();
 }

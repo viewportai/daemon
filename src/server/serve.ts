@@ -74,8 +74,9 @@ export interface ServeOptions {
   /** wire 3.5 outbound thresholds. Defaults 4 MiB (stop output), 1 MiB (resume), 16 MiB (close). */
   backpressure?: Partial<BackpressureLimits>;
   /**
-   * Reported by `hello` (wire 7). Only `"none"` today: `"home"` throws `daemon.runner_unavailable` until child
-   * isolation (W9) enforces it, because reporting an isolation nothing enforces would be a false security claim.
+   * Sets the supervisor's child sandbox mode (wire 7, W9; `supervisor.configureSandbox`). Default: the supervisor's,
+   * which defaults to `"home"`. `hello` reports the mode; `"none"` also warns at startup. An explicit `"home"` without
+   * a working backend fails with `daemon.runner_unavailable`; the default only makes every runner unavailable.
    */
   childIsolation?: "home" | "none";
   /** How long a channel has to finish its handshake and send its first message. Default 10 s. For tests. */
@@ -249,10 +250,16 @@ class Server implements DaemonServer {
   }
 
   async start(): Promise<void> {
-    if (this.#o.childIsolation === "home") {
-      throw new DaemonError("daemon.runner_unavailable", "child isolation is not implemented yet");
+    if (this.#o.childIsolation !== undefined && this.#o.childIsolation !== this.#supervisor.sandbox.mode) {
+      this.#supervisor.configureSandbox({ childIsolation: this.#o.childIsolation });
     }
-    warnNoIsolation(this.#logger, this.#home);
+    // "home" is enforced either way: by the sandbox, or by refusing every runner when no backend exists. Asking for
+    // "home" explicitly is a requirement: without a backend the daemon does not start.
+    const { mode: childIsolation, available, reason } = this.#supervisor.sandbox;
+    if (this.#o.childIsolation === "home" && !available) {
+      throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${reason}`);
+    }
+    if (childIsolation === "none") warnNoIsolation(this.#logger, this.#home);
     const identity = await this.#supervisor.identity();
     const name = this.#o.name ?? os.hostname();
     if (!PeerName.safeParse(name).success) {
@@ -270,7 +277,7 @@ class Server implements DaemonServer {
     this.#hub = {
       supervisor: this.#supervisor,
       daemon: this.#daemon,
-      childIsolation: "none",
+      childIsolation,
       localApprovals: this.#o.localApprovals ?? false,
       localPairing: this.#o.localPairing ?? true,
       logger: this.#logger,
@@ -875,12 +882,12 @@ async function clearStaleSocket(socketPath: string): Promise<void> {
 }
 
 export const NO_ISOLATION_WARNING =
-  "Child isolation is not enforced yet: agents this daemon starts run as your OS user and can read the daemon home " +
+  'Child isolation is off (child_isolation: "none"): agents this daemon starts run as your OS user and can read the daemon home ' +
   "(the local token, the identity, offers, peers) and viewer key stores such as browser profiles. An agent that " +
   "reads them can approve its own tool calls. Run agents you do not trust under a separate OS user. See docs/security.mdx.";
 let warnedNoIsolation = false;
 
-/** Said once per process, on the logger and as a process warning, until the W9 sandbox exists (wire 7). */
+/** Said once per process, on the logger and as a process warning, when the W9 sandbox is turned off (wire 7). */
 function warnNoIsolation(logger: Logger, home: string | undefined): void {
   logger.warn(NO_ISOLATION_WARNING, { child_isolation: "none", ...(home ? { home } : {}) });
   if (warnedNoIsolation) return;

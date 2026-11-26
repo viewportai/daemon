@@ -1,6 +1,6 @@
 ---
 title: Security
-description: The daemon's trust model in 0.32, what is enforced today, and what is specified but not yet enforced.
+description: The daemon's trust model in 0.32, what is enforced, including the W9 child sandbox, and what is not.
 ---
 
 The daemon trusts its OS user. It does not trust its children, the network, or a relay. The normative statement is
@@ -22,37 +22,122 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
   role fails with `daemon.forbidden`.
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
   `localApprovals: true`. `action_digest` binds an answer to what the human saw. See [Approvals](./approvals.mdx).
-- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value is a known secret is dropped whatever its name:
+- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value contains a known secret is dropped, whatever its name
+  and wherever the secret sits in the value (`Authorization=Bearer <token>`, a URL with `?t=<token>`, a JSON blob):
   `serve()` registers the local token and the relay token, `connectRelay()` registers its daemon and viewer
   tokens, and `supervisor.addSecret()` adds your own. `env: { inherit: "minimal" }` keeps only a short allowlist. `LD_*` and `DYLD_*` in
   `session.start.env` are refused.
 - **Store.** Records and logs are written atomically with 0600. One writer per home; the lock is never stolen.
 
-## Not yet enforced: child isolation
+## Child isolation (W9)
 
-**Today, agents the daemon starts can read `~/.viewport`.** That includes the local token, the daemon identity,
-offers, peers, and Console's home, plus viewer key stores such as browser profiles. An agent that reads them can
-approve its own tool calls or pair itself. `serve()` says so at startup (a process warning with code
-`VIEWPORT_NO_CHILD_ISOLATION`, and a `warn` on your logger).
+By default (`child_isolation: "home"`) every process a runner starts runs in an OS sandbox: the `command` runner
+over pipes and in a terminal, and every Claude Code process the Agent SDK starts (through the SDK's
+`spawnClaudeCodeProcess` hook). Custom runners get the same sandbox as `io.sandbox` and must spawn what
+`io.sandbox.wrap()` returns. `hello` reports `child_isolation: "home"`.
 
-The protocol specifies that every child runs in an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) that
-cannot read the daemon home or any viewer's key store, and can write only to its `cwd`, the temp directory and its
-runner's state directory. **0.32 does not do this yet.** Children run as your user with your user's file access.
+### What the sandbox enforces
 
-What that means today:
+Children can neither read nor write:
 
-- An agent can read `<home>/token` and `<home>/identity.json`. With the token it can reach the local socket as
-  `owner`: list sessions, create pairing offers, revoke peers. It still cannot answer approvals through the token
-  unless you set `localApprovals: true`; do not set it.
-- An agent can read a viewer's key if that viewer keeps it on the same machine, and then answer approvals as that
-  viewer.
-- An agent can write anywhere your user can, including files that later run outside the daemon.
+- the daemon home, by real path: the configured home, `$VIEWPORT_HOME` and `~/.viewport/daemon`, including the
+  token, the identity, offers, peers and the local socket (connecting to it is refused too);
+- Console's home (`$VIEWPORT_CONSOLE_HOME`, `~/.viewport/console`) and `~/.viewport/viewer`;
+- the browser profile roots for Chrome (stable, beta, canary or unstable), Chromium, Edge, Brave and Firefox, plus
+  Safari on macOS, under `$HOME` and the account's home. Linux also covers `$XDG_CONFIG_HOME`, snap and flatpak
+  locations. The list is `BROWSER_PROFILE_ROOTS` in `src/sandbox/paths.ts`;
+- anything you add with `sandbox.denyRead`.
 
-`hello` reports this honestly as `child_isolation: "none"`, and viewers should warn on it. `serve({ childIsolation: "home" })` fails with
-`daemon.runner_unavailable` until the sandbox exists, so the daemon never claims isolation it does not enforce.
+Children can write only to the session's `cwd`, the OS temp directory (`$TMPDIR` and `/tmp`), the runner's state and
+anything you add with `sandbox.allowWrite`. For `claude-code` the state is `~/.claude` (or `$CLAUDE_CONFIG_DIR`),
+`~/.claude.json` and its cache. `~/.claude/settings.json` and `settings.local.json` stay read-only, because hooks
+defined there would run unsandboxed the next time you start `claude` yourself. `/dev/null` and the terminal keep
+working. State paths come from the daemon's own environment, never from `session.start.env`.
 
-Until isolation ships, run agents you do not trust under a separate OS user, keep viewer keys off the daemon's
-machine, and keep `localApprovals` off.
+`session.start.env` applies inside the sandbox only. The launcher is a fixed system binary, and `LD_*` and `DYLD_*`
+are refused before anything starts.
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Backend | `/usr/bin/sandbox-exec` with a generated profile | `bwrap` (bubblewrap) |
+| Read and write deny | profile `deny file-read* file-write*` on each real path, plus `network-outbound` to unix sockets under it | an empty read-only tmpfs mounted over each root (`/dev/null` over a file) |
+| Write allowlist | `deny file-write*` everywhere, then allow the roots and `/dev` | `/` bound read-only, then `--bind` for each root |
+| Processes | not isolated (see below) | new PID namespace (`--unshare-pid`): the daemon is not in the child's `/proc` |
+| Lifetime | `sandbox-exec` execs the command (same pid) | `--die-with-parent` |
+
+Every rule uses real paths, so `/tmp` is `/private/tmp` on macOS and a symlinked home resolves. A deny rule always
+wins over an allow rule, even when a deny root sits inside the cwd or the temp directory.
+
+### Fail closed, and the first-run fix
+
+When the platform has no working sandbox, every runner reports `available: false`. The reason names the fix,
+`session.start` fails with `daemon.runner_unavailable`, and no session is created. Asking for
+`--child-isolation home` (or `serve({ childIsolation: "home" })`) explicitly makes the daemon refuse to start
+instead. Without that flag the daemon still starts and reports `"home"`: no child can run outside the sandbox,
+because none can run at all.
+
+- Linux without bubblewrap: `sudo apt-get install -y bubblewrap` (dnf, yum, pacman, apk and zypper are detected
+  too).
+- Ubuntu 23.10 and later, including 24.04, where AppArmor blocks unprivileged user namespaces: bwrap is installed but
+  fails with `setting up uid map: Permission denied`. Run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`
+  and persist it in `/etc/sysctl.d/`, or install an AppArmor profile that allows userns for `/usr/bin/bwrap`.
+- macOS: `sandbox-exec` ships with the OS. It fails only when the daemon itself already runs inside a sandbox, and
+  nested profiles are refused.
+- Windows and other platforms have no backend yet.
+
+### Opting out
+
+`--child-isolation none`, `serve({ childIsolation: "none" })` or `createSupervisor({ sandbox: { childIsolation:
+"none" } })` runs children unsandboxed. `hello` then reports `child_isolation: "none"` so viewers can warn, and
+`serve()` logs a warning at startup (process warning code `VIEWPORT_NO_CHILD_ISOLATION`). Under `"none"`, agents can
+read the token and viewer keys.
+
+To widen the policy instead of dropping it, use `sandbox.allowWrite` (for example a package cache such as `~/.npm`,
+`~/Library/Caches` or `~/.cargo`) and `sandbox.denyRead`. Neither can remove a built-in deny root.
+
+### Credentials outside Viewport
+
+The default policy protects Viewport's own trust boundary, not every secret your user can read. Under the default
+policy, agents **can read**:
+
+- `~/.ssh`: private keys, `config` and `known_hosts`. Writes are blocked, so a first connection to a new host
+  cannot save its key;
+- cloud and tool CLI credentials: `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker/config.json`,
+  `~/.config/gh`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`, `~/.pypirc`;
+- keychains: the macOS login keychain and the Secret Service on Linux are reached through system services, not
+  files, so the sandbox does not gate them. Each item's own access control still applies: macOS asks before an app
+  outside an item's list reads it. Claude Code keeps its own login there.
+
+These stay readable on purpose. Agents push over git+ssh, open pull requests with `gh`, publish with npm and call
+cloud CLIs. Denying these files by default would break that work, and people would turn the sandbox off entirely,
+which also exposes the daemon's keys. If your agents do not need them, set `sandbox.denyCredentials: true` (the list
+is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_AUTH_SOCK`), without key files.
+
+### What W9 does not protect
+
+- **The network.** Children can reach any host, and anything they can read they can send.
+- **Your projects.** An agent can edit anything under its cwd, including code, git hooks and build scripts that you
+  run later outside the daemon.
+- **Temp and runner state.** Both are writable and shared. On macOS `/tmp` is shared with every process of your user.
+  Files under `~/.claude` other than the two settings files, such as `CLAUDE.md`, commands, agents and plugins,
+  still shape your next unsandboxed `claude` session.
+- **Credentials listed above, and keychain items** whose access control allows the caller.
+- **Other processes on macOS.** There is no PID namespace. A child can read the arguments and environment of your
+  other processes through `sysctl(KERN_PROCARGS2)`, including the daemon's own, and the profile language cannot
+  deny it. Keep secrets out of the daemon's environment and command line. The local token lives in `<home>/token`,
+  which the sandbox denies. Keep relay tokens in a file inside the daemon home (`--relay-token-file`), not in
+  `$VIEWPORT_DAEMON_RELAY_TOKEN` or a flag. A token file outside the home is readable unless you add it to
+  `sandbox.denyRead`. A child can also signal your processes.
+- **A child that escapes the kernel sandbox.** `sandbox-exec` is deprecated by Apple but still enforced by the kernel.
+  bwrap depends on user namespaces.
+- **Linux paths that do not exist yet.** bwrap can only mount over existing paths. A missing deny root is skipped. If
+  it lies inside a writable tree (cwd set to your home, for example), a child could create it before the real owner
+  does. `~/.claude.json` is bound only once it exists, and Claude Code's atomic rename onto a bind-mounted file can
+  fail. Run Claude Code once outside the daemon first.
+- **Claude Code's own sandbox** (`sandbox.enabled` in its settings) cannot nest inside the macOS profile. Leave it
+  off for daemon sessions; the daemon's sandbox replaces it.
+
+For agents you do not trust at all, run the daemon as a separate OS user, or in a VM or container.
 
 ## Reporting
 

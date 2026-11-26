@@ -1,0 +1,68 @@
+name: Sandbox
+
+# W9 child isolation against the real backend. macOS (sandbox-exec) runs locally and on macos-latest; this
+# workflow's Linux job is the only place bwrap is exercised, so it fails when those tests are skipped.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-bwrap:
+    name: Linux sandbox (bwrap)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
+      # Ubuntu 23.10+ (and the 24.04 runner image) block unprivileged user namespaces through AppArmor, so bwrap
+      # fails with "setting up uid map: Permission denied". The daemon reports exactly this fix when it probes.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --die-with-parent --unshare-pid --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
+
+      - name: Sandbox tests (must not skip)
+        env:
+          VIEWPORT_REQUIRE_SANDBOX: "1"
+        run: |
+          corepack pnpm exec vitest run test/sandbox --reporter=default --reporter=json --outputFile=sandbox-results.json
+          node -e '
+            const r = require("./sandbox-results.json");
+            const real = r.testResults.find((f) => f.name.endsWith("test/sandbox/real.test.ts"));
+            if (!real) throw new Error("real.test.ts did not run");
+            const skipped = real.assertionResults.filter((t) => t.status !== "passed");
+            const passed = real.assertionResults.filter((t) => t.status === "passed");
+            if (skipped.length > 0 || passed.length < 8) {
+              console.error("Linux sandbox tests were skipped or failed:", skipped.map((t) => `${t.status} ${t.fullName}`));
+              process.exit(1);
+            }
+            console.log(`${passed.length} real-sandbox tests passed under bwrap`);
+          '
+
+      - name: Full suite under bwrap
+        run: corepack pnpm exec vitest run

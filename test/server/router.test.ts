@@ -134,7 +134,7 @@ describe("requests", () => {
       protocol: "viewport.daemon/v1",
       daemon: server.daemon,
       role: "owner",
-      child_isolation: "none",
+      child_isolation: "home",
     });
     expect((await owner.request("hello", { protocols: ["v9"] })).error).toMatchObject({
       code: "daemon.invalid_request",
@@ -428,25 +428,38 @@ describe("SessionInfo.attributes (library start option)", () => {
 });
 
 describe("child isolation (wire 7)", () => {
-  test('serve refuses childIsolation "home" until it is enforced; hello reports "none"', async () => {
-    const supervisor = createTestSupervisor();
+  const noBackend = { probe: () => ({ ok: false as const, reason: "Fix: sudo apt-get install -y bubblewrap" }) };
+
+  test('an explicit childIsolation "home" without a backend refuses to start, naming the fix', async () => {
+    const supervisor = createTestSupervisor({ sandbox: noBackend });
     closers.push(() => supervisor.close());
     await expect(serve(supervisor, { direct: false, socket: false, childIsolation: "home" })).rejects.toMatchObject({
       code: "daemon.runner_unavailable",
-      message: "child isolation is not implemented yet",
+      message: expect.stringContaining("sudo apt-get install -y bubblewrap"),
     });
   });
-});
 
-describe("interim isolation warning", () => {
-  test("serve() warns that agents are unsandboxed and can read ~/.viewport", async () => {
-    const supervisor = createTestSupervisor();
+  test('by default "home" is reported and enforced by refusing runners when no backend exists', async () => {
+    const supervisor = createTestSupervisor({ sandbox: noBackend });
     closers.push(() => supervisor.close());
     const warnings: string[] = [];
     const logger = { debug() {}, info() {}, warn: (m: string) => warnings.push(m), error() {} };
     const server = await serve(supervisor, { direct: false, socket: false, logger });
     closers.push(() => server.close());
-    expect(warnings.join(" ")).toMatch(/not enforced.*can read the daemon home/s);
+    expect(supervisor.sandbox.mode).toBe("home");
+    expect(warnings).toEqual([]);
+    expect((await supervisor.runners()).every((r) => !r.available)).toBe(true);
+  });
+
+  test('childIsolation "none" sets the supervisor\'s mode and warns that agents can read ~/.viewport', async () => {
+    const supervisor = createTestSupervisor();
+    closers.push(() => supervisor.close());
+    const warnings: string[] = [];
+    const logger = { debug() {}, info() {}, warn: (m: string) => warnings.push(m), error() {} };
+    const server = await serve(supervisor, { direct: false, socket: false, logger, childIsolation: "none" });
+    closers.push(() => server.close());
+    expect(supervisor.sandbox.mode).toBe("none");
+    expect(warnings.join(" ")).toMatch(/child_isolation: "none".*can read the daemon home/s);
   });
 });
 

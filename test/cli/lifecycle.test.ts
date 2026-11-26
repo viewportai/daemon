@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { EXIT } from "../../src/cli/exit.js";
 import { nodeIO } from "../../src/cli/io.js";
 import { createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
+import { sandboxFor } from "../../src/sandbox/index.js";
 import { createTestRelay, type TestRelay } from "../../src/testing/index.js";
 import { cleanup, cli, serving, tempHome, terminal, until } from "./helpers.js";
 
@@ -135,15 +136,19 @@ describe("up and down in process", () => {
     await fs.rm(path.join(dir, "writer.lock"));
   });
 
-  test("up reports a child that exits during startup, with its exit code", async () => {
-    const dir = await home();
-    const up = await cli(
-      ["up", "--home", dir, "--direct", "127.0.0.1:0", "--child-isolation", "home"],
-      terminal({}, ENTRY),
-    );
-    expect(up.code).toBe(EXIT.isolationUnavailable);
-    expect(up.err).toContain("exited during startup");
-  });
+  // `--child-isolation home` is the startup failure only where no sandbox backend exists.
+  test.runIf(!sandboxFor({ env: process.env }).available)(
+    "up reports a child that exits during startup, with its exit code",
+    async () => {
+      const dir = await home();
+      const up = await cli(
+        ["up", "--home", dir, "--direct", "127.0.0.1:0", "--child-isolation", "home"],
+        terminal({}, ENTRY),
+      );
+      expect(up.code).toBe(EXIT.isolationUnavailable);
+      expect(up.err).toContain("exited during startup");
+    },
+  );
 });
 
 describe("nodeIO", () => {

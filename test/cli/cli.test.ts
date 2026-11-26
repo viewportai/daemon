@@ -8,8 +8,12 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { EXIT } from "../../src/cli/exit.js";
 import { connect, createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
+import { sandboxFor } from "../../src/sandbox/index.js";
 import { NO_ISOLATION_WARNING } from "../../src/server/serve.js";
 import { cleanup, cli, type Ran, serving, tempHome, terminal, until } from "./helpers.js";
+
+/** Whether this machine has the W9 sandbox backend (sandbox-exec or a working bwrap). */
+const sandboxed = sandboxFor({ env: process.env }).available;
 
 let home: string;
 let daemon: Awaited<ReturnType<typeof serving>>;
@@ -65,7 +69,7 @@ describe("serve and status", () => {
     }
   });
 
-  test("status --json reports the daemon, its endpoints, isolation and the interim warning", async () => {
+  test("status --json reports the daemon, its endpoints and isolation (home by default, no warning)", async () => {
     const ran = await run(["status", "--json"]);
     expect(ran.code).toBe(0);
     expect(ran.json[0]).toMatchObject({
@@ -77,14 +81,14 @@ describe("serve and status", () => {
       socket: path.join(home, "daemon.sock"),
       direct_url: daemon.ready.direct_url,
       relay: null,
-      child_isolation: "none",
+      child_isolation: "home",
       local_approvals: false,
-      runners: expect.arrayContaining([{ name: "test-script", available: true }]),
-      warnings: [NO_ISOLATION_WARNING],
+      runners: expect.arrayContaining([expect.objectContaining({ name: "test-script", available: sandboxed })]),
     });
+    expect(ran.json[0]!.warnings).not.toContain(NO_ISOLATION_WARNING);
     const human = await run(["status"]);
-    expect(human.out).toMatch(/Isolation\s+none/);
-    expect(human.out).toContain(`Warning: ${NO_ISOLATION_WARNING}`);
+    expect(human.out).toMatch(/Isolation\s+home/);
+    expect(human.out).not.toContain(NO_ISOLATION_WARNING);
   });
 
   test("doctor adds checks", async () => {
@@ -248,7 +252,7 @@ describe("not running", () => {
     }
   });
 
-  test("--child-isolation home fails with exit 4 until the sandbox exists", async () => {
+  test.runIf(!sandboxed)("--child-isolation home fails with exit 4 without a sandbox backend", async () => {
     const other = await tempHome();
     try {
       const ran = await cli(["serve", "--home", other, "--direct", "127.0.0.1:0", "--child-isolation", "home"]);

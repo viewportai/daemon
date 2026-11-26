@@ -251,8 +251,8 @@ Built-ins:
   only look things up; `established(...)` commits (offer compare and set, peer store) once the viewer's first
   transport message decrypts, so a replayed message 1 changes nothing. No failed-attempt lockout.
 
-- Server (Nov 25), strictest reading where wire v1 is silent: `hello.child_isolation` reports `"none"` until W9
-  enforces a sandbox; a relay target in `pair.offer` is unreachable (offer fails) until `connectRelay` can prove the hub
+- Server (Nov 25), strictest reading where wire v1 is silent: `hello.child_isolation` reports the supervisor's
+  sandbox mode (W9, `"home"` by default; `"home"` without a backend is enforced by refusing every runner); a relay target in `pair.offer` is unreachable (offer fails) until `connectRelay` can prove the hub
   is admitted; `peers.revoke` of an unknown peer returns `{}` (retries are at-least-once); pairing a known key again
   replaces its record; a live event too large for one L3 message (only unsplit runner payloads such as huge
   `tool_call` args or messages) is skipped with a warning and `session.events` fails it with
@@ -446,8 +446,14 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   use by compare and set in `established`, durable used record) and peer store (`peers.json` 0600); L3 router with the
   3.2 role table, `local_approvals`, `local_pairing`; byte budgets and `more`, `approval.get` chunks, args truncation,
   `peer.leave`, `peers.revoke`, `session.updated`, `pair.offer` probes (3 s), `pair --confirm` hook (120 s)
-- [ ] Child isolation (W9): `sandbox-exec` / `bwrap` wrappers for every runner spawn (key-store read deny incl. browser
-  profiles, write allowlist, `--unshare-pid`, realpath), fail closed, `hello.child_isolation`
+- [x] Child isolation (W9, Nov 25): `src/sandbox`, `child_isolation: "home"` by default. `sandbox-exec` (macOS) and
+  `bwrap` (Linux, `--unshare-pid`) wrap every spawn: `command` over pipes and node-pty, `claude-code` through
+  `spawnClaudeCodeProcess`, custom runners through `io.sandbox`. Read and write deny on the daemon homes, Console,
+  viewer and browser profile roots (real paths; unix-socket connects denied on macOS); writes only to cwd, temp and
+  runner state (`~/.claude`, settings read-only); `denyRead`, `allowWrite` and `denyCredentials` in config. Fail
+  closed: probes report the one-command fix, including the Ubuntu 24.04 AppArmor userns case. Real-sandbox tests run
+  on macOS locally and on Linux in the `Sandbox` workflow, which fails when they skip. Env scrubbing matches secret
+  substrings. Gaps: macOS has no PID isolation (`KERN_PROCARGS2`), and Linux skips deny roots that do not exist yet
 - [x] Client: `parsePairLink`, `fingerprint` from `./client`, `pair()` / `connect()` over direct with explicit
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)

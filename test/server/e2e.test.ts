@@ -60,7 +60,7 @@ describe("pair, reconnect, stream, approve", () => {
     const paired = await pairNew(v, link, { onState: (s) => states.push(s) });
     expect(paired.role).toBe("controller");
     expect(paired.daemon).toEqual(server.daemon);
-    expect(paired.hello.child_isolation).toBe("none");
+    expect(paired.hello.child_isolation).toBe("home");
     expect(states).toEqual([{ status: "connecting" }, { status: "online", via: "direct" }]);
     const record = await v.store.get(server.daemon.id);
     expect(record).toMatchObject({
