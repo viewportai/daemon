@@ -5,6 +5,7 @@ import path from "node:path";
 import type { SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { DaemonError } from "../../errors.js";
 import { type RunnerStateFn, realpathLoose } from "../../sandbox/index.js";
+import { sendSignal } from "../../util/signal.js";
 import type { RunnerIO } from "../types.js";
 import { readClaudeToken } from "./auth.js";
 
@@ -29,7 +30,7 @@ export function claudeConfigDir(home: string, daemonHome: string | undefined): s
  * stored with `vpd claude-token` is injected as `CLAUDE_CODE_OAUTH_TOKEN`, or set `ANTHROPIC_API_KEY`, or use
  * `apiKeyHelper` in your settings.
  */
-export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome }) => {
+export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome, denied }) => {
   const source =
     env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)
       ? env.CLAUDE_CONFIG_DIR
@@ -40,7 +41,13 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome }) => {
     const dest = path.join(config, name);
     fs.rmSync(dest, { force: true }); // a symlink planted here is removed, never followed
     const from = path.join(source, name);
-    if (fs.existsSync(from) && fs.statSync(from).isFile()) writeFresh(dest, fs.readFileSync(from));
+    if (fs.existsSync(from) && fs.statSync(from).isFile()) {
+      // A source that links into a deny root (the daemon token, say) would hand it to Claude Code (review M-b).
+      const real = fs.realpathSync(from);
+      const hidden = denied.find((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
+      if (hidden) refuse(config, `${from} resolves into ${hidden}, which agents may not read`);
+      writeFresh(dest, fs.readFileSync(from));
+    }
     return dest;
   });
   // The stored token reaches this child only: it is a daemon secret, scrubbed from every other environment.
@@ -129,21 +136,35 @@ export function sandboxedClaudeSpawn(
       windowsHide: true,
     });
     // The SDK reads Claude Code's exit from the process itself; the relay's status file is only removed.
-    child.once("exit", () => wrapped.release?.());
+    if (child.pid !== undefined) wrapped.watch?.(child.pid);
+    // Whatever Claude Code left running in its sandbox ends with it (macOS sweep), then per-spawn state goes.
+    child.once("exit", () => {
+      void (wrapped.sweep?.() ?? Promise.resolve(0))
+        .catch(() => 0)
+        .finally(() => {
+          wrapped.release?.();
+          wrapped.dispose?.();
+        });
+    });
     child.once("error", () => wrapped.release?.());
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", onStderr);
-    const own = child.kill.bind(child);
     child.kill = (signal: NodeJS.Signals | number = "SIGTERM"): boolean => {
       if (posix && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
         try {
-          process.kill(-child.pid, signal);
+          sendSignal(-child.pid, signal as NodeJS.Signals);
           return true;
         } catch {
           // the group is gone or not ours: fall back to the process itself
         }
       }
-      return own(signal);
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false;
+      try {
+        sendSignal(child.pid, signal as NodeJS.Signals); // the process itself, still through the one signal path
+        return true;
+      } catch {
+        return false;
+      }
     };
     options.signal?.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
     return child;

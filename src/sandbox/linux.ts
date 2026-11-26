@@ -119,7 +119,7 @@ export function statusRoot(key: string, tmp: string = os.tmpdir()): string {
   }
   if (!ours(root)) return fs.mkdtempSync(path.join(tmp, `vpd-exit-${uid}-`));
   for (const name of fs.readdirSync(root)) {
-    if (STATUS_NAME.test(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    if (STATUS_NAME.test(name)) releaseStatus(path.join(root, name));
   }
   return root;
 }
@@ -129,9 +129,16 @@ export function statusFileIn(root: string): string {
   return path.join(root, `${crypto.randomBytes(16).toString("hex")}.json`);
 }
 
-/** Remove one status file (exact path), ignoring errors. */
+/**
+ * Remove one status file (exact path) with unlink(2) only, ignoring errors (review L-a). The status dir is writable
+ * by sandboxed commands: whatever one put at the path (a directory, a symlink) is never recursed into or followed.
+ */
 export function releaseStatus(statusFile: string): void {
-  fs.rmSync(statusFile, { recursive: true, force: true });
+  try {
+    fs.unlinkSync(statusFile);
+  } catch {
+    // gone, or a directory a child left: it stays
+  }
 }
 
 /**
@@ -140,7 +147,7 @@ export function releaseStatus(statusFile: string): void {
  * can misreport how it ended, exactly as it can choose its own exit code. The daemon never branches on it for
  * policy (see `#finish` in supervisor.ts). The read happens after the process ended, never follows a symlink
  * (directory or file), never blocks on a FIFO (O_NONBLOCK, plus a 500 ms bound), reads at most 1 KiB, accepts only
- * `{ code, signal }` of the right shapes, and removes the file.
+ * `{ code, signal }` of the right shapes, and unlinks the path (never recursing).
  */
 export async function readRelayStatus(statusFile: string, timeoutMs = 500): Promise<ExitLabel | undefined> {
   let timer: NodeJS.Timeout | undefined;

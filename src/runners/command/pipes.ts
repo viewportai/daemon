@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { DaemonError } from "../../errors.js";
+import { sendSignal } from "../../util/signal.js";
 import type { RunnerExit, RunnerIO, RunnerProcess } from "../types.js";
 import { OutputChunker } from "./output.js";
 import { signalProcessGroup, terminateGroup } from "./process-group.js";
@@ -25,12 +26,14 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
     detached: posix, // its own process group, so stop() reaches grandchildren
     windowsHide: true,
   });
+  if (child.pid !== undefined) wrapped.watch?.(child.pid);
   const stdout = new OutputChunker((piece) => io.emit({ type: "output", stream: "stdout", ...piece }));
   const stderr = new OutputChunker((piece) => io.emit({ type: "output", stream: "stderr", ...piece }));
   child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
   child.stdin.on("error", () => {}); // EPIPE after the child closed stdin
   let exited = false;
+  let stopping = false;
   const sent = new Set<string>(); // signals the daemon sent, for the sandbox's exit report
   const startedAt = Date.now();
   const done = new Promise<RunnerExit>((resolve, reject) => {
@@ -44,6 +47,13 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
         }),
       );
     });
+    // When the command exits on its own, whatever it left running in its sandbox goes too (review a3 M1), before
+    // the spawn's marker is dropped. Done on `exit`, not `close`: a leftover holding stdout open would delay `close`.
+    let cleanup: Promise<unknown> = Promise.resolve();
+    child.once("exit", () => {
+      if (stopping) return;
+      cleanup = (wrapped.sweep?.() ?? Promise.resolve(0)).catch(() => 0).finally(() => wrapped.dispose?.());
+    });
     // `close` fires after stdio drained, so every output event precedes `exit`.
     child.once("close", (code, signal) => {
       exited = true;
@@ -51,8 +61,10 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
       stderr.flush();
       // The label is advisory (a sandboxed command can misreport its end): it is only recorded, never acted on.
       const raw = { exitCode: code, signal };
-      if (!wrapped.resolveExit) resolve(raw);
-      else wrapped.resolveExit(raw, sent).then(resolve, () => resolve(raw));
+      void cleanup.then(() => {
+        if (!wrapped.resolveExit) resolve(raw);
+        else wrapped.resolveExit(raw, sent).then(resolve, () => resolve(raw));
+      });
     });
   });
   const live = () => {
@@ -71,15 +83,19 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
       const pid = live();
       sent.add("SIGINT");
       if (posix) signalProcessGroup(pid, "SIGINT");
-      else child.kill("SIGINT");
+      else sendSignal(pid, "SIGINT");
     },
     async stop(graceMs) {
       if (!exited && child.pid !== undefined) {
+        stopping = true;
         sent.add("SIGTERM").add("SIGKILL");
         // A bwrap session stopped right after it started may still be in its relay's startup: say SIGTERM twice.
         const resendTerm = wrapped.resolveExit !== undefined && Date.now() - startedAt < 1_000;
         if (posix) await terminateGroup(child.pid, graceMs, { resendTerm });
-        else child.kill();
+        else sendSignal(child.pid, "SIGTERM");
+        // What left the group (double fork, setsid) and is still in this spawn's sandbox dies too (macOS).
+        await wrapped.sweep?.().catch(() => 0);
+        wrapped.dispose?.();
       }
       await done.catch(() => {});
     },

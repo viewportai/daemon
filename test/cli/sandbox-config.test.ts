@@ -36,6 +36,7 @@ describe("daemon sandbox config (CLI)", () => {
       allowWrite: [path.resolve("/work", "cache")],
       allowUnixSockets: ["/run/me/ide.sock"],
       allowExec: [],
+      allowCwd: [],
       allowMachServices: [],
       denyCredentials: true,
     });
@@ -47,6 +48,7 @@ describe("daemon sandbox config (CLI)", () => {
       allowWrite: [],
       allowUnixSockets: [],
       allowExec: [],
+      allowCwd: [],
       allowMachServices: [],
       denyCredentials: false,
     });

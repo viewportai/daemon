@@ -61,12 +61,23 @@ const list = (paths: readonly string[], filter: string): string =>
 export const LAUNCH_DENIES = ["(deny lsopen)", "(deny appleevent-send)"] as const;
 
 /**
+ * Reaching other processes (review a3 M3 and lows): no task ports (debugger-style control of another process), and
+ * signals only to processes in this same sandbox (its own children; terminal job control is the kernel's, not a
+ * signal the child sends). Debugger attach with Developer Mode on is untested.
+ */
+export const PROCESS_DENIES = [
+  "(deny mach-priv-task-port)",
+  "(deny signal)",
+  "(allow signal (target same-sandbox))",
+] as const;
+
+/**
  * The profile: everything allowed, then no writes, then writes to the allow roots and `/dev` (null, tty, pty), then
  * no writes to protected trees, read-only files and the ancestors of every root, then the deny roots for reads,
  * writes and unix-socket connects. SBPL applies the last matching rule, so a deny inside an allow stays denied.
  */
 export function sbplProfile(rules: SbplRules): string {
-  const lines = ["(version 1)", "(allow default)", ...LAUNCH_DENIES, "(deny file-write*)"];
+  const lines = ["(version 1)", "(allow default)", ...LAUNCH_DENIES, ...PROCESS_DENIES, "(deny file-write*)"];
   const allow = [
     '(subpath "/dev")',
     ...rules.write.map((p) => `(subpath ${sbplString(p)})`),
@@ -107,4 +118,42 @@ export function sbplProfile(rules: SbplRules): string {
 /** `sandbox-exec -p <profile> -- command args...`. sandbox-exec execs the command, so the pid stays the same. */
 export function sandboxExecArgv(profile: string, command: string, args: readonly string[]): string[] {
   return ["-p", profile, "--", command, ...args];
+}
+
+/**
+ * Lists the processes whose sandbox denies reading `marker` (review M-a). Each macOS spawn denies reading its own
+ * marker file, so the kernel itself says which processes belong to that spawn: this holds after a double fork,
+ * setsid or reparenting to launchd, and the child cannot opt out. Uses libproc and libsandbox's `sandbox_check`
+ * through the Command Line Tools' python3 (ctypes). Prints one pid per line.
+ */
+export const SWEEP_SOURCE = `
+import ctypes, os, sys
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+check = lib.sandbox_check
+check.restype = ctypes.c_int
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+n = lib.proc_listallpids(None, 0)
+buf = (ctypes.c_int * (n + 256))()
+n = lib.proc_listallpids(buf, ctypes.sizeof(buf))
+marker = sys.argv[1].encode()
+# A sibling file the spawn's profile does NOT deny. Any other sandbox (app sandbox, browser helpers, system daemons)
+# that denies the marker also denies this file, so "marker denied AND control allowed" matches only the spawn.
+control = sys.argv[2].encode()
+me = os.getpid()
+def denied(pid, path):
+    return check(pid, b"file-read-data", 1 | 0x40000000, ctypes.c_char_p(path))
+# Sanity: this unsandboxed process must not match, or the check is not doing what we think.
+if denied(me, marker) != 0 or denied(me, control) != 0:
+    sys.exit(2)
+for pid in buf[:max(n, 0)]:
+    if pid > 1 and pid != me and denied(pid, marker) == 1 and denied(pid, control) == 0:
+        print(pid)
+`;
+
+/** A python3 that runs without a "install the command line tools" prompt, or undefined. */
+export function sweepPython(exists: (p: string) => boolean): string | undefined {
+  return [
+    "/Library/Developer/CommandLineTools/usr/bin/python3",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+  ].find(exists);
 }

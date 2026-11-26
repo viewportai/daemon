@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { sendSignal } from "../../util/signal.js";
 
 /**
  * POSIX process group cleanup, ported from owner-wip/2026 33b9919 (task-runner/process-group.ts). This is cleanup,
@@ -17,7 +18,7 @@ export interface GroupOptions {
   resendTerm?: boolean;
 }
 
-export function groupExists(pid: number, kill: GroupOptions["kill"] = process.kill): boolean {
+export function groupExists(pid: number, kill: GroupOptions["kill"] = sendSignal): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) throw new RangeError("invalid process group");
   try {
     kill!(-pid, 0);
@@ -41,7 +42,7 @@ function signalGroup(pid: number, signal: NodeJS.Signals, kill: NonNullable<Grou
 
 /** SIGTERM the group, wait `graceMs`, then SIGKILL. Resolves `true` once the group is gone. */
 export async function terminateGroup(pid: number, graceMs = 2_000, options: GroupOptions = {}): Promise<boolean> {
-  const kill = options.kill ?? process.kill;
+  const kill = options.kill ?? sendSignal;
   const sleep = options.sleep ?? delay;
   const now = options.now ?? Date.now;
   if (!groupExists(pid, kill)) return true;
@@ -63,10 +64,6 @@ export async function terminateGroup(pid: number, graceMs = 2_000, options: Grou
 }
 
 /** Send a signal to the whole group (interrupt). */
-export function signalProcessGroup(
-  pid: number,
-  signal: NodeJS.Signals,
-  kill: GroupOptions["kill"] = process.kill,
-): void {
+export function signalProcessGroup(pid: number, signal: NodeJS.Signals, kill: GroupOptions["kill"] = sendSignal): void {
   signalGroup(pid, signal, kill!);
 }

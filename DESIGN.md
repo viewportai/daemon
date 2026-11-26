@@ -454,8 +454,13 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   closed: probes report the one-command fix, including the Ubuntu 24.04 AppArmor userns case. Real-sandbox tests run
   on macOS locally and on Linux in the `Sandbox` workflow, which fails when they skip. Env scrubbing matches secret
   substrings. On Linux a deny root created after spawn stays hidden (shadowed parent), and a Node relay reports the
-  command's real exit and forwards stop and interrupt with no startup race (`test/sandbox/profile.test.ts`). Gap:
-  macOS has no PID isolation (`KERN_PROCARGS2`). Linux behaviour is verified only in CI (`Sandbox` workflow).
+  command's real exit and forwards stop and interrupt with no startup race (`test/sandbox/profile.test.ts`).
+  Re-review round (Nov 26): macOS exec, Mach lookups and unix sockets are deny-by-default with the allowlists in
+  `src/sandbox/allowlist.ts`, lsopen and Apple Events are denied, and stop sweeps the spawn's sandbox by
+  `sandbox_check` attribution (process-tree fallback). Linux hides socket locations and adds an IPC namespace. Runner
+  state is checked against symlink redirects. The sandbox reduces risk; a separate OS user is the boundary. Gaps:
+  macOS has no PID isolation (`KERN_PROCARGS2`); Linux abstract unix sockets stay reachable. Linux behaviour is
+  verified only in CI (`Sandbox` workflow). Pre-release: `VIEWPORT_LIVE_CLAUDE=1 make live-claude`.
 - [x] Client: `parsePairLink`, `fingerprint` from `./client`, `pair()` / `connect()` over direct with explicit
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)

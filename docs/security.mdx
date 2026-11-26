@@ -36,6 +36,12 @@ over pipes and in a terminal, and every Claude Code process the Agent SDK starts
 `spawnClaudeCodeProcess` hook). Custom runners get the same sandbox as `io.sandbox` and must spawn what
 `io.sandbox.wrap()` returns. `hello` reports `child_isolation: "home"`.
 
+**The sandbox reduces risk; it is not a security boundary for agents you do not trust.** It keeps a misbehaving or
+prompt-injected agent away from the daemon's keys, your persistence locations and the local servers that would run
+code for it, and every escape class found in review has a regression test. But it runs as your OS user, on a
+deprecated macOS facility and on Linux user namespaces, and it leaves the network open. The real boundary is a
+separate OS user for the daemon (or a VM or container). Use one for untrusted agents.
+
 ### What the sandbox enforces
 
 Children can neither read nor write:
@@ -48,26 +54,103 @@ Children can neither read nor write:
   locations. The list is `BROWSER_PROFILE_ROOTS` in `src/sandbox/paths.ts`;
 - anything you add with `sandbox.denyRead`.
 
-Children can write only to the session's `cwd`, the OS temp directory (`$TMPDIR` and `/tmp`), the runner's state and
+Children can write only to the session's `cwd`, the OS temp directory (`$TMPDIR`, `/tmp` and macOS's per-user temp
+dir), the runner's state and
 anything you add with `sandbox.allowWrite`. `/dev/null` and the terminal keep working. State paths come from the
 daemon's own environment, never from `session.start.env`.
 
-Whatever the cwd, children never write the places that run code later, outside the sandbox: shell startup files
-(`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile`, `.profile`, `~/.config/fish`), `~/.gitconfig` and
-`~/.config/git`, `~/.ssh`, `~/Library/LaunchAgents` and login items on macOS, `~/.config/systemd`,
-`~/.local/share/systemd`, `~/.config/autostart` and `environment.d` on Linux, `~/.claude` and `~/.claude.json`, and
-an installed daemon package and the Node.js install that runs it (`PERSISTENCE_PATHS` in `src/sandbox/paths.ts`).
-On Linux, bwrap also sets `no_new_privs`, so setuid helpers such as `crontab` cannot run.
+Some places that run code later, outside the sandbox, are write-protected whatever the cwd or `allowWrite` says:
+shell startup files (`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile`, `.profile`, `~/.config/fish`),
+`~/.gitconfig` and `~/.config/git`, `~/.ssh`, `~/Library/LaunchAgents` and login items on macOS,
+`~/.config/systemd`, `~/.local/share/systemd`, `~/.config/autostart` and `environment.d` on Linux, `~/.claude`,
+`~/.claude.json` and a custom `$CLAUDE_CONFIG_DIR`, `~/.local/bin` and `~/bin`, every directory on the daemon's PATH
+(except a project's own `node_modules/.bin`) with its prefix, toolchain shims, versions and env files
+(`TOOLCHAIN_PATHS`), and an installed daemon package with the Node.js install that runs it (`PERSISTENCE_PATHS` and
+`TOOLCHAIN_PATHS` in `src/sandbox/paths.ts`). That list cannot be complete: editors, language toolchains and
+package managers load code from many more places in your home. So the real rule is the write allowlist above, plus
+where a cwd may be. On Linux, bwrap also sets `no_new_privs`, so setuid helpers such as `crontab` cannot run.
 
-A session `cwd` is refused with `daemon.invalid_request` when it is `/`, your home directory (in either spelling, if
-`$HOME` is a symlink), inside a denied or protected root, or a parent of one. Run agents in a project directory. The
-same rule applies to `sandbox.allowWrite` entries: a bad one makes the sandbox unavailable, with the reason.
+A session `cwd` must be an ordinary project location. It is refused with `daemon.invalid_request` when it is `/`,
+your home directory (in either spelling, if `$HOME` is a symlink), inside any dot-directory of your home
+(`~/.config`, `~/.vscode`, `~/.cargo` and so on), inside `~/Library` or `~/Applications`, inside a toolchain or package-manager root
+(`CACHE_ROOTS` in `src/sandbox/allowlist.ts`, such as `~/go`, plus `CARGO_HOME`, `GOPATH`, `GOMODCACHE` and similar
+from the daemon's environment), inside a system location (`/usr`, `/opt`, `/Library`, `/var`, `/Users/Shared` and
+others, temp excepted), inside a denied or protected root, or a parent of one. To run agents somewhere refused on purpose, list
+it in `sandbox.allowCwd` (`--sandbox-allow-cwd`). Deny and protected roots stay refused even then. Runner state
+paths pass the same protected-root checks, so a state dir that resolves to your home is refused.
+
+**`allowWrite` is a tradeoff the owner makes, not a safe setting.** It is daemon config only: no request, viewer or
+session can set it. Each entry logs a warning at startup: code written here may run outside the sandbox later.
+Caches are code. Crate sources are compiled with their `build.rs`, Go modules and npm packages are imported by your
+builds, and Python site-packages run `.pth` files at every interpreter start. Anything an agent can write in a cache
+can run later, outside the sandbox, when you build. An entry at or above a toolchain root (`~/.cargo`, `~/.local`,
+`~/go`, `~/.gradle`, `~/Library/Python` and the rest of `CACHE_ROOTS`) is refused outright. An entry below one
+(`~/.cargo/registry`, say) is accepted with that warning, so share a cache only with agents you would let run code
+in your builds.
 
 Every parent of a denied or protected root is write-protected too, up to `/`, so a child cannot rename, unlink or
 replace a directory to move a root out from under its rule. macOS denies writes to each parent's exact path. On
 Linux, each parent inside a writable tree is bound onto itself, and a mount point cannot be renamed or removed. A
 root reached through a symlink (a symlinked daemon home) also has the link itself protected. A read-only entry
 protects both a symlink's own path and its target.
+
+### What each platform blocks
+
+macOS runs every child under a generated `sandbox-exec` profile. File reads stay allow-default with the deny roots
+above. Every other category that has led to an escape is deny-by-default with an allowlist:
+
+- **Writes**: only the cwd, temp and runner state by default, plus the owner's `sandbox.allowWrite` entries.
+- **Executables** run only from the system roots (`/bin`, `/sbin`, `/usr`, `/System`, the Xcode tools, Homebrew, the
+  Nix store), toolchain managers under your home (rustup, pyenv, nvm, the claude CLI's versions and others), the
+  daemon's PATH and its bin prefixes, the daemon's own Node and its `node_modules`, the cwd and temp, and
+  `sandbox.allowExec`. A program the child writes runs in the same sandbox, which is why the cwd and temp stay
+  allowed. This blocks starting other installed programs: apps outside `/System`, downloads, other checkouts.
+- **Mach services**: only nine exact names, each with its reason, such as directory lookups, FSEvents, TLS trust
+  evaluation and logging. System services act outside the sandbox: LaunchServices opens apps, cfprefsd writes
+  preferences that run code later, SecurityServer hands out keychain items. Add names with
+  `sandbox.allowMachServices`.
+- **Unix sockets**: only `mDNSResponder` (DNS), `$SSH_AUTH_SOCK` and `sandbox.allowUnixSockets`. A socket belongs to a
+  server outside the sandbox (tmux, Docker, editors) that would run code for the child.
+- **Launching**: `lsopen` and Apple Events to other apps are denied, so `open x.app`, Finder scripting and
+  `osascript` cannot start anything outside the sandbox. `launchctl submit` is refused.
+
+Linux runs every child under bwrap. The filesystem is read-only except the write roots, and the deny roots are
+hidden. The child gets new PID and IPC namespaces and `no_new_privs`, so setuid helpers such as `crontab` cannot
+run. bwrap cannot filter `connect(2)` by path, so the spawn hides socket locations instead: an empty tmpfs over
+`$XDG_RUNTIME_DIR` (the D-Bus session bus that `systemd-run --user` uses, editor IPC, Wayland), `/tmp/.X11-unix` and
+`/tmp/.ICE-unix` and Docker Desktop's `~/.docker/desktop` and `~/.docker/run`, and `/dev/null` over the system
+Docker and Podman sockets, over every socket under `~/.colima`, `~/.lima`, `~/.local/share/containers` and
+`~/.config/containers` and `~/.rd` (Colima, Lima, Podman machines, Rancher Desktop), over the LXD, Incus and
+libvirt sockets and the daemon's own `$DOCKER_HOST` socket, and over every socket up to two levels under the temp
+dirs (tmux, ssh-agent directories). A directory too large to search (over 2000 entries) is hidden whole and
+logged; inside a writable dir it cannot be hidden, and that is logged too. Allowlisted sockets are bound back. A Docker or Podman socket anywhere else (a
+custom `DOCKER_HOST` path, say) stays reachable on Linux unless you add its directory to `sandbox.denyRead`.
+
+Every allowlist lives in `src/sandbox/allowlist.ts`, one entry per line with the tool that needs it and why it is
+safe. Widen them through config (`sandbox.allowExec`, `sandbox.allowMachServices`, `sandbox.allowUnixSockets`, or
+`--sandbox-allow-exec`, `--sandbox-allow-mach` and `--sandbox-allow-socket`), not by editing that file.
+
+### Stop reaches what an agent detached
+
+`stop` signals the session's process group, then SIGKILLs it after the grace period. A process that leaves the group
+(a double fork with `setsid`) is handled per platform. `vpd status` and `vpd doctor` show which method is in use
+(`Stop sweep`), and `serve` logs it at startup.
+
+- Linux (`namespace`): bwrap is the daemon's direct child. Killing it kills the PID namespace's init, and the kernel
+  kills every process in the namespace.
+- macOS (`kernel`): each spawn's profile denies reading its own marker file. After the grace, `sandbox_check` lists
+  every process whose sandbox denies that marker, and each is SIGKILLed. The kernel does the attribution, so this
+  survives a double fork, `setsid` and adoption by launchd. A process counts only if it is denied this spawn's
+  marker and allowed its control file, runs as your uid, and is a known descendant or started after the spawn. A
+  sweep that would signal more than 64 processes, or anything older than the spawn, is refused and logged as an
+  error. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
+  processes: see the [postmortem](./postmortems/2026-11-26-sweep.mdx).
+- macOS without the Command Line Tools (`process-tree`, shown as "best effort" by `vpd status` and `vpd doctor`):
+  a weaker sweep. A poller remembers every descendant of the spawn by parent
+  ancestry, every 250 ms, with start times (process groups are not used: their ids get reused). At stop, and when the command exits on its own, those still
+  running are SIGKILLed. **Any fast double fork beats it**: a child that forks, `setsid`s and has its parent exit
+  within one poll is never seen. Treat this mode as cleanup, not containment, and install the tools
+  (`xcode-select --install`) to get the kernel sweep.
 
 ### Claude Code in the sandbox
 
@@ -77,6 +160,12 @@ agent cannot plant hooks, MCP servers, plugins or instructions that would run th
 yourself. At every spawn, your `settings.json` and `CLAUDE.md` are copied in read-only (a dotfiles symlink is copied
 as a file). Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
 sessions of one daemon.
+
+Before every spawn, each directory from `~/.viewport` down to that config dir must be a real directory owned by you,
+not a symlink, and the config dir must be 0700. Otherwise claude-code is unavailable, with the reason, because a
+symlinked state dir would make its target writable. Seeded files are recreated with `O_CREAT|O_EXCL|O_NOFOLLOW`,
+never written through a planted link. A source file whose real path lies in a deny root (a link to the daemon token,
+say) is refused, not copied.
 
 Your `claude` login does not carry over. Claude Code names its keychain entry after the config dir, and the daemon
 never copies OAuth credentials, because a copied refresh token would fork and could log your own `claude` out. Set
@@ -107,8 +196,12 @@ environment is passed through as is, since the daemon already loaded whatever it
 | Write allowlist | `deny file-write*` everywhere, then allow the roots and `/dev` | `/` bound read-only, then `--bind` for each root |
 | Parents of roots | write denied on each exact path | bound onto themselves (mount points cannot be renamed) |
 | Missing roots | path rules cover a root created later | daemon roots created 0700; others hidden by shadowing their parent |
-| Processes | not isolated (see below) | new PID namespace (`--unshare-pid`): the daemon is not in the child's `/proc` |
-| Lifetime | `sandbox-exec` execs the command (same pid) | `--die-with-parent`; a Node relay reports the command's real exit |
+| Executables | deny-by-default, allowlisted roots | anything readable (setuid disabled by `no_new_privs`) |
+| Mach services | deny-by-default, nine allowlisted names | not applicable |
+| Unix sockets | deny-by-default, allowlisted paths | known locations hidden; abstract sockets and later sockets reachable |
+| Launching apps | `lsopen` and `appleevent-send` denied | not applicable |
+| Processes | no PID namespace; signals only within its own sandbox, no task ports | new PID and IPC namespaces: the daemon is not in the child's `/proc` |
+| Lifetime | `sandbox-exec` execs the command (same pid); stop sweeps the spawn's sandbox | `--die-with-parent`; a Node relay reports the command's real exit |
 
 Every rule uses real paths, so `/tmp` is `/private/tmp` on macOS and a symlinked home resolves. A deny rule always
 wins over an allow rule, even when a deny root sits inside the temp directory.
@@ -154,11 +247,11 @@ because none can run at all.
 `serve()` logs a warning at startup (process warning code `VIEWPORT_NO_CHILD_ISOLATION`). Under `"none"`, agents can
 read the token and viewer keys.
 
-To widen the policy instead of dropping it, use `sandbox.allowWrite` (for example a package cache such as `~/.npm`,
-`~/Library/Caches` or `~/.cargo`), `sandbox.allowUnixSockets` (a unix socket or socket directory agents may
-connect to) and `sandbox.denyRead`. From the CLI these are `--sandbox-allow-write <path>`,
-`--sandbox-allow-socket <path>`, `--sandbox-deny-read <path>` (all repeatable) and `--sandbox-deny-credentials` on
-`serve` and `up`. Files given
+To widen the policy instead of dropping it, use `sandbox.allowWrite` (a tradeoff, see above: prefer a per-project
+cache inside the cwd, such as `CARGO_HOME=./.cargo-home` or npm's `--cache ./.npm-cache`), `sandbox.allowCwd`,
+`sandbox.allowUnixSockets` (a unix socket or socket directory agents may connect to) and `sandbox.denyRead`. From the
+CLI these are `--sandbox-allow-write <path>`, `--sandbox-allow-cwd <dir>`, `--sandbox-allow-socket <path>`,
+`--sandbox-deny-read <path>` (all repeatable) and `--sandbox-deny-credentials` on `serve` and `up`. Files given
 with `--relay-token-file` and `--relay-viewer-token-file` are denied automatically, wherever they live. None of
 these can remove a built-in deny root, and an allow root that would contain one is refused.
 
@@ -171,24 +264,45 @@ policy, agents **can read**:
   cannot save its key;
 - cloud and tool CLI credentials: `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker/config.json`,
   `~/.config/gh`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`, `~/.pypirc`;
-- keychains: the macOS login keychain and the Secret Service on Linux are reached through system services, not
-  files, so the sandbox does not gate them. Each item's own access control still applies: macOS asks before an app
-  outside an item's list reads it. Claude Code keeps its own login there.
+- on Linux, the Secret Service keyring when its D-Bus session bus is reachable. The bus socket in
+  `$XDG_RUNTIME_DIR` is hidden, but a bus on an abstract address is not. On macOS the login keychain is out of
+  reach: SecurityServer is not an allowed Mach service, so a sandboxed process cannot read keychain items at all
+  (which is also why your own `claude` login does not carry over).
 
 These stay readable on purpose. Agents push over git+ssh, open pull requests with `gh`, publish with npm and call
 cloud CLIs. Denying these files by default would break that work, and people would turn the sandbox off entirely,
 which also exposes the daemon's keys. If your agents do not need them, set `sandbox.denyCredentials: true` (the list
 is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_AUTH_SOCK`), without key files.
+The agent socket is allowlisted, so an agent can have `ssh-agent` sign for **any host**, not only the ones your
+projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forwarding for trusted work only.
 
 ### What W9 does not protect
 
-- **The network.** Children can reach any host, and anything they can read they can send.
-- **Your projects.** An agent can edit anything under its cwd, including code, git hooks and build scripts that you
-  run later outside the daemon.
+- **The network.** Children can reach any host, and anything they can read they can send. That includes **servers on
+  localhost**: a Jupyter server runs code for whoever has its token (often in its URL or a readable file), a
+  browser's remote debugging port (`--remote-debugging-port`) drives your logged-in browser, and Docker over TCP
+  (`tcp://localhost:2375`) is root in its VM. Unix sockets are filtered; TCP is not. Do not run such servers
+  unauthenticated while agents run.
+- **Your projects.** An agent can edit anything under its cwd, including code, git hooks, build scripts and the
+  repository's `.git/config`, all of which you run later outside the daemon. `.git/config` is the quiet one:
+  `core.fsmonitor` and `core.hooksPath` run a program on the next `git status`, including the one your shell prompt
+  runs when you `cd` into the project. Review `.git/config` (and `.git/hooks`) after an agent session in a repo
+  you care about.
 - **Temp and runner state.** Both are writable and shared. On macOS `/tmp` is shared with every process of your user.
   The daemon's Claude Code config dir is writable by its sessions, so one session can shape the next sandboxed
   one. It never reaches your own `claude`.
-- **Credentials listed above, and keychain items** whose access control allows the caller.
+- **Credentials listed above**, and on Linux a Secret Service reached over an abstract D-Bus address.
+- **Linux abstract unix sockets**, and sockets created after the spawn. bwrap cannot filter them without a network
+  namespace, which would also cut TCP. A server listening on an abstract address (some D-Bus and X11 setups) stays
+  reachable.
+- **macOS without the Command Line Tools**: the stop sweep is best effort, and a fast double fork beats it (see
+  above).
+- **Debuggers.** Task ports are denied (`mach-priv-task-port`), but attaching a debugger with Developer Mode on has
+  not been tested inside the profile.
+- **Docker and Podman on Linux** through a socket outside the hidden locations (a custom `DOCKER_HOST` path). A
+  `docker` command that fails inside a session with "Cannot connect to the Docker daemon" or "permission denied" on
+  the socket is the sandbox working; add the socket's directory to `sandbox.allowUnixSockets` only if agents should
+  control Docker, which is root-equivalent.
 - **Other processes on macOS.** There is no PID namespace. Measured on macOS 27: a child can read the **command
   line** of your other processes, including the daemon's, through `sysctl(KERN_PROCARGS2)`, but **not their
   environment**. `ps` is setuid and refused inside the profile. No profile rule blocks argv without breaking
@@ -197,7 +311,8 @@ is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_
   (`--relay-token-file`). If `$VIEWPORT_DAEMON_RELAY_TOKEN` is used, the daemon reads it once at startup and removes
   it from its environment before any child exists, but the process's original environment block cannot be erased.
   Token files given to the CLI are denied wherever they live; with the library API, add a token file outside the
-  home to `sandbox.denyRead`. A child can also signal your processes.
+  home to `sandbox.denyRead`. A child cannot signal processes outside its own sandbox (`(deny signal)` with
+  `same-sandbox` allowed).
 - **Substring scrubbing has limits.** A child environment variable is dropped when its value contains a daemon
   secret verbatim. A secret that is encoded (base64, URL-escaped), split across variables or reached through a file
   path is not recognized.
@@ -209,6 +324,18 @@ is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_
   off for daemon sessions; the daemon's sandbox replaces it.
 
 For agents you do not trust at all, run the daemon as a separate OS user, or in a VM or container.
+
+### Pre-release check with the real Claude Code
+
+The test suite covers the sandbox with real tools but never calls a model. Before a release, run the real Claude
+Code inside the sandbox once:
+
+    VIEWPORT_LIVE_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=<token from claude setup-token> make live-claude
+
+It starts a sandboxed claude-code session in a temp project and asks it to write and read back a file. It checks for
+an assistant reply, a tool call and the file. On macOS it then prints every sandbox denial the unified log recorded
+during the run, so a missing allowlist entry shows up before users hit it. The token goes only to the session's
+environment, is never stored or printed, and the check never runs in `make check` or CI.
 
 ## Reporting
 

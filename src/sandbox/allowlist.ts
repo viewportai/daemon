@@ -51,10 +51,13 @@ export function unixSocketAllowlist(
 
 /**
  * Linux: socket locations hidden from children (an empty tmpfs over a directory, `/dev/null` over a socket), since
- * bwrap cannot filter connect(2) by path. Sockets created after the spawn, and abstract sockets, stay reachable:
- * see docs/security.mdx.
+ * bwrap cannot filter connect(2) by path. Sockets created after the spawn, abstract sockets, and Docker or Podman
+ * sockets anywhere not listed here stay reachable: see docs/security.mdx.
  */
-export function linuxSocketHides(env: Env): { dirs: string[]; files: string[] } {
+export function linuxSocketHides(
+  env: Env,
+  homes: readonly string[] = [],
+): { dirs: string[]; files: string[]; scan: { root: string; depth: number }[] } {
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const runtime =
     env.XDG_RUNTIME_DIR && path.isAbsolute(env.XDG_RUNTIME_DIR)
@@ -67,14 +70,38 @@ export function linuxSocketHides(env: Env): { dirs: string[]; files: string[] } 
       ...(runtime ? [runtime] : []), // D-Bus session bus (systemd-run --user), editors' IPC, Wayland, PulseAudio
       "/tmp/.X11-unix", // X servers: a client can inject keystrokes into other windows
       "/tmp/.ICE-unix", // X session management
+      // Docker Desktop for Linux keeps its engine socket in the home (review a3 H2): root in the Desktop VM.
+      ...homes.flatMap((h) => [path.join(h, ".docker", "desktop"), path.join(h, ".docker", "run")]),
     ],
     files: [
       "/var/run/docker.sock", // Docker: `docker run -v /:/host` is root outside the sandbox
       "/run/docker.sock",
       "/run/podman/podman.sock",
       ...(uid !== undefined ? [`/run/user/${uid}/podman/podman.sock`] : []),
+      "/var/snap/lxd/common/lxd/unix.socket", // LXD: a container with the host's / mounted is root
+      "/var/lib/lxd/unix.socket",
+      "/var/lib/incus/unix.socket", // Incus, the LXD fork
+      "/run/libvirt/libvirt-sock", // libvirt: VMs and host devices
+      "/run/libvirt/libvirt-sock-ro",
+      ...dockerHostSocket(env), // the daemon's own $DOCKER_HOST, wherever it points
     ],
+    // Container VMs whose sockets sit in per-instance dirs: every socket found under these is hidden.
+    scan: homes.flatMap((h) => [
+      { root: path.join(h, ".colima"), depth: 3 }, // ~/.colima/<profile>/docker.sock
+      { root: path.join(h, ".rd"), depth: 2 }, // Rancher Desktop: ~/.rd/docker.sock
+      { root: path.join(h, ".lima"), depth: 3 }, // ~/.lima/<vm>/sock/docker.sock, ha.sock, ssh.sock
+      { root: path.join(h, ".local", "share", "containers"), depth: 5 }, // podman machine sockets
+      { root: path.join(h, ".config", "containers"), depth: 4 },
+    ]),
   };
+}
+
+/** The unix socket path in `$DOCKER_HOST` (`unix:///path`), if that is what it names. */
+export function dockerHostSocket(env: Env): string[] {
+  const host = env.DOCKER_HOST ?? "";
+  if (!host.startsWith("unix://")) return [];
+  const p = host.slice("unix://".length);
+  return path.isAbsolute(p) ? [path.resolve(p)] : [];
 }
 
 /** How deep the Linux spawn looks for socket files under each temp root (`/tmp/tmux-<uid>/default` is depth 2). */
@@ -191,3 +218,90 @@ export function execRootsFromPath(pathVar: string | undefined, homes: readonly s
   }
   return out;
 }
+
+export interface CacheRoot {
+  /** Relative to a home. */
+  root: string;
+  /** What lives there that runs later. */
+  reason: string;
+  /** Only on this platform. */
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Toolchain and package-manager roots (review a3 H1, final H2): never a session cwd, and an allowWrite at or above
+ * one is refused. Nothing in them is "safe": caches are code (sources compiled by build scripts, packages imported
+ * later, plugins loaded by tools), so writing any part of one is an owner tradeoff made with an explicit
+ * `sandbox.allowWrite` entry below the root, which logs a warning at startup.
+ */
+export const CACHE_ROOTS: readonly CacheRoot[] = [
+  { root: ".cargo", reason: "cargo config, bin and registry sources (build.rs runs at build time)" },
+  { root: ".rustup", reason: "rust toolchains" },
+  { root: ".local", reason: "~/.local/bin on PATH and Python user site-packages (.pth files run)" },
+  { root: "go", reason: "GOPATH: go/bin and the module cache" },
+  { root: ".npm", reason: "npm's cache and global packages" },
+  { root: ".pnpm-store", reason: "pnpm's store (packages imported later)" },
+  { root: "Library/pnpm", reason: "pnpm's global dir and store", platform: "darwin" },
+  { root: ".bun", reason: "bun and its global packages" },
+  { root: ".deno", reason: "deno and its module cache" },
+  { root: ".gradle", reason: "gradle.properties and init scripts run by every build" },
+  { root: ".m2", reason: "settings.xml and the artifact repository" },
+  { root: ".pyenv", reason: "pyenv pythons and shims" },
+  { root: ".rbenv", reason: "rbenv rubies and shims" },
+  { root: ".nvm", reason: "nvm node versions" },
+  { root: ".volta", reason: "volta tools and shims" },
+  { root: ".asdf", reason: "asdf installs and shims" },
+  { root: ".cache", reason: "tool caches, some holding executables (playwright, pre-commit)" },
+  { root: "Library/Caches", reason: "tool caches (macOS)", platform: "darwin" },
+  { root: "Library/Python", reason: "Python user site-packages on macOS (.pth files run)", platform: "darwin" },
+  {
+    root: "Library/Application Support/go",
+    reason: "the Go env file (GOFLAGS=-toolexec runs a program)",
+    platform: "darwin",
+  },
+  { root: ".config/go", reason: "the Go env file on Linux" },
+  { root: ".gem", reason: "Ruby gems and their executables" },
+  { root: ".bundle", reason: "bundler config and installed gems" },
+  { root: ".nuget", reason: "NuGet packages and MSBuild props imported by builds" },
+  { root: ".julia", reason: "Julia packages and startup.jl" },
+  { root: ".conda", reason: "conda environments" },
+  { root: ".cabal", reason: "cabal config and installed binaries" },
+  { root: ".ghcup", reason: "GHC toolchains and their bin dir" },
+  { root: ".opam", reason: "OCaml switches and binaries" },
+  { root: ".ivy2", reason: "Ivy artifact cache" },
+  { root: ".sbt", reason: "sbt plugins and global settings" },
+  { root: ".terraform.d", reason: "Terraform provider plugins" },
+];
+
+/** Toolchain homes the daemon's environment points elsewhere: treated like {@link CACHE_ROOTS}. */
+export function cacheRootsFromEnv(env: Readonly<Record<string, string | undefined>>): string[] {
+  return ["CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "PYENV_ROOT", "GEM_HOME", "BUNDLE_PATH"]
+    .flatMap((k) => (env[k] ?? "").split(path.delimiter))
+    .filter((p) => p && path.isAbsolute(p))
+    .map((p) => path.resolve(p));
+}
+
+/**
+ * System locations that are never a session cwd (the OS, installed apps and packages). The temp dirs inside them
+ * (`/private/tmp`, `/private/var/folders`, `/tmp`) stay usable.
+ */
+export const SYSTEM_CWD_ROOTS: readonly string[] = [
+  "/System",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/etc",
+  "/Library",
+  "/Applications",
+  "/opt",
+  "/private",
+  "/var",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/boot",
+  "/root",
+  "/snap",
+  "/nix",
+  "/Users/Shared", // macOS: writable by every user, and apps install helpers there
+];

@@ -180,6 +180,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
       ...options.sandbox,
       daemonHome: options.home,
       env: options.baseEnv ?? process.env,
+      ...(options.logger ? { logger: options.logger } : {}),
     };
     this.#clock = options.clock ?? systemClock;
     this.#ids = options.ids ?? ulidIds(this.#clock);

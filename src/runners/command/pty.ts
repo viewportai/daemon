@@ -80,16 +80,23 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     wrapped.release?.();
     throw error;
   }
+  wrapped.watch?.(handle.pid);
   const sent = new Set<string>(); // signals the daemon sent, for the sandbox's exit report
   const startedAt = Date.now();
   const chunker = new OutputChunker((piece) => io.emit({ type: "output", stream: "pty", ...piece }));
   let exited = false;
+  let stopping = false;
   handle.onData((data) => chunker.push(typeof data === "string" ? new TextEncoder().encode(data) : data));
   const done = new Promise<RunnerExit>((resolve) => {
     handle.onExit(({ exitCode, signal }) => {
       exited = true;
+      // Leftovers in the spawn's sandbox go when the command exits on its own (review a3 M1), then the marker.
+      const cleanup = stopping
+        ? Promise.resolve()
+        : (wrapped.sweep?.() ?? Promise.resolve(0)).catch(() => 0).finally(() => wrapped.dispose?.());
       // node-pty can report exit before the last read drains; let pending data callbacks run first.
-      setImmediate(() => {
+      setImmediate(async () => {
+        await cleanup;
         chunker.flush();
         const raw = signal ? { exitCode: null, signal: SIGNALS[signal] ?? `SIG${signal}` } : { exitCode, signal: null };
         // The label is advisory (a sandboxed command can misreport its end): it is only recorded, never acted on.
@@ -118,9 +125,12 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     },
     async stop(graceMs) {
       if (!exited) {
+        stopping = true;
         sent.add("SIGTERM").add("SIGKILL");
         const resendTerm = wrapped.resolveExit !== undefined && Date.now() - startedAt < 1_000;
         await terminateGroup(handle.pid, graceMs, { resendTerm });
+        await wrapped.sweep?.().catch(() => 0); // what left the group but not the sandbox (macOS)
+        wrapped.dispose?.();
       }
       await done;
     },

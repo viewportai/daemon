@@ -4,6 +4,7 @@ export default defineConfig({
   test: {
     include: ["test/**/*.test.ts"],
     globalSetup: ["test/global-setup.ts"],
+    setupFiles: ["test/signal-guard.ts"],
     testTimeout: 20_000,
     coverage: {
       provider: "v8",

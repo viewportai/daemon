@@ -355,6 +355,19 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     const [vPipe, dPipe] = memoryPipePair();
     const target = OfferStore.prototype as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     const original = target.redeem!;
+    // The rollback ends when unredeem's durable write resolves; the commit's finally (which frees the offer's
+    // single confirmation slot) runs in the microtasks right after. Wait for that, not for a fixed delay.
+    let rolledBack = false;
+    const originalUnredeem = target.unredeem!;
+    const unredeemSpy = vi.spyOn(target, "unredeem").mockImplementation(async function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      await originalUnredeem.apply(this, args);
+      setImmediate(() => {
+        rolledBack = true;
+      });
+    } as never);
     const spy = vi.spyOn(target, "redeem").mockImplementationOnce(async function (this: unknown, ...args: unknown[]) {
       const result = await original.apply(this, args);
       // Mid-redeem: another offer prunes waiters, then the viewer goes, so the commit rolls back.
@@ -373,10 +386,10 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
       void opened.channel.send(JSON.stringify({ type: "ping", id: "1" })).catch(() => {});
       const asked = await owner.until((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
       await owner.ok("pair.confirm", { offer_id: data.offer_id, peer_id: asked.peer_id, confirmed: true });
-      await waitFor(() => spy.mock.calls.length > 0 && vPipe.closed);
-      await new Promise((r) => setTimeout(r, 50));
+      await waitFor(() => spy.mock.calls.length > 0 && vPipe.closed && rolledBack, 10_000);
     } finally {
       spy.mockRestore();
+      unredeemSpy.mockRestore();
     }
     expect(server.peers()).toEqual([]);
     // The revived offer still asks: the next redeemer waits for a confirmation instead of being stored unasked.

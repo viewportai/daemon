@@ -12,8 +12,10 @@ import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/
 import type { Logger } from "../logger.js";
 import { connectRelay, type RelayLink, type RelayLinkState } from "../relay/connect.js";
 import { terminateGroup } from "../runners/command/process-group.js";
+import type { StopSweep } from "../sandbox/index.js";
 import { DAEMON_VERSION, type DaemonServer, NO_ISOLATION_WARNING, serve } from "../server/serve.js";
 import { createSupervisor } from "../supervisor.js";
+import { sendSignal } from "../util/signal.js";
 import { type CommandSpec, type FlagSpec, parseHostPort } from "./args.js";
 import { CliError, EXIT } from "./exit.js";
 import type { CliIO, HomePaths } from "./io.js";
@@ -96,6 +98,12 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     value: "<path>",
     description: "Also let agents connect to this unix socket or socket dir (repeatable; others are refused)",
   },
+  "sandbox-allow-cwd": {
+    type: "string",
+    multiple: true,
+    value: "<dir>",
+    description: "Also accept session cwds under this dir (home dot-dirs, ~/Library and system dirs are refused)",
+  },
   "sandbox-allow-exec": {
     type: "string",
     multiple: true,
@@ -136,6 +144,7 @@ export interface DaemonConfig {
     allowWrite: string[];
     allowUnixSockets: string[];
     allowExec: string[];
+    allowCwd: string[];
     allowMachServices: string[];
     denyCredentials: boolean;
   };
@@ -201,6 +210,9 @@ export function daemonConfig(ctx: Context): DaemonConfig {
       allowExec: ((ctx.flags["sandbox-allow-exec"] as string[] | undefined) ?? []).map((p) =>
         path.resolve(ctx.io.cwd, p),
       ),
+      allowCwd: ((ctx.flags["sandbox-allow-cwd"] as string[] | undefined) ?? []).map((p) =>
+        path.resolve(ctx.io.cwd, p),
+      ),
       allowMachServices: (ctx.flags["sandbox-allow-mach"] as string[] | undefined) ?? [],
       denyCredentials: bool(ctx, "sandbox-deny-credentials"),
     },
@@ -252,7 +264,14 @@ export interface DaemonState {
   log: string;
   /** When this process started (`processStartTime`), so `down` never signals a process that reused the pid. */
   process_start: string | null;
+  /** How stop reaches processes that left a session's group (`Sandbox.stopSweep`); absent from older daemons. */
+  stop_sweep?: StopSweep;
 }
+
+/** Said at startup and by status when stop can only find detached processes by ancestry (macOS). */
+export const WEAK_SWEEP_WARNING =
+  "Stop's kernel-attributed sweep is unavailable (no Command Line Tools python3 with sandbox_check; run " +
+  "xcode-select --install): processes an agent detaches are found by process ancestry only, best effort.";
 
 const FATAL_RELAY_CLOSE = new Set([4001, 4003, 4010]);
 
@@ -413,7 +432,10 @@ export const serveCommand: Command = {
       test_runners: withTestRunners,
       log: paths.log,
       process_start: processStart,
+      stop_sweep: supervisor.sandbox.stopSweep,
     };
+    if (state.stop_sweep === "process-tree" && config.childIsolation !== "none") logger.warn(WEAK_SWEEP_WARNING);
+    else logger.info("stop sweep", { stop_sweep: state.stop_sweep });
     let writes: Promise<unknown> = Promise.resolve();
     const saveState = () => {
       writes = writes
@@ -559,7 +581,7 @@ export const upCommand: Command = {
       if (Date.now() > deadline) {
         // Never leave a daemon behind that `up` reported as failed: stop its group (it runs detached).
         if (child.pid !== undefined && process.platform !== "win32") await terminateGroup(child.pid, 2_000);
-        else child.kill();
+        else if (child.pid !== undefined) sendSignal(child.pid, "SIGTERM");
         throw new CliError(
           `The daemon did not answer within ${timeoutS} s and was stopped; see ${paths.log}.`,
           EXIT.error,
@@ -575,7 +597,7 @@ export const upCommand: Command = {
 
 const alive = (pid: number): boolean => {
   try {
-    process.kill(pid, 0);
+    sendSignal(pid, 0);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
@@ -647,7 +669,7 @@ export const downCommand: Command = {
       );
     }
     await verifyDaemonPid(paths, pid, daemon.hello?.daemon.id);
-    process.kill(pid, "SIGTERM");
+    sendSignal(pid, "SIGTERM");
     const deadline = Date.now() + timeoutS * 1000;
     while (alive(pid)) {
       if (Date.now() > deadline) {
@@ -760,6 +782,7 @@ function statusCommandFor(doctor: boolean): Command {
       const sameDaemon = state?.daemon_id === hello.daemon.id ? state : undefined;
       const warnings: string[] = [];
       if (hello.child_isolation === "none") warnings.push(NO_ISOLATION_WARNING);
+      else if (sameDaemon?.stop_sweep === "process-tree") warnings.push(WEAK_SWEEP_WARNING);
       for (const r of hello.runners) if (!r.available && r.reason) warnings.push(`${r.name}: ${r.reason}`);
       if (sameDaemon?.test_runners || hello.runners.some((r) => r.name === TEST_RUNNER_NAME)) {
         warnings.push(TEST_RUNNERS_WARNING);
@@ -787,6 +810,7 @@ function statusCommandFor(doctor: boolean): Command {
         version: hello.daemon.version,
         protocol: hello.protocol,
         child_isolation: hello.child_isolation,
+        stop_sweep: sameDaemon?.stop_sweep ?? null,
         direct_url: sameDaemon?.direct_url ?? null,
         relay: sameDaemon?.relay ?? null,
         local_approvals: sameDaemon?.local_approvals ?? null,
@@ -811,6 +835,12 @@ function statusCommandFor(doctor: boolean): Command {
         ["Direct", status.direct_url ?? "off"],
         ["Relay", status.relay ? `${status.relay.url} (${status.relay.status})` : "off"],
         ["Isolation", status.child_isolation],
+        [
+          "Stop sweep",
+          status.stop_sweep === "process-tree"
+            ? "best effort (process tree only; a fast double fork escapes it)"
+            : (status.stop_sweep ?? "unknown"),
+        ],
         ["Approvals", status.local_approvals ? "paired controllers and the local token" : "paired controllers only"],
         ["Pairing", status.local_pairing === false ? "refused on the local socket" : "pair over the local socket"],
         ["Runners", status.runners.map((r) => (r.available ? r.name : `${r.name} (unavailable)`)).join(", ")],

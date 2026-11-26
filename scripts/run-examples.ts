@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sendSignal } from "../src/util/signal.js";
 import { describeLeftovers, findLeftovers, killLeftovers, runTempDir } from "./leftovers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,7 +35,7 @@ function run(name: string, tmp: string): Promise<{ code: number | null; output: 
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      if (child.pid) process.kill(-child.pid, "SIGKILL");
+      if (child.pid) sendSignal(-child.pid, "SIGKILL"); // the group this script created
     }, TIMEOUT_MS);
     child.on("close", (code) => {
       clearTimeout(timer);

@@ -211,13 +211,69 @@ export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", r
   ],
 };
 
+/**
+ * Toolchain locations that run code later (review a3 H1): shims, installed versions, global bin dirs and the env
+ * files shells source. Writing one plants a binary ahead of the real one on PATH, or a line in a sourced file.
+ * Relative to each home. Caches next to them (`~/.cargo/registry`, `~/.bun/install/cache`) stay allowable.
+ */
+export const TOOLCHAIN_PATHS: readonly string[] = [
+  ".cargo/bin",
+  ".cargo/env",
+  ".cargo/env.fish",
+  ".cargo/env.nu",
+  ".rustup",
+  ".pyenv",
+  ".rbenv",
+  ".nvm",
+  ".volta",
+  ".asdf",
+  ".local/share/mise",
+  ".local/share/claude",
+  ".local/share/uv/tools",
+  ".local/share/uv/python",
+  ".local/share/pnpm",
+  "Library/pnpm",
+  ".bun/bin",
+  ".deno/bin",
+  "go/bin",
+  ".sdkman",
+];
+
+/** Bin-prefix parents under a home that hold caches agents may be allowed to write: only TOOLCHAIN_PATHS inside. */
+const CACHE_PARENTS = [".cargo", ".bun", ".deno", "go", ".local"];
+
+/**
+ * The daemon's PATH, as protected trees: every absolute entry (not a project's own `node_modules/.bin`) and, for a
+ * `bin`/`sbin` entry, its prefix (Homebrew's Cellar, a node install's global packages), unless that prefix is `/`,
+ * a home or above one, or one of the cache-holding prefixes whose sensitive parts TOOLCHAIN_PATHS lists.
+ */
+export function pathProtect(pathVar: string | undefined, homes: readonly string[]): string[] {
+  const out: string[] = [];
+  const cacheParents = homes.flatMap((h) => CACHE_PARENTS.map((c) => path.join(path.resolve(h), c)));
+  for (const raw of (pathVar ?? "").split(":")) {
+    if (!raw || !path.isAbsolute(raw)) continue;
+    const dir = path.resolve(raw);
+    if (dir.split(path.sep).includes("node_modules")) continue;
+    out.push(dir);
+    const parent = path.dirname(dir);
+    const tooWide =
+      parent === path.dirname(parent) || homes.some((h) => h === parent || h.startsWith(`${parent}${path.sep}`));
+    if (["bin", "sbin"].includes(path.basename(dir)) && !tooWide && !cacheParents.includes(parent)) out.push(parent);
+  }
+  return out;
+}
+
 export function persistencePaths(platform: NodeJS.Platform, homes: readonly string[], env: Env): string[] {
   const relative = [
     ...PERSISTENCE_PATHS.common,
     ...(platform === "darwin" ? PERSISTENCE_PATHS.darwin : []),
     ...(platform === "linux" ? PERSISTENCE_PATHS.linux : []),
   ];
-  return homes.flatMap((home) => relative.map((r) => expandUnderHome(r, home, env)));
+  const out = homes.flatMap((home) => [...relative, ...TOOLCHAIN_PATHS].map((r) => expandUnderHome(r, home, env)));
+  out.push(...pathProtect(env.PATH, homes));
+  // A custom Claude Code config dir is Claude Code's own config, wherever it lives (review M-b).
+  if (env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)) out.push(path.resolve(env.CLAUDE_CONFIG_DIR));
+  return out;
 }
 
 /**

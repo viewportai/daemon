@@ -13,7 +13,13 @@ import {
 } from "../../src/runners/claude-code/index.js";
 import { startPipes } from "../../src/runners/command/pipes.js";
 import { terminateGroup } from "../../src/runners/command/process-group.js";
-import { BROWSER_PROFILE_ROOTS, CREDENTIAL_PATHS, sandboxFor, sbplString } from "../../src/sandbox/index.js";
+import {
+  BROWSER_PROFILE_ROOTS,
+  CREDENTIAL_PATHS,
+  SOCKET_SCAN_BUDGET,
+  sandboxFor,
+  sbplString,
+} from "../../src/sandbox/index.js";
 import {
   bwrapArgv,
   bwrapLauncher,
@@ -255,6 +261,88 @@ describe("sandboxFor", () => {
     expect(sandboxFor({ childIsolation: "none" }).checkCwd("/")).toBeUndefined();
   });
 
+  test("H1: toolchain dirs and the daemon's PATH are protected; caches beside them stay allowable", () => {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    for (const d of [".cargo/bin", ".cargo/registry", ".bun/bin", "proj", "tools/node/bin"]) {
+      fs.mkdirSync(path.join(home, d), { recursive: true });
+    }
+    const env = {
+      HOME: home,
+      PATH: [
+        path.join(home, ".bun/bin"),
+        path.join(home, "tools/node/bin"),
+        "/opt/homebrew/bin",
+        path.join(home, "proj/node_modules/.bin"),
+      ].join(":"),
+    };
+    const base = { platform: "darwin" as const, probe: ok, homes: [home], env, install: [] };
+    const sandbox = sandboxFor(base);
+    const refusedCwd = (cwd: string) =>
+      expect(() => sandbox.checkCwd(cwd), cwd).toThrow(expect.objectContaining({ code: "daemon.invalid_request" }));
+    refusedCwd(path.join(home, ".bun")); // contains the PATH dir ~/.bun/bin
+    refusedCwd(path.join(home, ".bun", "bin"));
+    refusedCwd(path.join(home, ".cargo")); // contains ~/.cargo/bin and ~/.cargo/env
+    refusedCwd(path.join(home, "tools", "node", "lib")); // inside a PATH bin dir's prefix (global packages)
+    refusedCwd("/opt/homebrew/Cellar");
+    expect(() => sandbox.checkCwd(path.join(home, "proj"))).not.toThrow(); // its node_modules/.bin is the project's
+    expect(sandboxFor({ ...base, allowWrite: [path.join(home, ".cargo")] }).available).toBe(false);
+    expect(sandboxFor({ ...base, allowWrite: [path.join(home, ".bun")] }).available).toBe(false);
+    expect(sandboxFor({ ...base, allowWrite: [path.join(home, ".cargo", "registry")] }).available).toBe(true);
+    const profile = sandbox.wrap({ command: "c", args: [], env: {}, cwd: path.join(home, "proj") }).args[1]!;
+    for (const p of [".cargo/env", ".cargo/bin", ".bun/bin", "tools/node"]) {
+      expect(profile, p).toContain(`(subpath ${JSON.stringify(fs.realpathSync(home) + "/" + p)})`);
+    }
+  });
+
+  test("final H2: a cwd must be an ordinary location; toolchain roots and their parents are never allowWrite", () => {
+    const home = path.join(tmp(), "home");
+    fs.mkdirSync(home, { recursive: true });
+    const warned: unknown[] = [];
+    const logger = { debug() {}, info() {}, warn: (m: string, f?: unknown) => void warned.push([m, f]), error() {} };
+    const base = { platform: "darwin" as const, probe: ok, homes: [home], env: { HOME: home }, install: [] };
+    const reason = (allowWrite: string) => sandboxFor({ ...base, allowWrite: [path.join(home, allowWrite)] }).reason;
+    // Roots and parents of toolchain roots are refused even as owner config.
+    for (const bad of [".cargo", ".local", "go", ".gradle", ".gem", "Library/Python", ".terraform.d", "Library"]) {
+      expect(reason(bad), bad).toMatch(/is refused/);
+    }
+    // Below a root, an allowWrite is the owner's tradeoff: accepted, and warned about at startup.
+    const traded = sandboxFor({ ...base, logger, allowWrite: [path.join(home, ".cargo", "registry")] });
+    expect(traded.available).toBe(true);
+    expect(warned).toEqual([
+      [
+        "sandbox.allowWrite: code written here may run outside the sandbox later",
+        { path: path.join(home, ".cargo", "registry") },
+      ],
+    ]);
+    // The reviewer's plant locations, as a session cwd: all refused without sandbox.allowCwd.
+    const sandbox = sandboxFor(base);
+    const plants = [
+      "Library/Python/3.12/lib/python/site-packages",
+      "Library/Application Support/go",
+      ".config/go",
+      ".cargo/registry/src",
+      ".config/nvim",
+      ".vscode/extensions",
+      ".gem",
+      ".julia",
+      ".terraform.d/plugins",
+      ".npm/_cacache",
+      "go/pkg/mod",
+    ];
+    for (const plant of plants) {
+      expect(() => sandbox.checkCwd(path.join(home, plant)), plant).toThrow(
+        expect.objectContaining({ code: "daemon.invalid_request" }),
+      );
+    }
+    expect(() => sandbox.checkCwd("/usr/local/src")).toThrow(/system location/);
+    expect(() => sandbox.checkCwd(path.join(home, "projects", "app"))).not.toThrow();
+    expect(() => sandbox.checkCwd(tmp())).not.toThrow(); // temp stays usable
+    const opened = sandboxFor({ ...base, allowCwd: [path.join(home, ".config", "nvim")] });
+    expect(() => opened.checkCwd(path.join(home, ".config", "nvim"))).not.toThrow();
+    expect(() => opened.checkCwd(path.join(home, ".vscode"))).toThrow(/sandbox\.allowCwd/);
+  });
+
   test("Linux: bwrap argv binds allow roots, pins ancestors, hides deny roots after them, new PID namespace", () => {
     // Outside temp and apart, so their binds are not folded into the temp bind or the cwd bind.
     const dir = tmp(process.cwd());
@@ -416,6 +504,99 @@ describe("sandboxFor", () => {
     }
   });
 
+  test("H2 (a3): Linux hides Docker Desktop, Colima, Lima and Podman machine sockets under the home", async () => {
+    const dir = tmp(process.cwd());
+    const home = tmp(process.cwd());
+    const cwd = path.join(dir, "proj");
+    fs.mkdirSync(cwd, { recursive: true });
+    const socks = [
+      path.join(home, ".docker", "desktop", "docker.sock"),
+      path.join(home, ".colima", "default", "docker.sock"),
+      path.join(home, ".lima", "vm", "sock", "docker.sock"),
+      path.join(home, ".local", "share", "containers", "podman", "m", "p.sock"), // short: macOS caps socket paths
+    ];
+    const servers: net.Server[] = [];
+    try {
+      for (const p of socks) {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const server = net.createServer().listen(p);
+        servers.push(server);
+        await new Promise((resolve) => server.once("listening", resolve));
+      }
+      const linux = sandboxFor({
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+        homes: [home],
+        env: { HOME: home },
+        install: [],
+      });
+      const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args.join(" ");
+      expect(argv).toContain(`--tmpfs ${fs.realpathSync(path.join(home, ".docker", "desktop"))}`);
+      for (const p of socks.slice(1)) expect(argv, p).toContain(`--ro-bind /dev/null ${fs.realpathSync(p)}`);
+    } finally {
+      for (const server of servers) await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  test("final medium: Linux hides Rancher Desktop, $DOCKER_HOST and dirs too large to search", async () => {
+    const dir = tmp(process.cwd());
+    const home = tmp(process.cwd());
+    const cwd = path.join(dir, "proj");
+    fs.mkdirSync(cwd, { recursive: true });
+    const rd = path.join(home, ".rd", "docker.sock");
+    const custom = path.join(dir, "dh.sock");
+    const big = path.join(home, ".colima", "big");
+    fs.mkdirSync(path.dirname(rd), { recursive: true });
+    fs.mkdirSync(big, { recursive: true });
+    for (let i = 0; i <= SOCKET_SCAN_BUDGET; i++) fs.writeFileSync(path.join(big, `f${i}`), "");
+    const servers: net.Server[] = [];
+    try {
+      for (const p of [rd, custom]) {
+        const server = net.createServer().listen(p);
+        servers.push(server);
+        await new Promise((resolve) => server.once("listening", resolve));
+      }
+      const warned: string[] = [];
+      const linux = sandboxFor({
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+        homes: [home],
+        env: { HOME: home, DOCKER_HOST: `unix://${custom}` },
+        install: [],
+        logger: { debug() {}, info() {}, warn: (m: string) => void warned.push(m), error() {} },
+      });
+      const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args.join(" ");
+      expect(argv).toContain(`--ro-bind /dev/null ${fs.realpathSync(rd)}`);
+      expect(argv).toContain(`--ro-bind /dev/null ${fs.realpathSync(custom)}`);
+      expect(argv).toContain(`--tmpfs ${fs.realpathSync(big)}`);
+      expect(warned).toContain("sandbox: hiding a directory too large to search for sockets");
+    } finally {
+      for (const server of servers) await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  test("final batch: ~/Applications and /Users/Shared are no cwd; an over-budget dir under temp is hidden", () => {
+    const home = path.join(tmp(), "home");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    const mac = sandboxFor({ platform: "darwin", probe: ok, homes: [home], env: { HOME: home }, install: [] });
+    expect(() => mac.checkCwd(path.join(home, "Applications", "Tool"))).toThrow(/~\/Applications/);
+    expect(() => mac.checkCwd("/Users/Shared/x")).toThrow(/\/Users\/Shared/);
+    const big = tmp(); // directly under the temp root: searchable, but too large
+    for (let i = 0; i <= SOCKET_SCAN_BUDGET; i++) fs.writeFileSync(path.join(big, `f${i}`), "");
+    const linux = sandboxFor({
+      platform: "linux",
+      probe: () => ({ ok: true, bwrap: "/b" }),
+      node: "/n",
+      homes: [home],
+      env: { HOME: home },
+      install: [],
+    });
+    const argv = linux.wrap({ command: "c", args: [], env: {}, cwd: path.join(home, "proj") }).args.join(" ");
+    expect(argv).toContain(`--tmpfs ${fs.realpathSync(big)}`);
+  });
+
   test("bwrapArgv order is fixed", () => {
     expect(
       bwrapArgv(
@@ -552,6 +733,27 @@ describe("helpers", () => {
       fs.writeFileSync(released, "{}");
       releaseStatus(released);
       expect(fs.existsSync(released)).toBe(false);
+    });
+
+    test("L-a: a status path a child replaced with a directory or symlink is only unlinked, never recursed", async () => {
+      const root = statusRoot(`la${process.pid}`, tmp());
+      const asDir = statusFileIn(root);
+      fs.mkdirSync(asDir);
+      fs.writeFileSync(path.join(asDir, "inside"), "x");
+      expect(await readRelayStatus(asDir, 300)).toBeUndefined();
+      releaseStatus(asDir);
+      expect(fs.existsSync(path.join(asDir, "inside"))).toBe(true); // never recursed into
+      const target = path.join(tmp(), "target");
+      fs.writeFileSync(target, "keep");
+      const asLink = statusFileIn(root);
+      fs.symlinkSync(target, asLink);
+      expect(await readRelayStatus(asLink, 300)).toBeUndefined();
+      expect(fs.existsSync(asLink)).toBe(false); // the link itself goes
+      expect(fs.readFileSync(target, "utf8")).toBe("keep");
+      // A restart's sweep leaves a directory with our name alone, too.
+      fs.writeFileSync(path.join(asDir, "inside2"), "y");
+      statusRoot(`la${process.pid}`, path.dirname(root));
+      expect(fs.existsSync(path.join(asDir, "inside2"))).toBe(true);
     });
 
     test("without a report, 128+N is the signal the daemon sent, never one it did not", () => {
@@ -765,7 +967,7 @@ describe("runner state", () => {
     fs.mkdirSync(path.join(home, ".claude"));
     fs.writeFileSync(path.join(home, "dotfiles", "settings.json"), '{"model":"x"}');
     fs.symlinkSync(path.join(home, "dotfiles", "settings.json"), path.join(home, ".claude", "settings.json"));
-    const state = claudeCodeState({ home, env: {}, platform: "darwin", daemonHome: "/d1" });
+    const state = claudeCodeState({ home, env: {}, platform: "darwin", daemonHome: "/d1", denied: [] });
     const config = claudeConfigDir(home, "/d1");
     expect(config).toMatch(new RegExp(`^${home}/\\.viewport/state/[0-9a-f]{12}/claude-code$`));
     expect(claudeConfigDir(home, "/d2")).not.toBe(config);
@@ -784,7 +986,13 @@ describe("runner state", () => {
     fs.writeFileSync(path.join(home, "cfg-settings"), "{}");
     fs.mkdirSync(path.join(home, "cfg"));
     fs.renameSync(path.join(home, "cfg-settings"), path.join(home, "cfg", "settings.json"));
-    claudeCodeState({ home, env: { CLAUDE_CONFIG_DIR: path.join(home, "cfg") }, platform: "linux", daemonHome: "/d1" });
+    claudeCodeState({
+      home,
+      env: { CLAUDE_CONFIG_DIR: path.join(home, "cfg") },
+      platform: "linux",
+      daemonHome: "/d1",
+      denied: [],
+    });
     expect(fs.readFileSync(seeded, "utf8")).toBe("{}"); // re-seeded from $CLAUDE_CONFIG_DIR, overwriting 0444
   });
 
@@ -801,7 +1009,13 @@ describe("runner state", () => {
         return {};
       },
     });
-    expect(seen).toEqual({ home: "/H", env: { HOME: "/H" }, platform: "darwin", daemonHome: undefined });
+    expect(seen).toEqual({
+      home: "/H",
+      env: { HOME: "/H" },
+      platform: "darwin",
+      daemonHome: undefined,
+      denied: sandbox.denied,
+    });
   });
 
   test("H1: a read-only entry protects both a symlink's own path and its target", () => {

@@ -1,6 +1,6 @@
 # One task interface (FOUNDATIONS 10.2). `make check` runs everything in order.
 PNPM := corepack pnpm
-.PHONY: setup fix lint types schemas test build examples docs check
+.PHONY: setup fix lint types schemas test build examples docs check live-claude
 
 setup:
 	$(PNPM) install
@@ -37,3 +37,8 @@ docs:
 	$(PNPM) exec tsx scripts/check-docs.ts
 
 check: lint types test build examples docs
+
+# Opt-in pre-release check, never part of check or CI: the real Claude Code inside the sandbox.
+# VIEWPORT_LIVE_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... make live-claude
+live-claude:
+	$(PNPM) exec tsx scripts/live-claude.ts
