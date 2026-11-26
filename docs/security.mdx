@@ -97,7 +97,8 @@ User-level MCP servers in `~/.claude.json` do not carry over either. Put the ser
 `.mcp.json`, at the root of the session's cwd, where Claude Code reads project-scoped servers.
 
 `session.start.env` applies inside the sandbox only. The launcher is a fixed system binary, and `LD_*` and `DYLD_*`
-are refused before anything starts.
+are refused before anything starts: on the wire, in `supervisor.start()` and in `EnvPolicy.set`. The daemon's own
+environment is passed through as is, since the daemon already loaded whatever it names.
 
 | | macOS | Linux |
 | --- | --- | --- |
@@ -151,7 +152,10 @@ because none can run at all.
 read the token and viewer keys.
 
 To widen the policy instead of dropping it, use `sandbox.allowWrite` (for example a package cache such as `~/.npm`,
-`~/Library/Caches` or `~/.cargo`) and `sandbox.denyRead`. Neither can remove a built-in deny root.
+`~/Library/Caches` or `~/.cargo`) and `sandbox.denyRead`. From the CLI these are `--sandbox-allow-write <path>`,
+`--sandbox-deny-read <path>` (both repeatable) and `--sandbox-deny-credentials` on `serve` and `up`. Files given
+with `--relay-token-file` and `--relay-viewer-token-file` are denied automatically, wherever they live. None of
+these can remove a built-in deny root, and an allow root that would contain one is refused.
 
 ### Credentials outside Viewport
 
@@ -187,8 +191,8 @@ is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_
   token lives in `<home>/token`, which the sandbox denies. Keep relay tokens in a file inside the daemon home
   (`--relay-token-file`). If `$VIEWPORT_DAEMON_RELAY_TOKEN` is used, the daemon reads it once at startup and removes
   it from its environment before any child exists, but the process's original environment block cannot be erased.
-  A token file outside the home is readable unless you add it to `sandbox.denyRead`. A child can also signal your
-  processes.
+  Token files given to the CLI are denied wherever they live; with the library API, add a token file outside the
+  home to `sandbox.denyRead`. A child can also signal your processes.
 - **Substring scrubbing has limits.** A child environment variable is dropped when its value contains a daemon
   secret verbatim. A secret that is encoded (base64, URL-escaped), split across variables or reached through a file
   path is not recognized.

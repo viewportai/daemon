@@ -4,7 +4,6 @@ import type { Logger } from "./logger.js";
 import { isTerminalStatus, type Status } from "./protocol/common.js";
 import { type SessionEvent, SessionEventInit } from "./protocol/events.js";
 import type { SessionInfo } from "./protocol/info.js";
-import { canonicalize } from "./protocol/jcs.js";
 import { OUTPUT_DATA_BUDGET, OutputChunker } from "./runners/command/output.js";
 import type { EventPage, EventQuery, Store } from "./store/types.js";
 import { jsonStringBytes } from "./util/json-size.js";
@@ -22,6 +21,11 @@ export class SessionCore {
   #queue: SessionEvent[] = [];
   #recordDirty = false;
   #flushing: Promise<void> | undefined;
+  /**
+   * Seqs of events whose append failed (the store cut back any partial write). The next append first writes an error
+   * placeholder for each, so the log never has a gap and a restart never drops what comes after (round 4).
+   */
+  #lost: { from: number; to: number } | undefined;
   readonly #listeners = new Set<EventListener>();
   readonly #ended: Deferred<SessionInfo> = deferred();
   /** Persisted snapshot handed to readers. */
@@ -182,14 +186,33 @@ export class SessionCore {
     const writeRecord = this.#recordDirty;
     this.#recordDirty = false;
     const snapshot = structuredClone({ ...this.#info, last_seq: batch.at(-1)?.seq ?? this.#persisted.last_seq });
+    let written = batch;
+    if (batch.length > 0) {
+      const placeholders = this.#lost ? lostPlaceholders(this.#lost, batch[0]!.at) : [];
+      try {
+        await this.deps.store.appendEvents(this.id, [...placeholders, ...batch]);
+        this.#lost = undefined;
+        written = [...placeholders, ...batch];
+      } catch (error) {
+        // Nothing of this attempt is in the log. Its seqs are not reused: they become placeholders next time.
+        this.deps.logger.error("event append failed; its events are lost", {
+          session_id: this.id,
+          from: batch[0]!.seq,
+          to: batch.at(-1)!.seq,
+          error: String(error),
+        });
+        this.#lost = { from: this.#lost?.from ?? batch[0]!.seq, to: batch.at(-1)!.seq };
+        written = [];
+      }
+    }
     try {
-      if (batch.length > 0) await this.deps.store.appendEvents(this.id, batch);
       if (writeRecord) await this.deps.store.updateSession(snapshot);
     } catch (error) {
       this.deps.logger.error("store write failed", { session_id: this.id, error: String(error) });
     }
     if (writeRecord || batch.length > 0) this.#persisted = snapshot;
-    for (const event of batch) {
+    // Listeners hear only what the store has (wire 3.5): a lost event is heard as its placeholder, once written.
+    for (const event of written) {
       for (const listener of this.#listeners) {
         try {
           listener(event);
@@ -205,6 +228,24 @@ export class SessionCore {
   }
 }
 
+/** Error events standing in for the seqs of a failed append, so the log stays gap-free. */
+function lostPlaceholders(lost: { from: number; to: number }, at: string): SessionEvent[] {
+  const out: SessionEvent[] = [];
+  for (let seq = lost.from; seq <= lost.to; seq++) {
+    out.push({
+      type: "error",
+      error: {
+        code: "daemon.store_corrupt",
+        message: "The daemon could not write this event to its log (the write failed); it is lost.",
+        details: { lost_seq: seq },
+      },
+      seq,
+      at,
+    });
+  }
+  return out;
+}
+
 /** One stored event encodes to at most this much JSON (round 3 M2). A bigger one is stored as an error event. */
 export const MAX_STORED_EVENT_BYTES = 8 * 1024 * 1024;
 /**
@@ -216,6 +257,11 @@ export const MAX_EVENT_VALUES = 50_000;
 export const MAX_EVENT_DEPTH = 64;
 
 type BoundLimit = "bytes" | "values" | "depth";
+/** What `boundEvent` did: values its walk visited (at most the limit per field) and bytes it digested. */
+export interface BoundWork {
+  values: number;
+  digestBytes: number;
+}
 const LIMIT_TEXT: Record<BoundLimit, string> = {
   bytes: "8 MiB size limit",
   values: `limit of ${MAX_EVENT_VALUES} values`,
@@ -242,11 +288,16 @@ class FieldOverCap {}
  */
 export function boundEvent(
   init: unknown,
-): { ok: true; value: unknown; collapsed: string[] } | { ok: false; limit: BoundLimit } {
-  if (typeof init !== "object" || init === null || Array.isArray(init)) return { ok: true, value: init, collapsed: [] };
+): { ok: true; value: unknown; collapsed: string[]; work: BoundWork } | { ok: false; limit: BoundLimit } {
+  if (typeof init !== "object" || init === null || Array.isArray(init)) {
+    return { ok: true, value: init, collapsed: [], work: { values: 0, digestBytes: 0 } };
+  }
   const { truncated: _flag, truncated_digests: _digests, ...rest } = init as Record<string, unknown>;
   let bytes = 0;
   let values = 0;
+  /** Work done, for tests that count it instead of timing it: values visited by the walk, bytes digested. */
+  let walked = 0;
+  let digestBytes = 0;
   const walk = (value: unknown, depth: number): unknown => {
     switch (typeof value) {
       case "string": {
@@ -271,6 +322,7 @@ export function boundEvent(
         if (Array.isArray(value)) {
           let copy: unknown[] | undefined;
           for (let i = 0; i < value.length; i++) {
+            walked++;
             if (++values > MAX_EVENT_VALUES) throw new FieldOverCap();
             bytes += 1;
             const item = value[i];
@@ -285,6 +337,7 @@ export function boundEvent(
         const record = value as Record<string, unknown>;
         let copy: Record<string, unknown> | undefined;
         for (const key of Object.keys(record)) {
+          walked++;
           if (++values > MAX_EVENT_VALUES) throw new FieldOverCap();
           const item = record[key];
           const name = walk(key, depth) as string;
@@ -315,6 +368,7 @@ export function boundEvent(
     const digests: Record<string, string> = {};
     const collapsed: string[] = [];
     for (const key of Object.keys(rest)) {
+      walked++;
       if (++values > MAX_EVENT_VALUES) return { ok: false, limit: "values" };
       const name = walk(key, 0) as string;
       bytes += 2;
@@ -325,19 +379,19 @@ export function boundEvent(
       } catch (error) {
         if (!(error instanceof FieldOverCap)) throw error;
         ({ values, bytes } = before);
-        const encoded = encodedDigest(item);
-        if (!encoded) return { ok: false, limit: "depth" };
-        bytes += encoded.bytes;
-        if (bytes > MAX_STORED_EVENT_BYTES) return { ok: false, limit: "bytes" };
+        const encoded = encodedDigest(item, MAX_STORED_EVENT_BYTES - bytes);
+        if (typeof encoded === "string") return { ok: false, limit: encoded };
+        digestBytes += encoded.bytes;
         root[name] = Array.isArray(item) ? [] : {};
-        bytes += 2 - encoded.bytes; // what is stored is the empty container
+        bytes += 2; // what is stored is the empty container
         collapsed.push(name);
         if (DIGEST_KEY.test(name)) digests[name] = encoded.digest;
       }
     }
-    if (collapsed.length === 0) return { ok: true, value: root, collapsed };
+    const work = { values: walked, digestBytes };
+    if (collapsed.length === 0) return { ok: true, value: root, collapsed, work };
     const digested = Object.keys(digests).length > 0 ? { truncated_digests: digests } : {};
-    return { ok: true, value: { ...root, truncated: true, ...digested }, collapsed };
+    return { ok: true, value: { ...root, truncated: true, ...digested }, collapsed, work };
   } catch (error) {
     if (error instanceof OverLimit) return { ok: false, limit: error.limit };
     throw error;
@@ -350,25 +404,101 @@ type OutputInit = Extract<SessionEventInit, { type: "output" }>;
 const DIGEST_KEY = /^[a-z_]+$/;
 
 /**
- * `fieldDigest` (sha256 over the JCS, JSON when JCS refuses the value) with the encoding's size, so the 8 MiB cap
- * still holds for a collapsed container. Undefined when it cannot be encoded at all (too deep, a cycle).
+ * `fieldDigest` (sha256 over the JCS, or over the JSON when JCS refuses the value) of a container being collapsed,
+ * streamed into the hash: it stops as soon as the encoding passes `cap` bytes ("bytes"), so an oversized container is
+ * never serialized whole. Deeper than the event depth limit (a cycle included) is "depth".
  */
-function encodedDigest(value: unknown): { digest: string; bytes: number } | undefined {
-  let text: string;
-  try {
-    text = canonicalize(value);
-  } catch (error) {
-    if (error instanceof RangeError) return undefined;
+function encodedDigest(value: unknown, cap: number): { digest: string; bytes: number } | BoundLimit {
+  for (const canonical of [true, false]) {
+    const hash = createHash("sha256");
+    let bytes = 0;
+    // Pieces are batched into chunks of about 64 KiB: sized and hashed per chunk, the cap checked at each flush.
+    let chunk: string[] = [];
+    let chunkLength = 0;
+    const flush = () => {
+      const text = chunk.join("");
+      chunk = [];
+      chunkLength = 0;
+      bytes += Buffer.byteLength(text, "utf8");
+      if (bytes > cap) throw new OverLimit("bytes");
+      hash.update(text, "utf8");
+    };
+    const out = (text: string) => {
+      chunk.push(text);
+      chunkLength += text.length;
+      if (chunkLength >= 64 * 1024) flush();
+    };
     try {
-      text = JSON.stringify(value) ?? "null";
-    } catch {
-      return undefined;
+      streamJson(value, canonical, out, 1);
+      flush();
+      return { digest: `sha256:${hash.digest("hex")}`, bytes };
+    } catch (error) {
+      if (error instanceof OverLimit) return error.limit;
+      if (!(error instanceof NotCanonical)) return "depth"; // bigint or other unencodable values: refused
     }
   }
-  return {
-    digest: `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`,
-    bytes: Buffer.byteLength(text, "utf8"),
-  };
+  return "depth";
+}
+
+/** JCS refuses this value (lone surrogate, non-finite number, an object that is not plain): digest its JSON. */
+class NotCanonical {}
+
+/**
+ * Write `value` as JCS (RFC 8785: keys sorted by UTF-16 code units, as `canonicalize`) or, with `canonical` false,
+ * as `JSON.stringify` would, piece by piece.
+ */
+function streamJson(value: unknown, canonical: boolean, out: (text: string) => void, depth: number): void {
+  if (depth > MAX_EVENT_DEPTH) throw new OverLimit("depth");
+  if (value === null || typeof value === "boolean") {
+    out(JSON.stringify(value));
+    return;
+  }
+  if (typeof value === "string") {
+    if (canonical && /\p{Cs}/u.test(value)) throw new NotCanonical();
+    out(JSON.stringify(value));
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      if (canonical) throw new NotCanonical();
+      out("null");
+      return;
+    }
+    out(JSON.stringify(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    out("[");
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out(",");
+      const item = value[i];
+      const skip = item === undefined || (!canonical && (typeof item === "function" || typeof item === "symbol"));
+      streamJson(skip ? null : item, canonical, out, depth + 1);
+    }
+    out("]");
+    return;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      if (canonical) throw new NotCanonical();
+      out(JSON.stringify(value) ?? "null"); // toJSON and friends, as JSON.stringify does
+      return;
+    }
+    let entries = Object.entries(value as Record<string, unknown>).filter(
+      ([, v]) => v !== undefined && (canonical || (typeof v !== "function" && typeof v !== "symbol")),
+    );
+    if (canonical) entries = entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    out("{");
+    entries.forEach(([key, item], i) => {
+      out(`${i > 0 ? "," : ""}${JSON.stringify(key)}:`);
+      streamJson(item, canonical, out, depth + 1);
+    });
+    out("}");
+    return;
+  }
+  if (canonical) throw new NotCanonical();
+  throw new TypeError(`cannot encode ${typeof value}`);
 }
 
 /**

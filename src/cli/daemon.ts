@@ -74,7 +74,23 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
   "child-isolation": {
     type: "string",
     value: "<home|none>",
-    description: "Require child isolation (home fails with exit 4 until the sandbox ships)",
+    description: "Child sandbox: home (default; without a sandbox backend, home given here fails with exit 4) or none",
+  },
+  "sandbox-deny-read": {
+    type: "string",
+    multiple: true,
+    value: "<path>",
+    description: "Also hide this path from agents (repeatable; relay token files are hidden automatically)",
+  },
+  "sandbox-allow-write": {
+    type: "string",
+    multiple: true,
+    value: "<path>",
+    description: "Also let agents write this path, for example a package cache (repeatable)",
+  },
+  "sandbox-deny-credentials": {
+    type: "boolean",
+    description: "Also hide ~/.ssh, cloud CLI configs and other tool credentials from agents",
   },
   "log-level": { type: "string", value: "<level>", description: "debug, info, warn or error (default info)" },
   "test-runners": {
@@ -86,7 +102,7 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
 
 const FORWARDED = Object.keys(DAEMON_FLAGS);
 
-interface DaemonConfig {
+export interface DaemonConfig {
   name?: string;
   direct: { host: string; port: number } | false;
   relay?: { url: string; tokenFile?: string; viewerTokenFile?: string; shared: boolean };
@@ -94,10 +110,13 @@ interface DaemonConfig {
   localPairing: boolean;
   consoleUrl?: string;
   childIsolation?: "home" | "none";
+  /** The child sandbox's extra rules (docs/security.mdx). Relay token files are added to `denyRead`. */
+  sandbox: { denyRead: string[]; allowWrite: string[]; denyCredentials: boolean };
   logLevel: "debug" | "info" | "warn" | "error";
 }
 
-function daemonConfig(ctx: Context): DaemonConfig {
+/** Exported for tests. */
+export function daemonConfig(ctx: Context): DaemonConfig {
   if (str(ctx, "direct") !== undefined && bool(ctx, "no-direct")) throw usage("--direct and --no-direct conflict.");
   const relayUrl = str(ctx, "relay");
   if (relayUrl !== undefined && !/^wss?:\/\/[^\s#]+$/.test(relayUrl))
@@ -141,6 +160,16 @@ function daemonConfig(ctx: Context): DaemonConfig {
     localPairing: !bool(ctx, "no-local-pairing"),
     ...(consoleUrl ? { consoleUrl } : {}),
     ...(isolation ? { childIsolation: isolation as "home" | "none" } : {}),
+    sandbox: {
+      denyRead: [
+        ...((ctx.flags["sandbox-deny-read"] as string[] | undefined) ?? []),
+        ...[tokenFile, viewerTokenFile].filter((f): f is string => f !== undefined),
+      ].map((p) => path.resolve(ctx.io.cwd, p)),
+      allowWrite: ((ctx.flags["sandbox-allow-write"] as string[] | undefined) ?? []).map((p) =>
+        path.resolve(ctx.io.cwd, p),
+      ),
+      denyCredentials: bool(ctx, "sandbox-deny-credentials"),
+    },
     logLevel: level as DaemonConfig["logLevel"],
   };
 }
@@ -312,7 +341,12 @@ export const serveCommand: Command = {
     }
     // Measured before the socket listens, so daemon.json is written as soon as a client can see the daemon.
     const processStart = (await processStartTime(process.pid)) ?? null;
-    const supervisor = createSupervisor({ home: paths.home, logger, runners: testRunners(withTestRunners) });
+    const supervisor = createSupervisor({
+      home: paths.home,
+      logger,
+      runners: testRunners(withTestRunners),
+      sandbox: config.sandbox,
+    });
     let server: DaemonServer;
     try {
       await supervisor.list({ limit: 1 }); // take the store's writer lock now, so a second daemon fails fast
@@ -441,7 +475,8 @@ export const upCommand: Command = {
         const value = ctx.flags[name];
         if (value === undefined) return [];
         if (value === true) return [`--${name}`];
-        // A token file path is resolved here, since the child runs in the home.
+        // Paths are resolved here, since the child runs in the home.
+        if (Array.isArray(value)) return value.flatMap((v) => [`--${name}`, path.resolve(io.cwd, v)]);
         return [`--${name}`, name.endsWith("-file") ? path.resolve(io.cwd, value as string) : (value as string)];
       });
       const [program, ...lead] = io.entry;

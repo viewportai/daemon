@@ -152,3 +152,31 @@ describe("fileStore: crash restart never reuses a seq (round 4 re-review)", () =
     for (const line of lines) expect(() => JSON.parse(line)).not.toThrow();
   });
 });
+
+describe("fileStore: the tail must be a valid, consecutive event (round 4 re-review b)", () => {
+  // A last line that parses but is not an event, or jumps ahead, is corrupt: it must neither be served nor set the
+  // next seq.
+  for (const [label, tail] of [
+    ["not an event", '{"seq":6}'],
+    ["a seq that jumps ahead", JSON.stringify({ ...event(999) })],
+  ] as const) {
+    test(`a final line that is ${label} is cut on open; recovery continues at seq 6`, async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-torn-"));
+      dirs.push(dir);
+      const first = await open(dir);
+      await first.createSession({ ...info, status: "running" });
+      await first.appendEvents(SESSION, range(1, 5).map(event));
+      await first.updateSession({ ...info, status: "running", last_seq: 5 });
+      await first.close();
+      stores = stores.filter((s) => s !== first);
+      const log = path.join(dir, "sessions", `${SESSION}.jsonl`);
+      await fs.appendFile(log, `${tail}\n`);
+
+      const store = await open(dir);
+      expect((await store.getSession(SESSION))!.last_seq).toBe(7);
+      const page = await store.readEvents(SESSION, { afterSeq: 0, limit: 100 });
+      expect(seqs(page.events)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(page.events.slice(5).map((e) => e.type)).toEqual(["error", "status"]);
+    });
+  }
+});

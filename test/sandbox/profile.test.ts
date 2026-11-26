@@ -775,6 +775,21 @@ describe("supervisor fails closed", () => {
     expect(await supervisor.list()).toEqual([]); // no session record for a refused start
   });
 
+  test("LD_* and DYLD_* are refused from library callers and EnvPolicy.set, before any session exists", async () => {
+    const supervisor = createTestSupervisor({ baseEnv: { PATH: process.env.PATH ?? "" } });
+    for (const env of [{ LD_PRELOAD: "/tmp/x.so" }, { DYLD_INSERT_LIBRARIES: "/tmp/x" }] as Record<string, string>[]) {
+      await expect(supervisor.start("command", { command: "true", terminal: false, env })).rejects.toMatchObject({
+        code: "daemon.invalid_request",
+      });
+    }
+    const viaPolicy = createTestSupervisor({ env: { set: { LD_LIBRARY_PATH: "/x" } } });
+    await expect(viaPolicy.start("command", { command: "true", terminal: false })).rejects.toMatchObject({
+      code: "daemon.invalid_request",
+      details: { variable: "LD_LIBRARY_PATH" },
+    });
+    expect(await supervisor.list()).toEqual([]);
+  });
+
   test("child_isolation none runs; the sandbox cannot change after a session started", async () => {
     const supervisor = createTestSupervisor({
       baseEnv: { PATH: process.env.PATH ?? "" },

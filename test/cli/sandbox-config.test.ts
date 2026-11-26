@@ -1,0 +1,42 @@
+import path from "node:path";
+import { describe, expect, test } from "vitest";
+import { parseArgs } from "../../src/cli/args.js";
+import { type Context, daemonConfig, serveCommand } from "../../src/cli/daemon.js";
+import { terminal } from "./helpers.js";
+
+const ctxFor = (argv: string[]): Context => {
+  const t = terminal();
+  const parsed = parseArgs(serveCommand.spec, argv);
+  return { ...parsed, io: { ...t.io, cwd: "/work" }, out: undefined as never, paths: undefined as never };
+};
+
+describe("daemon sandbox config (CLI)", () => {
+  test("deny-read, allow-write and deny-credentials flags reach the config; relay token files are denied too", () => {
+    const config = daemonConfig(
+      ctxFor([
+        "--sandbox-deny-read",
+        "secrets/a",
+        "--sandbox-deny-read",
+        "/abs/b",
+        "--sandbox-allow-write",
+        "cache",
+        "--sandbox-deny-credentials",
+        "--relay",
+        "wss://relay.example",
+        "--relay-token-file",
+        "tok",
+        "--relay-viewer-token-file",
+        "/etc/vtok",
+      ]),
+    );
+    expect(config.sandbox).toEqual({
+      denyRead: [path.resolve("/work", "secrets/a"), "/abs/b", path.resolve("/work", "tok"), "/etc/vtok"],
+      allowWrite: [path.resolve("/work", "cache")],
+      denyCredentials: true,
+    });
+  });
+
+  test("defaults: nothing extra, credentials readable", () => {
+    expect(daemonConfig(ctxFor([])).sandbox).toEqual({ denyRead: [], allowWrite: [], denyCredentials: false });
+  });
+});

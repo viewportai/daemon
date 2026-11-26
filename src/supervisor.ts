@@ -352,6 +352,21 @@ class SupervisorImpl implements Supervisor, SessionControl {
     await this.#ready;
     if (this.#closed) throw new DaemonError("daemon.shutting_down", "The supervisor is closed.");
     const runner = this.#registry.get(runnerName);
+    // Loader variables would run code in the launcher before the sandbox exists (wire 7). The wire schema refuses
+    // them already; library callers and EnvPolicy.set go through here. The daemon's own baseEnv is not checked: it
+    // already loaded whatever it names, so the launcher gains nothing the daemon did not have.
+    const loader = Object.keys({ ...this.options.env?.set, ...(options as CommonStartOptions).env }).find((k) =>
+      /^(LD_|DYLD_)/.test(k),
+    );
+    if (loader) {
+      throw new DaemonError(
+        "daemon.invalid_request",
+        `${loader}: LD_* and DYLD_* are not allowed in a child environment.`,
+        {
+          details: { variable: loader },
+        },
+      );
+    }
     const sandbox = this.sandbox;
     if (!sandbox.available) {
       throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${sandbox.reason}`, {

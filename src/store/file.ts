@@ -6,7 +6,7 @@ import { DaemonError } from "../errors.js";
 import { acquireWriterLock, ensurePrivateDir, readJson, type WriterLock, writeAtomicJson } from "../fs/atomic.js";
 import { type Logger, silentLogger } from "../logger.js";
 import { isTerminalStatus } from "../protocol/common.js";
-import type { SessionEvent } from "../protocol/events.js";
+import { type SessionEvent, SessionEventInit } from "../protocol/events.js";
 import { SessionInfo } from "../protocol/info.js";
 import {
   type CreateResult,
@@ -153,20 +153,28 @@ class FileStore implements Store {
         await handle.sync();
       }
       const end = size;
-      let seq = 0;
-      while (size > 0) {
-        const start = (await lastNewline(handle, size - 1)) + 1;
-        const line = new Uint8Array(size - 1 - start);
-        await handle.read(line, 0, line.length, start);
-        try {
-          const parsed = (JSON.parse(Buffer.from(line).toString("utf8")) as SessionEvent).seq;
-          if (typeof parsed === "number") {
-            seq = parsed;
-            break;
-          }
-        } catch {}
-        size = start;
+      /** The last valid event line ending at or before `upTo`: its seq and byte range. */
+      const lastValid = async (upTo: number): Promise<{ seq: number; start: number; end: number } | undefined> => {
+        for (let lineEnd = upTo; lineEnd > 0; ) {
+          const start = (await lastNewline(handle, lineEnd - 1)) + 1;
+          const line = new Uint8Array(lineEnd - 1 - start);
+          await handle.read(line, 0, line.length, start);
+          const seq = validEventSeq(Buffer.from(line).toString("utf8"));
+          if (seq !== undefined) return { seq, start, end: lineEnd };
+          lineEnd = start;
+        }
+        return undefined;
+      };
+      // The tail must be a valid event whose seq follows the one before it (equal or one more). A last line that is
+      // not an event, or jumps ahead, is corrupt: cut it with whatever follows, and check the new last line again.
+      let tail = await lastValid(size);
+      while (tail) {
+        const before = await lastValid(tail.start);
+        if (!before || (tail.seq >= before.seq && tail.seq <= before.seq + 1)) break;
+        tail = before;
       }
+      size = tail?.end ?? 0;
+      const seq = tail?.seq ?? 0;
       if (size !== end) {
         this.logger.warn("torn event log tail cut", { session_id: id, bytes: end - size });
         await handle.truncate(size);
@@ -365,6 +373,20 @@ class FileStore implements Store {
       release();
     }
   }
+}
+
+/** The seq of a log line that is a valid stored event (schema, positive integer seq, `at`), else undefined. */
+function validEventSeq(line: string): number | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const { seq, at } = value as { seq?: unknown; at?: unknown };
+  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1 || typeof at !== "string") return undefined;
+  return SessionEventInit.safeParse(value).success ? seq : undefined;
 }
 
 /** At most this many unreadable offsets remembered per log (beyond it, each read logs again). */
