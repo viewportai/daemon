@@ -181,6 +181,7 @@ describe("main", () => {
       ["serve", "--relay", "http://x"],
       ["serve", "--relay-token-file", "f"],
       ["serve", "--child-isolation", "maybe"],
+      ["serve", "--sandbox-network", "some"],
       ["serve", "--log-level", "loud"],
       ["serve", "--console", "nope"],
       ["up", "--timeout", "0"],

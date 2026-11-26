@@ -227,12 +227,14 @@ export function bwrapArgv(
   cwd: string,
   command: string,
   args: readonly string[],
-  options: { relay?: { node: string; statusFile: string } } = {},
+  options: { relay?: { node: string; statusFile: string }; network?: "host" | "none" } = {},
 ): string[] {
   const argv = [
     "--die-with-parent",
     "--unshare-pid",
     "--unshare-ipc", // no SysV IPC or POSIX message queues shared with processes outside
+    // `network: "none"`: a new network namespace with only its own loopback; this also closes abstract unix sockets.
+    ...(options.network === "none" ? ["--unshare-net"] : []),
     "--ro-bind",
     "/",
     "/",

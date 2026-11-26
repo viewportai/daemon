@@ -597,6 +597,34 @@ describe("sandboxFor", () => {
     expect(argv).toContain(`--tmpfs ${fs.realpathSync(big)}`);
   });
 
+  test("sandbox.network none: macOS denies network*, Linux unshares the network namespace", () => {
+    const home = path.join(tmp(), "home");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    const cwd = path.join(home, "proj");
+    const base = { homes: [home], env: { HOME: home }, install: [] };
+    const mac = (network?: "host" | "none") =>
+      sandboxFor({ ...base, platform: "darwin", probe: ok, ...(network ? { network } : {}) }).wrap({
+        command: "c",
+        args: [],
+        env: {},
+        cwd,
+      }).args[1]!;
+    expect(mac()).not.toContain("(deny network*)");
+    expect(mac("none")).toContain("(deny network*)");
+    // The unix-socket allowlist comes after the blanket deny, so DNS and ssh-agent keep working.
+    expect(mac("none").indexOf("(deny network*)")).toBeLessThan(mac("none").indexOf("mDNSResponder"));
+    const linux = (network?: "host" | "none") =>
+      sandboxFor({
+        ...base,
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+        ...(network ? { network } : {}),
+      }).wrap({ command: "c", args: [], env: {}, cwd }).args;
+    expect(linux()).not.toContain("--unshare-net");
+    expect(linux("none")).toContain("--unshare-net");
+  });
+
   test("bwrapArgv order is fixed", () => {
     expect(
       bwrapArgv(

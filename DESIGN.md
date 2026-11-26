@@ -465,6 +465,9 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)
 - [ ] `./trajectory` subpath (C3)
+- [ ] v0.2: child network isolation by default (`sandbox.network: "none"` semantics), with egress brokered by the
+  daemon or relay through an allowlisted proxy (the model API for claude-code). v0.1 ships `--sandbox-network none`
+  as an owner opt-in (Linux: --unshare-net, which also closes abstract sockets; macOS: deny network*).
 - [x] Relay client: `connectRelay(server | supervisor, { url, token })` (register with the origin-bound proof, conns
   multiplexed into `acceptChannel`, reconnect with backoff and jitter, `retry_after_ms` honoured, 4001/4003/4010
   final), relay targets in `pair.offer` probed by a registered link, relay `ViewerTransport` (waits for `hub_online`,

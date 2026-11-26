@@ -49,6 +49,11 @@ export interface SbplRules {
   machServices?: readonly string[];
   /** Executables may run only from under these real directories (deny-by-default). Absent means allow-default. */
   exec?: readonly string[];
+  /**
+   * `none`: no network at all (IP, inbound, outbound, bind), localhost included; the unix-socket allowlist still
+   * applies (DNS through mDNSResponder). Default `host`.
+   */
+  network?: "host" | "none";
 }
 
 const list = (paths: readonly string[], filter: string): string =>
@@ -93,6 +98,7 @@ export function sbplProfile(rules: SbplRules): string {
     const names = rules.machServices.map((n) => `(global-name ${sbplString(n)})`);
     if (names.length > 0) lines.push(`(allow mach-lookup\n  ${names.join("\n  ")})`);
   }
+  if (rules.network === "none") lines.push("(deny network*)");
   if (rules.unixSockets) {
     lines.push("(deny network-outbound (remote unix-socket))");
     const allowed = rules.unixSockets.map(

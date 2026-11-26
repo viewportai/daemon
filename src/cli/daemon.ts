@@ -98,6 +98,11 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     value: "<path>",
     description: "Also let agents connect to this unix socket or socket dir (repeatable; others are refused)",
   },
+  "sandbox-network": {
+    type: "string",
+    value: "<host|none>",
+    description: "Child network: host (default) or none (no network for agents; claude-code needs it for its API)",
+  },
   "sandbox-allow-cwd": {
     type: "string",
     multiple: true,
@@ -146,6 +151,7 @@ export interface DaemonConfig {
     allowExec: string[];
     allowCwd: string[];
     allowMachServices: string[];
+    network?: "host" | "none";
     denyCredentials: boolean;
   };
   logLevel: "debug" | "info" | "warn" | "error";
@@ -165,6 +171,10 @@ export function daemonConfig(ctx: Context): DaemonConfig {
   if (consoleUrl !== undefined && !/^https?:\/\/[^\s#]+$/.test(consoleUrl))
     throw usage("--console must be an http(s) URL.");
   const isolation = str(ctx, "child-isolation");
+  const network = str(ctx, "sandbox-network");
+  if (network !== undefined && network !== "host" && network !== "none") {
+    throw usage("--sandbox-network must be host or none.");
+  }
   if (isolation !== undefined && isolation !== "home" && isolation !== "none") {
     throw usage("--child-isolation must be home or none.");
   }
@@ -214,6 +224,7 @@ export function daemonConfig(ctx: Context): DaemonConfig {
         path.resolve(ctx.io.cwd, p),
       ),
       allowMachServices: (ctx.flags["sandbox-allow-mach"] as string[] | undefined) ?? [],
+      ...(network ? { network: network as "host" | "none" } : {}),
       denyCredentials: bool(ctx, "sandbox-deny-credentials"),
     },
     logLevel: level as DaemonConfig["logLevel"],

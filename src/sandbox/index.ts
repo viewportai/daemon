@@ -139,6 +139,12 @@ export interface SandboxConfig {
    * (refused by default). Deny and protected roots are refused whatever this says.
    */
   allowCwd?: readonly string[];
+  /**
+   * `host` (default): children use the network as you do. `none`: no network. On Linux a new network namespace
+   * (also closing abstract unix sockets); on macOS every IP connection is denied, localhost included, while the
+   * unix-socket allowlist (DNS, ssh-agent) still works. claude-code needs the network for the model API.
+   */
+  network?: "host" | "none";
   /** Also deny `~/.ssh`, cloud CLI configs and other tool credentials ({@link CREDENTIAL_PATHS}). Default `false`. */
   denyCredentials?: boolean;
   /**
@@ -740,6 +746,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         machServices: machServiceAllowlist(options.allowMachServices).map((e) => e.name),
         // What the child writes itself (build outputs, `go run` binaries in temp) runs in this same sandbox.
         exec: outermost(unique([...execBase, ...write, ...uniqueReal(prefixes, realpath)])),
+        network: options.network ?? "host",
       });
       return {
         command: SANDBOX_EXEC,
@@ -849,7 +856,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       real(spec.cwd),
       spec.command,
       spec.args,
-      { relay: { node: options.node ?? process.execPath, statusFile } },
+      { relay: { node: options.node ?? process.execPath, statusFile }, network: options.network ?? "host" },
     );
     const launch = bwrapLauncher(ok.bwrap ?? linux.bwrap ?? "bwrap", argv);
     const env = { ...childEnv };

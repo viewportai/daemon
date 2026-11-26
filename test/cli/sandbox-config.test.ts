@@ -42,6 +42,11 @@ describe("daemon sandbox config (CLI)", () => {
     });
   });
 
+  test("--sandbox-network none reaches the config; the default leaves it to the sandbox (host)", () => {
+    expect(daemonConfig(ctxFor(["--sandbox-network", "none"])).sandbox.network).toBe("none");
+    expect(daemonConfig(ctxFor([])).sandbox.network).toBeUndefined();
+  });
+
   test("defaults: nothing extra, credentials readable", () => {
     expect(daemonConfig(ctxFor([])).sandbox).toEqual({
       denyRead: [],

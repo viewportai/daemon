@@ -250,7 +250,8 @@ read the token and viewer keys.
 To widen the policy instead of dropping it, use `sandbox.allowWrite` (a tradeoff, see above: prefer a per-project
 cache inside the cwd, such as `CARGO_HOME=./.cargo-home` or npm's `--cache ./.npm-cache`), `sandbox.allowCwd`,
 `sandbox.allowUnixSockets` (a unix socket or socket directory agents may connect to) and `sandbox.denyRead`. From the
-CLI these are `--sandbox-allow-write <path>`, `--sandbox-allow-cwd <dir>`, `--sandbox-allow-socket <path>`,
+CLI these are `--sandbox-network <host|none>`, `--sandbox-allow-write <path>`, `--sandbox-allow-cwd <dir>`,
+`--sandbox-allow-socket <path>`,
 `--sandbox-deny-read <path>` (all repeatable) and `--sandbox-deny-credentials` on `serve` and `up`. Files given
 with `--relay-token-file` and `--relay-viewer-token-file` are denied automatically, wherever they live. None of
 these can remove a built-in deny root, and an allow root that would contain one is refused.
@@ -278,11 +279,17 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
 
 ### What W9 does not protect
 
-- **The network.** Children can reach any host, and anything they can read they can send. That includes **servers on
+- **The network, by default.** With `sandbox.network: "host"` (the default, and what claude-code needs for its
+  API), children can reach any host, and anything they can read they can send. That includes **servers on
   localhost**: a Jupyter server runs code for whoever has its token (often in its URL or a readable file), a
   browser's remote debugging port (`--remote-debugging-port`) drives your logged-in browser, and Docker over TCP
   (`tcp://localhost:2375`) is root in its VM. Unix sockets are filtered; TCP is not. Do not run such servers
-  unauthenticated while agents run.
+  unauthenticated while agents run. For command sessions that need no network, set `sandbox.network: "none"`
+  (`--sandbox-network none`). On Linux the child gets its own network namespace, with only a private loopback. On
+  macOS every IP connection is denied, localhost included. The unix-socket allowlist still applies on both, so DNS
+  lookups through mDNSResponder (macOS) and the ssh-agent keep working, and a DNS lookup can still carry data out.
+  The setting is the owner's: no request or viewer can change it, and it applies to every session of the daemon,
+  claude-code included, which then cannot reach its API.
 - **Your projects.** An agent can edit anything under its cwd, including code, git hooks, build scripts and the
   repository's `.git/config`, all of which you run later outside the daemon. `.git/config` is the quiet one:
   `core.fsmonitor` and `core.hooksPath` run a program on the next `git status`, including the one your shell prompt
@@ -292,9 +299,9 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
   The daemon's Claude Code config dir is writable by its sessions, so one session can shape the next sandboxed
   one. It never reaches your own `claude`.
 - **Credentials listed above**, and on Linux a Secret Service reached over an abstract D-Bus address.
-- **Linux abstract unix sockets**, and sockets created after the spawn. bwrap cannot filter them without a network
-  namespace, which would also cut TCP. A server listening on an abstract address (some D-Bus and X11 setups) stays
-  reachable.
+- **Linux abstract unix sockets**, and sockets created after the spawn, under `network: "host"`. bwrap cannot
+  filter them without a network namespace, which also cuts TCP. A server listening on an abstract address (some
+  D-Bus and X11 setups) stays reachable. Use `--sandbox-network none` to close abstract sockets.
 - **macOS without the Command Line Tools**: the stop sweep is best effort, and a fast double fork beats it (see
   above).
 - **Debuggers.** Task ports are denied (`mach-priv-task-port`), but attaching a debugger with Developer Mode on has
@@ -324,6 +331,10 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
   off for daemon sessions; the daemon's sandbox replaces it.
 
 For agents you do not trust at all, run the daemon as a separate OS user, or in a VM or container.
+
+Planned for v0.2: network isolation by default, with the network brokered by the daemon or the relay (an
+allowlisted egress proxy that lets claude-code reach the model API and nothing else), so that `host` stops being
+the default.
 
 ### Pre-release check with the real Claude Code
 

@@ -995,6 +995,46 @@ await supervisor.close();
     },
   );
 
+  test("network none: an outbound TCP connect fails; with host it works (and on Linux, abstract sockets too)", async () => {
+    const server = net.createServer((c) => c.on("error", () => {}).end("hi")).listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const abstractName = `vpd-abstract-${process.pid}`;
+    const abstract =
+      process.platform === "linux"
+        ? net.createServer((c) => c.on("error", () => {}).end("hi")).listen(`\0${abstractName}`)
+        : undefined;
+    if (abstract) await new Promise((resolve) => abstract.once("listening", resolve));
+    const probe = (target: string) =>
+      `require("net").connect(${target}).on("connect", () => { process.stdout.write("connected"); process.exit(0) }).on("error", (e) => { process.stdout.write(e.code); process.exit(1) })`;
+    const run = async (network: "host" | "none", target: string) => {
+      const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { network } });
+      try {
+        const r = await other.run("command", {
+          command: process.execPath,
+          args: ["-e", probe(target)],
+          terminal: false,
+          cwd,
+        });
+        return text(r.events);
+      } finally {
+        await other.close();
+      }
+    };
+    try {
+      expect(await run("host", `${port}, "127.0.0.1"`)).toBe("connected");
+      expect(await run("none", `${port}, "127.0.0.1"`)).not.toBe("connected");
+      if (abstract) {
+        const target = JSON.stringify(`\0${abstractName}`);
+        expect(await run("host", target)).toBe("connected"); // the documented gap under host
+        expect(await run("none", target)).not.toBe("connected"); // closed by the network namespace
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      if (abstract) await new Promise((resolve) => abstract.close(resolve));
+    }
+  });
+
   test.runIf(process.platform === "linux")("Linux: the daemon is not visible in the child's /proc", async () => {
     const own = fs.readFileSync(`/proc/${process.pid}/cmdline`, "utf8");
     const r = await sh(`cat /proc/${process.pid}/cmdline 2>/dev/null; echo; ls /proc | grep -c '^[0-9]'`);
