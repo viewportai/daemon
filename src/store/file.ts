@@ -4,6 +4,7 @@ import path from "node:path";
 import { type Clock, isoNow, systemClock } from "../clock.js";
 import { DaemonError } from "../errors.js";
 import { acquireWriterLock, ensurePrivateDir, readJson, type WriterLock, writeAtomicJson } from "../fs/atomic.js";
+import { type Logger, silentLogger } from "../logger.js";
 import { isTerminalStatus } from "../protocol/common.js";
 import type { SessionEvent } from "../protocol/events.js";
 import { SessionInfo } from "../protocol/info.js";
@@ -29,8 +30,8 @@ import {
  * durable before any process starts, so an unknown outcome is never re-executed; sessions found running at open
  * become `failed` with `daemon.interrupted_by_restart`.
  */
-export function fileStore(dir: string, options: { clock?: Clock } = {}): Store {
-  return new FileStore(dir, options.clock ?? systemClock);
+export function fileStore(dir: string, options: { clock?: Clock; logger?: Logger } = {}): Store {
+  return new FileStore(dir, options.clock ?? systemClock, options.logger ?? silentLogger);
 }
 
 const SESSION_ID = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -51,10 +52,15 @@ class FileStore implements Store {
   #lock: WriterLock | undefined;
   /** Serializes record creation so an idempotency key is bound once. */
   #creating: Promise<unknown> = Promise.resolve();
+  /** After a failed or short write: the log size to cut back to before the next append. */
+  readonly #truncateTo = new Map<string, number>();
+  /** Byte offsets of unparsable lines seen per log, so each is counted and logged once. */
+  readonly #unreadable = new Map<string, Set<number>>();
 
   constructor(
     readonly dir: string,
     readonly clock: Clock,
+    readonly logger: Logger,
   ) {
     this.#sessionsDir = path.join(dir, "sessions");
     this.#intentsDir = path.join(dir, "intents");
@@ -124,8 +130,9 @@ class FileStore implements Store {
   }
 
   /**
-   * A crash can leave a torn final line. Cut it so the next append starts on a fresh line, and return the seq of the
-   * last complete line (0 if there is none). Reads backwards in growing windows, so a long final line is found whole.
+   * A crash can leave a torn final line, with or without its newline. Cut every unparsable line at the end so the next
+   * append starts on a fresh line after the last good event, and return that event's seq (0 if there is none): the
+   * next seq is above it, so no seq is ever written twice. Reads backwards in growing windows.
    */
   async #repairTail(id: string): Promise<number> {
     let handle: fs.FileHandle;
@@ -145,15 +152,27 @@ class FileStore implements Store {
         await handle.truncate(size);
         await handle.sync();
       }
-      if (size === 0) return 0;
-      const start = (await lastNewline(handle, size - 1)) + 1;
-      const line = new Uint8Array(size - 1 - start);
-      await handle.read(line, 0, line.length, start);
-      try {
-        return (JSON.parse(Buffer.from(line).toString("utf8")) as SessionEvent).seq;
-      } catch {
-        return 0;
+      const end = size;
+      let seq = 0;
+      while (size > 0) {
+        const start = (await lastNewline(handle, size - 1)) + 1;
+        const line = new Uint8Array(size - 1 - start);
+        await handle.read(line, 0, line.length, start);
+        try {
+          const parsed = (JSON.parse(Buffer.from(line).toString("utf8")) as SessionEvent).seq;
+          if (typeof parsed === "number") {
+            seq = parsed;
+            break;
+          }
+        } catch {}
+        size = start;
       }
+      if (size !== end) {
+        this.logger.warn("torn event log tail cut", { session_id: id, bytes: end - size });
+        await handle.truncate(size);
+        await handle.sync();
+      }
+      return seq;
     } finally {
       await handle.close();
     }
@@ -249,12 +268,30 @@ class FileStore implements Store {
       handle = await fs.open(this.#logPath(sessionId), "a", 0o600);
       this.#handles.set(sessionId, handle);
     }
+    // A previous write failed part way (ENOSPC, EIO): cut the log back to its last complete batch first, so this
+    // batch never lands glued to a torn line.
+    const goodSize = this.#truncateTo.get(sessionId);
+    if (goodSize !== undefined) {
+      await handle.truncate(goodSize);
+      this.#truncateTo.delete(sessionId);
+    }
     const lines = events.map((e) => `${JSON.stringify(e)}\n`);
+    const text = lines.join("");
     try {
-      await handle.write(lines.join(""));
+      const { bytesWritten } = await handle.write(text);
+      const expected = Buffer.byteLength(text, "utf8");
+      if (bytesWritten !== expected) {
+        throw new Error(`Short write to the event log (${bytesWritten} of ${expected} bytes).`);
+      }
     } catch (error) {
-      // Part of the batch may be on disk: rebuild the index from the file on next use.
-      this.#indexes.delete(sessionId);
+      // Part of the batch may be on disk. The index still ends at the last good batch: cut back to it now, or
+      // before the next append if that fails too.
+      this.#truncateTo.set(sessionId, index.size);
+      try {
+        await handle.truncate(index.size);
+        this.#truncateTo.delete(sessionId);
+      } catch {}
+      this.logger.error("event log write failed", { session_id: sessionId, error: String(error) });
       throw error;
     }
     events.forEach((event, i) => {
@@ -269,10 +306,22 @@ class FileStore implements Store {
     await handle?.close();
   }
 
+  /** Count and log an unparsable log line once per offset. */
+  #noteUnreadable(sessionId: string, offset: number): void {
+    let seen = this.#unreadable.get(sessionId);
+    if (!seen) {
+      seen = new Set();
+      this.#unreadable.set(sessionId, seen);
+    }
+    if (seen.has(offset)) return;
+    if (seen.size < MAX_UNREADABLE_NOTED) seen.add(offset);
+    this.logger.warn("unreadable event log line skipped", { session_id: sessionId, offset, unreadable: seen.size });
+  }
+
   #index(sessionId: string): Promise<LogIndex> {
     let index = this.#indexes.get(sessionId);
     if (!index) {
-      index = buildIndex(this.#logPath(sessionId));
+      index = buildIndex(this.#logPath(sessionId), (offset) => this.#noteUnreadable(sessionId, offset));
       this.#indexes.set(sessionId, index);
       index.catch(() => {
         if (this.#indexes.get(sessionId) === index) this.#indexes.delete(sessionId);
@@ -295,13 +344,15 @@ class FileStore implements Store {
       const events: SessionEvent[] = [];
       if (index.size === 0 || limit <= 0) return { events, earliestSeq: index.firstSeq, latestSeq };
       let bytes = 0;
-      for await (const line of readLines(this.#logPath(sessionId), index.seek(afterSeq + 1), index.size)) {
+      for await (const { line, offset } of readLines(this.#logPath(sessionId), index.seek(afterSeq + 1), index.size)) {
         if (line.trim() === "") continue;
         let event: SessionEvent;
         try {
           event = JSON.parse(line) as SessionEvent;
         } catch {
-          break; // a torn line: everything before it is intact
+          // A torn or corrupt line (a crash mid-write, a bad disk) loses that event only: keep reading past it.
+          this.#noteUnreadable(sessionId, offset);
+          continue;
         }
         if (event.seq > latestSeq) break;
         if (event.seq <= afterSeq) continue;
@@ -315,6 +366,9 @@ class FileStore implements Store {
     }
   }
 }
+
+/** At most this many unreadable offsets remembered per log (beyond it, each read logs again). */
+const MAX_UNREADABLE_NOTED = 1024;
 
 /** Concurrent reads across the whole daemon (one store per daemon). Each holds at most one page plus a chunk. */
 export const MAX_CONCURRENT_READS = 8;
@@ -377,9 +431,10 @@ class LogIndex {
 
 /**
  * Rebuild an index from the log: one linear pass that parses only the lines an entry falls on. A torn final line
- * (no newline) is not covered; an unparseable line ends the index, as it ends every read.
+ * (no newline) is not covered; an unparsable line gets no entry (`onUnreadable` hears its offset) and the next line
+ * takes it, as reads skip it.
  */
-async function buildIndex(file: string): Promise<LogIndex> {
+async function buildIndex(file: string, onUnreadable: (offset: number) => void = () => {}): Promise<LogIndex> {
   const index = new LogIndex();
   let handle: fs.FileHandle;
   try {
@@ -396,11 +451,14 @@ async function buildIndex(file: string): Promise<LogIndex> {
         index.skip(length);
         continue;
       }
-      let seq: number;
+      let seq: unknown;
       try {
         seq = (JSON.parse(line.toString("utf8")) as SessionEvent).seq;
-      } catch {
-        break;
+      } catch {}
+      if (typeof seq !== "number") {
+        onUnreadable(index.size);
+        index.skip(length);
+        continue;
       }
       index.add(seq, length);
     }
@@ -412,11 +470,16 @@ async function buildIndex(file: string): Promise<LogIndex> {
   }
 }
 
-/** Complete lines (without the newline) of `file` in [start, end), decoded. */
-async function* readLines(file: string, start: number, end: number): AsyncGenerator<string> {
+/** Complete lines (without the newline) of `file` in [start, end), decoded, each with its byte offset. */
+async function* readLines(file: string, start: number, end: number): AsyncGenerator<{ line: string; offset: number }> {
   const handle = await fs.open(file, "r");
   try {
-    for await (const line of chunkedLines(handle, start, end)) yield line.toString("utf8");
+    let offset = start;
+    for await (const line of chunkedLines(handle, start, end)) {
+      const length = line.length;
+      yield { line: line.toString("utf8"), offset };
+      offset += length + 1;
+    }
   } finally {
     await handle.close();
   }

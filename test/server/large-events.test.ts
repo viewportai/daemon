@@ -212,7 +212,7 @@ describe("fakeRunner output is split like the real runners", () => {
       runners: [fakeRunner("agent", [output("x".repeat(100_000)), exit(0)])],
     });
     try {
-      const session = await supervisor.start("agent", { cwd: "/" });
+      const session = await supervisor.start("agent", { cwd: "/tmp" });
       await session.result();
       const outputs = (await session.page(0, 5000)).events.filter((e) => e.type === "output");
       expect(outputs.length).toBeGreaterThan(3);

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { DEFAULT_STOP_GRACE_MS } from "../../src/protocol/constants.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { commandRunner } from "../../src/runners/command/index.js";
 import { loadNodePty } from "../../src/runners/command/pty.js";
@@ -76,7 +77,9 @@ describe("command runner over pipes", () => {
       terminal: false,
     });
     await waitFor(() => session.info.status === "running");
-    const info = await session.stop({ graceMs: 200 });
+    // The production grace: under bwrap a stop can land while the sandbox relay is still starting, and the CI
+    // runner is loaded; SIGTERM must still be what ends it.
+    const info = await session.stop({ graceMs: DEFAULT_STOP_GRACE_MS });
     expect(info.status).toBe("stopped");
     expect(info.signal).toBe("SIGTERM");
   });

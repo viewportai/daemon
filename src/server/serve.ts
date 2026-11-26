@@ -11,6 +11,7 @@ import type { FramePipe } from "../channel/pipe.js";
 import type { SecureChannel } from "../channel/secure-channel.js";
 import { CHANNEL_CLOSE_CODE, type WebSocketLike, WS_INBOX_BYTES, webSocketPipe } from "../channel/ws-pipe.js";
 import { type Clock, systemClock } from "../clock.js";
+import { takeEnvSecrets } from "../env.js";
 import { DaemonError, isDaemonError } from "../errors.js";
 import { ensurePrivateDir } from "../fs/atomic.js";
 import { type IdGenerator, ulidIds } from "../ids.js";
@@ -259,6 +260,8 @@ class Server implements DaemonServer {
     }
     // "home" is enforced either way: by the sandbox, or by refusing every runner when no backend exists. Asking for
     // "home" explicitly is a requirement: without a backend the daemon does not start.
+    // Secrets that came through the environment leave it before any child starts, and are scrubbed by value.
+    for (const value of Object.values(takeEnvSecrets())) this.#supervisor.addSecret(value);
     const { mode: childIsolation, available, reason } = this.#supervisor.sandbox;
     if (this.#o.childIsolation === "home" && !available) {
       throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${reason}`);

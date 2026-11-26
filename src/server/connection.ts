@@ -405,21 +405,36 @@ export class Connection {
     const events: Item[] = [];
     let base: { earliest_seq: number; latest_seq: number; more: boolean } | undefined;
     let size = 0;
+    let empty = 0;
     let after = request.after_seq;
     let full = false;
+    /** The store had nothing more past `after`, although `latest_seq` is higher (a torn tail): more is false. */
+    let exhausted = false;
     while (!full && events.length < limit && !this.#closed) {
       const want = Math.min(EVENTS_READ_BATCH, limit - events.length);
       const page = await session.page(after, want, { maxBytes: EVENTS_READ_BYTES });
       if (!base) {
         base = { earliest_seq: page.earliestSeq, latest_seq: page.latestSeq, more: false };
         size = jsonBytes(this.#envelope({ events: [], ...base }));
+        empty = size;
       }
       for (const event of page.events) {
         if (event.seq > base.latest_seq) break;
         const record = this.#record(session.id, event) as Item;
-        const add = jsonBytes(record) + (events.length > 0 ? 1 : 0);
+        const alone = jsonBytes(record);
+        const add = alone + (events.length > 0 ? 1 : 0);
+        if (empty + alone > MAX_MESSAGE_BYTES) {
+          // Can never fit, even alone (emit splits and shapes, so only an event stored before that can): skip it,
+          // so paging never wedges at this seq.
+          this.#hub.logger.warn("event too large for session.events skipped", {
+            session_id: session.id,
+            seq: event.seq,
+            bytes: alone,
+          });
+          after = event.seq;
+          continue;
+        }
         if (size + add > MAX_MESSAGE_BYTES) {
-          if (events.length === 0) throw tooLarge("event", event.seq);
           full = true;
           break;
         }
@@ -427,10 +442,15 @@ export class Connection {
         events.push(record);
         after = event.seq;
       }
-      if (page.events.length === 0 || after >= base.latest_seq) break;
+      if (page.events.length === 0) {
+        exhausted = true;
+        break;
+      }
+      if (after >= base.latest_seq) break;
     }
     base ??= { earliest_seq: 0, latest_seq: 0, more: false };
-    return { events, ...base, more: after < base.latest_seq };
+    // An empty page never says more: a client paging on `more` would ask for the same page forever.
+    return { events, ...base, more: !exhausted && events.length > 0 && after < base.latest_seq };
   }
 
   async #subscribe(request: RequestOf<"session.subscribe">): Promise<undefined> {

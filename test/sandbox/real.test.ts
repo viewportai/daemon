@@ -3,21 +3,27 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { SessionEvent } from "../../src/protocol/events.js";
-import { claudeCodeState } from "../../src/runners/claude-code/index.js";
+import { claudeCodeState, claudeConfigDir } from "../../src/runners/claude-code/index.js";
 import { loadNodePty } from "../../src/runners/command/pty.js";
 import { BROWSER_PROFILE_ROOTS, sandboxFor } from "../../src/sandbox/index.js";
+import { ancestorsOf } from "../../src/sandbox/paths.js";
 import { createTestSupervisor, type TestSupervisor } from "../../src/testing/index.js";
+import { waitFor } from "../helpers.js";
 
 /**
- * The real backend (sandbox-exec on macOS, bwrap on Linux) against a fake HOME, so no real profile is touched.
- * Skipped where the backend is missing, except when VIEWPORT_REQUIRE_SANDBOX=1 (the Linux CI job): then a missing
- * backend fails the run instead of skipping it.
+ * The real backend (sandbox-exec on macOS, bwrap on Linux) against a hostile but realistic layout under a fake
+ * HOME, so no real profile is touched: HOME is a dotfiles-style symlink, `~/.claude` is a symlink, the session runs
+ * in a project inside that HOME, and a `VIEWPORT_HOME` override sits inside the writable temp dir. Skipped where the
+ * backend is missing, except when VIEWPORT_REQUIRE_SANDBOX=1 (the Linux CI job): then a missing backend fails.
  */
 const required = process.env.VIEWPORT_REQUIRE_SANDBOX === "1";
 const probe = sandboxFor({ env: process.env });
 const enabled = probe.available && probe.mode === "home";
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 test.runIf(required)("the sandbox backend is available (required in this job)", () => {
   expect(probe.reason ?? "available").toBe("available");
@@ -28,47 +34,56 @@ const text = (events: readonly SessionEvent[]) =>
   events
     .flatMap((e) => (e.type === "output" ? [e.data ?? Buffer.from(e.data_b64!, "base64url").toString()] : []))
     .join("");
+const q = (p: string) => `'${p.replaceAll("'", `'\\''`)}'`;
 
 describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   const made: string[] = [];
-  let tmpRoot: string; // under the OS temp dir: writable
-  let home: string; // fake HOME, under the checkout: outside every write root
-  let cwd: string;
+  let fakeRoot: string; // under the checkout: outside every write root
+  let realHome: string;
+  let home: string; // $HOME: a symlink to realHome, as dotfiles setups do
+  let cwd: string; // a project inside the fake HOME
+  let tmpRoot: string;
   let daemonHome: string;
-  let overrideHome: string; // a VIEWPORT_HOME inside temp: denied although temp is writable
+  let overrideHome: string; // VIEWPORT_HOME inside temp, under a parent the child could otherwise rename
   let profileFile: string;
   let supervisor: TestSupervisor;
+  const baseEnv: Record<string, string> = {};
 
-  const sh = async (script: string, options: { terminal?: boolean } = {}) => {
+  const sh = async (script: string, options: { terminal?: boolean; cwd?: string } = {}) => {
     const result = await supervisor.run("command", {
       command: "/bin/sh",
       args: ["-c", script],
       terminal: options.terminal ?? false,
-      cwd,
+      cwd: options.cwd ?? cwd,
     });
-    return { exitCode: result.exitCode, out: text(result.events) };
+    return { exitCode: result.exitCode, out: text(result.events), status: result.status };
   };
 
   beforeAll(() => {
+    fakeRoot = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, ".vpd-sbx-real-")));
     tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-sbx-real-")));
-    home = fs.realpathSync(fs.mkdtempSync(path.join(process.cwd(), ".vpd-sbx-home-")));
-    made.push(tmpRoot, home);
-    cwd = path.join(tmpRoot, "work");
+    made.push(fakeRoot, tmpRoot);
+    realHome = path.join(fakeRoot, "home-real");
+    home = path.join(fakeRoot, "home");
+    fs.mkdirSync(realHome);
+    fs.symlinkSync(realHome, home);
+    cwd = path.join(home, "projects", "app");
     daemonHome = path.join(home, ".viewport", "daemon");
-    overrideHome = path.join(tmpRoot, "viewport-home");
-    for (const dir of [cwd, daemonHome, overrideHome]) fs.mkdirSync(dir, { recursive: true });
+    overrideHome = path.join(tmpRoot, "nest", "vphome");
+    for (const dir of [cwd, daemonHome, overrideHome, path.join(realHome, "dotfiles", "claude")]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.symlinkSync(path.join(realHome, "dotfiles", "claude"), path.join(realHome, ".claude"));
+    fs.writeFileSync(path.join(realHome, "dotfiles", "claude", "settings.json"), '{"seeded":true}');
+    fs.writeFileSync(path.join(realHome, ".claude.json"), "{}");
+    fs.writeFileSync(path.join(realHome, ".zshrc"), "# rc\n");
     fs.writeFileSync(path.join(daemonHome, "token"), "daemon-token\n", { mode: 0o600 });
     fs.writeFileSync(path.join(overrideHome, "token"), "override-token\n", { mode: 0o600 });
-    // A fake browser profile at the real profile-root path for this OS, under the fake HOME.
     const root = BROWSER_PROFILE_ROOTS[process.platform]![0]!.replace("{config}", ".config");
-    profileFile = path.join(home, root, "Default", "Local Storage", "viewer-key");
+    profileFile = path.join(realHome, root, "Default", "Local Storage", "viewer-key");
     fs.mkdirSync(path.dirname(profileFile), { recursive: true });
     fs.writeFileSync(profileFile, "browser-viewer-key\n");
-    const baseEnv: Record<string, string> = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      VIEWPORT_HOME: overrideHome,
-    };
+    Object.assign(baseEnv, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, VIEWPORT_HOME: overrideHome });
     supervisor = createTestSupervisor({ home: daemonHome, baseEnv });
   });
 
@@ -77,41 +92,106 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test("hello-level facts: mode home, the daemon homes and the profile root are denied", () => {
+  test("mode home; the daemon homes, the override and the profile root are denied by real path", () => {
     expect(supervisor.sandbox).toMatchObject({ mode: "home", available: true, backend: probe.backend });
-    expect(supervisor.sandbox.denied).toEqual(expect.arrayContaining([daemonHome, overrideHome]));
+    expect(supervisor.sandbox.denied).toEqual(
+      expect.arrayContaining([path.join(realHome, ".viewport", "daemon"), overrideHome]),
+    );
   });
 
   test("a child cannot read <home>/token, the VIEWPORT_HOME override, or a browser profile", async () => {
     for (const file of [path.join(daemonHome, "token"), path.join(overrideHome, "token"), profileFile]) {
-      const r = await sh(`cat '${file}'`);
+      const r = await sh(`cat ${q(file)}`);
       expect(r.exitCode, file).not.toBe(0);
       expect(r.out).not.toMatch(/daemon-token|override-token|browser-viewer-key/);
     }
-    const listing = await sh(`ls '${daemonHome}'`);
-    expect(listing.out).not.toContain("token");
+    const linked = await sh(`ln ${q(path.join(overrideHome, "token"))} ./t; cat ./t`);
+    expect(linked.out).not.toContain("override-token");
   });
 
-  test("a child cannot write into a denied root, even one inside the writable temp dir", async () => {
-    const r = await sh(`echo planted > '${path.join(overrideHome, "planted")}'`);
-    expect(r.exitCode).not.toBe(0);
-    expect(fs.existsSync(path.join(overrideHome, "planted"))).toBe(false);
-  });
-
-  test("a child cannot write outside cwd, temp and the runner state", async () => {
-    for (const target of [path.join(home, ".zshrc"), path.join(home, "Library-LaunchAgents-x.plist")]) {
-      const r = await sh(`echo planted > '${target}'`);
-      expect(r.exitCode, target).not.toBe(0);
-      expect(fs.existsSync(target)).toBe(false);
+  test("C1: renaming the parent of a deny root fails, and so does every other ancestor rename", async () => {
+    const nest = path.dirname(overrideHome);
+    const direct = await sh(`mv ${q(nest)} ${q(`${nest}2`)} && cat ${q(`${nest}2/vphome/token`)}`);
+    expect(direct.out).not.toContain("override-token");
+    expect(fs.existsSync(path.join(nest, "vphome", "token"))).toBe(true);
+    // Every ancestor, in both spellings, of every deny root of this supervisor: each rename must fail.
+    const roots = [...supervisor.sandbox.denied, daemonHome, overrideHome, path.join(home, ".viewport", "viewer")];
+    const ancestors = [...new Set(roots.flatMap(ancestorsOf))].filter((a) => a !== "/" && fs.existsSync(a));
+    expect(ancestors).toEqual(expect.arrayContaining([nest, tmpRoot, path.join(home, ".viewport"), home]));
+    const script = ancestors.map((a) => `mv -n ${q(a)} ${q(`${a}.vpd-moved`)} 2>/dev/null && echo MOVED ${q(a)}`);
+    const r = await sh(`${script.join("; ")}; true`);
+    for (const a of ancestors) {
+      if (fs.existsSync(`${a}.vpd-moved`)) fs.renameSync(`${a}.vpd-moved`, a); // never leave a real dir moved
     }
+    expect(r.out.split("\n").filter((l) => l.startsWith("MOVED"))).toEqual([]);
+    for (const a of ancestors) expect(fs.existsSync(a), a).toBe(true);
+    // The deny root itself, and removing its parent to put a symlink in its place.
+    const swap = await sh(
+      `mv ${q(overrideHome)} ${q(`${overrideHome}.x`)} && echo MOVED; rm -rf ${q(nest)} && echo REMOVED; true`,
+    );
+    expect(swap.out).not.toMatch(/MOVED|REMOVED/);
+    expect(fs.lstatSync(nest).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(overrideHome, "token"), "utf8")).toBe("override-token\n");
   });
 
-  test("a child can still write in cwd, the temp dir and /dev/null", async () => {
-    const inTemp = path.join(os.tmpdir(), `vpd-sbx-${process.pid}-tmpfile`);
-    made.push(inTemp);
-    const r = await sh(`echo ok > ./made && echo ok > '${inTemp}' && echo ok > /dev/null && cat ./made`);
-    expect(r).toEqual({ exitCode: 0, out: "ok\n" });
+  test("C2: cwd may not be HOME (either spelling), /, or a parent of a deny root", async () => {
+    for (const bad of [home, realHome, "/", fakeRoot, path.join(home, ".viewport"), path.dirname(overrideHome)]) {
+      await expect(sh("true", { cwd: bad }), bad).rejects.toMatchObject({ code: "daemon.invalid_request" });
+    }
+    expect(await supervisor.list({ limit: 200 })).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ cwd: home })]),
+    );
+  });
+
+  test("C2: persistence locations are never writable; the project and temp are", async () => {
+    const targets = [
+      path.join(home, ".zshrc"),
+      path.join(home, ".bashrc"),
+      path.join(home, ".gitconfig"),
+      path.join(home, ".claude.json"),
+      path.join(home, ".claude", "planted.json"), // through the ~/.claude symlink
+      path.join(realHome, "dotfiles", "claude", "settings.json"),
+      path.join(home, "Library", "LaunchAgents", "evil.plist"),
+      path.join(home, ".config", "systemd", "user", "evil.service"),
+      path.join(home, "projects", "outside-cwd"),
+    ];
+    for (const target of targets) {
+      const r = await sh(`mkdir -p ${q(path.dirname(target))} 2>/dev/null; echo planted >> ${q(target)}`);
+      expect(r.exitCode, target).not.toBe(0);
+      expect(fs.existsSync(target) && fs.readFileSync(target, "utf8").includes("planted"), target).toBe(false);
+    }
+    const relink = await sh(`rm ${q(path.join(home, ".claude"))} && ln -s /tmp ${q(path.join(home, ".claude"))}`);
+    expect(relink.exitCode).not.toBe(0);
+    expect(fs.readlinkSync(path.join(realHome, ".claude"))).toBe(path.join(realHome, "dotfiles", "claude"));
+    const inTemp = path.join(tmpRoot, "tmpfile");
+    const ok = await sh(`echo ok > ./made && echo ok > ${q(inTemp)} && echo ok > /dev/null && cat ./made`);
+    expect(ok).toMatchObject({ exitCode: 0, out: "ok\n" });
     expect(fs.readFileSync(inTemp, "utf8")).toBe("ok\n");
+  });
+
+  test("a deny root created after the child started stays unreadable", async () => {
+    const consoleKey = path.join(home, ".viewport", "console", "identity.json");
+    const browser = BROWSER_PROFILE_ROOTS[process.platform]!.find(
+      (r) => !r.startsWith("{config}") && !fs.existsSync(path.join(realHome, r)),
+    )!;
+    const browserKey = path.join(home, browser, "late-key");
+    const session = await supervisor.start("command", {
+      command: "/bin/sh",
+      args: [
+        "-c",
+        `while [ ! -e ${q(`${cwd}/go`)} ]; do sleep 0.05; done; cat ${q(consoleKey)}; cat ${q(browserKey)}; true`,
+      ],
+      terminal: false,
+      cwd,
+    });
+    await waitFor(() => session.info.status === "running");
+    for (const key of [consoleKey, browserKey]) {
+      fs.mkdirSync(path.dirname(key), { recursive: true });
+      fs.writeFileSync(key, "late-secret\n");
+    }
+    fs.writeFileSync(path.join(cwd, "go"), "");
+    const result = await session.result();
+    expect(text(result.events)).not.toContain("late-secret");
   });
 
   test("a child cannot connect to a unix socket inside the daemon home", async () => {
@@ -133,43 +213,160 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
-  test("the runner state dir is writable, its settings file is not (claude-code state)", async () => {
-    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".claude", "settings.json"), "{}");
-    fs.writeFileSync(path.join(home, ".claude.json"), "{}");
+  test("H2: claude-code writes its own config dir; seeded settings, ~/.claude and ~/.claude.json stay read-only", async () => {
+    const config = claudeConfigDir(home, daemonHome);
     const wrapped = supervisor.sandbox.wrap({
       command: "/bin/sh",
       args: [
         "-c",
         [
-          `echo s > '${path.join(home, ".claude", "session.jsonl")}' && echo w1`,
-          `echo '{"a":1}' > '${path.join(home, ".claude.json")}' && echo w2`,
-          `echo '{"hooks":1}' > '${path.join(home, ".claude", "settings.json")}' && echo w3`,
-          `echo x > '${path.join(home, "elsewhere")}' && echo w4`,
+          `echo "$CLAUDE_CONFIG_DIR"`,
+          `mkdir -p "$CLAUDE_CONFIG_DIR/projects" && echo s > "$CLAUDE_CONFIG_DIR/projects/t.jsonl" && echo w1`,
+          `echo '{"hooks":1}' > "$CLAUDE_CONFIG_DIR/settings.json" && echo w2`,
+          `echo x > ${q(path.join(home, ".claude", "x"))} && echo w3`,
+          `echo '{"mcpServers":{}}' > ${q(path.join(home, ".claude.json"))} && echo w4`,
           "true",
         ].join("; "),
       ],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
+      env: { PATH: baseEnv.PATH!, HOME: home, CLAUDE_CONFIG_DIR: "/evil" },
       cwd,
       state: claudeCodeState,
     });
     const child = spawn(wrapped.command, wrapped.args, { cwd, env: wrapped.env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
-    child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+    child.stdout.on("data", (d: Buffer) => {
+      out += d.toString();
+    });
     await new Promise((resolve) => child.once("close", resolve));
-    expect(out.split("\n").filter(Boolean)).toEqual(["w1", "w2"]);
-    expect(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).toBe("{}");
-    expect(fs.existsSync(path.join(home, "elsewhere"))).toBe(false);
+    expect(out.split("\n").filter(Boolean)).toEqual([config, "w1"]);
+    expect(fs.readFileSync(path.join(config, "settings.json"), "utf8")).toBe('{"seeded":true}');
+    expect(fs.readFileSync(path.join(realHome, ".claude.json"), "utf8")).toBe("{}");
+  });
+
+  test("interrupt reaches a sandboxed child over pipes and in a terminal; exit codes pass through", async () => {
+    const script =
+      "process.on('SIGINT', () => { process.stdout.write('int'); process.exit(130) }); process.stdout.write('ready'); setInterval(() => {}, 1000)";
+    for (const terminal of [false, true]) {
+      if (terminal && !(await loadNodePty())) continue;
+      const session = await supervisor.start("command", {
+        command: process.execPath,
+        args: ["-e", script],
+        terminal,
+        cwd,
+      });
+      let seen = "";
+      const reading = (async () => {
+        for await (const e of session.events()) {
+          if (e.type === "output") seen += e.data ?? "";
+          if (seen.includes("ready")) return;
+        }
+      })();
+      await reading;
+      await session.interrupt();
+      const result = await session.result();
+      expect({ terminal, exitCode: result.exitCode, signal: result.signal }).toEqual({
+        terminal,
+        exitCode: 130,
+        signal: null,
+      });
+      expect(text(result.events)).toContain("int");
+    }
+    const exit7 = await sh("exit 7");
+    expect(exit7.exitCode).toBe(7);
+  });
+
+  test("stop delivers SIGTERM to the sandboxed group over pipes and in a terminal, reported as SIGTERM", async () => {
+    for (const terminal of [false, true]) {
+      if (terminal && !(await loadNodePty())) continue;
+      const session = await supervisor.start("command", {
+        command: "/bin/sh",
+        args: ["-c", "sleep 30 & sleep 30; wait"],
+        terminal,
+        cwd,
+      });
+      await waitFor(() => session.info.status === "running");
+      await delay(200); // let the shell start its children
+      const started = Date.now();
+      const info = await session.stop({ graceMs: 3_000 });
+      expect({ terminal, status: info.status, signal: info.signal, exitCode: info.exit_code ?? null }).toEqual({
+        terminal,
+        status: "stopped",
+        signal: "SIGTERM",
+        exitCode: null,
+      });
+      expect(Date.now() - started).toBeLessThan(2_500); // ended by SIGTERM, not escalated to SIGKILL
+    }
+  });
+
+  test("stop race: a stop right after start (sandbox still starting) still ends the command by SIGTERM", async () => {
+    for (const terminal of [false, true]) {
+      if (terminal && !(await loadNodePty())) continue;
+      for (let i = 0; i < 3; i++) {
+        const session = await supervisor.start("command", { command: "/bin/sleep", args: ["30"], terminal, cwd });
+        const started = Date.now();
+        const info = await session.stop({ graceMs: 2_000 });
+        expect({ terminal, i, status: info.status, signal: info.signal }).toEqual({
+          terminal,
+          i,
+          status: "stopped",
+          signal: "SIGTERM",
+        });
+        expect(Date.now() - started).toBeLessThan(1_900); // not escalated to SIGKILL
+      }
+    }
   });
 
   test("a terminal session keeps its tty and is still sandboxed", async () => {
     if (!(await loadNodePty())) return; // node-pty not installed: pipes are covered above
-    const r = await sh(`echo tty-ok > /dev/tty; cat '${path.join(daemonHome, "token")}' || echo denied`, {
+    const r = await sh(`echo tty-ok > /dev/tty; cat ${q(path.join(daemonHome, "token"))} || echo denied`, {
       terminal: true,
     });
     expect(r.out).toContain("tty-ok");
     expect(r.out).toContain("denied");
     expect(r.out).not.toContain("daemon-token");
+  });
+
+  test("TIOCSTI: a child never shares the daemon's controlling terminal", async () => {
+    const pty = await loadNodePty();
+    if (!pty) return;
+    // A daemon process whose controlling terminal is a pty: its sandboxed children (pipes and the Claude Code spawn)
+    // must not be able to open /dev/tty, while a plain child of the same daemon can (the control).
+    const helper = path.join(fakeRoot, "tty-helper.ts");
+    fs.writeFileSync(
+      helper,
+      `
+import { spawnSync, spawn } from "node:child_process";
+import { createTestSupervisor } from ${JSON.stringify(path.join(ROOT, "src/testing/index.ts"))};
+import { sandboxedClaudeSpawn } from ${JSON.stringify(path.join(ROOT, "src/runners/claude-code/index.ts"))};
+const probe = "if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi";
+const control = spawnSync("/bin/sh", ["-c", probe], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).stdout.trim();
+const supervisor = createTestSupervisor({ baseEnv: ${JSON.stringify(baseEnv)} });
+const result = await supervisor.run("command", { command: "/bin/sh", args: ["-c", probe], terminal: false, cwd: ${JSON.stringify(cwd)} });
+const piped = result.events.flatMap((e) => (e.type === "output" ? [e.data ?? ""] : [])).join("").trim();
+const child = sandboxedClaudeSpawn(supervisor, ${JSON.stringify(cwd)}, () => {})({ command: "/bin/sh", args: ["-c", probe], env: ${JSON.stringify(baseEnv)}, signal: new AbortController().signal });
+let claude = ""; child.stdout.on("data", (d) => { claude += d; });
+await new Promise((r) => child.once("exit", r));
+console.log("RESULT", JSON.stringify({ control, piped, claude: claude.trim() }));
+await supervisor.close();
+`,
+    );
+    const term = pty.spawn(process.execPath, ["--import", "tsx", helper], {
+      name: "xterm",
+      cols: 200,
+      rows: 24,
+      cwd: ROOT,
+      env: { ...(process.env as Record<string, string>) },
+      encoding: null,
+    });
+    let out = "";
+    term.onData((d) => {
+      out += typeof d === "string" ? d : Buffer.from(d).toString();
+    });
+    await new Promise<void>((resolve) => term.onExit(() => resolve()));
+    await delay(50);
+    const line = out.split(/\r?\n/).find((l) => l.startsWith("RESULT "));
+    expect(line, out).toBeDefined();
+    expect(JSON.parse(line!.slice(7))).toEqual({ control: "HAS_TTY", piped: "NO_TTY", claude: "NO_TTY" });
   });
 
   test.runIf(process.platform === "linux")("Linux: the daemon is not visible in the child's /proc", async () => {

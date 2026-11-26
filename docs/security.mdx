@@ -49,10 +49,52 @@ Children can neither read nor write:
 - anything you add with `sandbox.denyRead`.
 
 Children can write only to the session's `cwd`, the OS temp directory (`$TMPDIR` and `/tmp`), the runner's state and
-anything you add with `sandbox.allowWrite`. For `claude-code` the state is `~/.claude` (or `$CLAUDE_CONFIG_DIR`),
-`~/.claude.json` and its cache. `~/.claude/settings.json` and `settings.local.json` stay read-only, because hooks
-defined there would run unsandboxed the next time you start `claude` yourself. `/dev/null` and the terminal keep
-working. State paths come from the daemon's own environment, never from `session.start.env`.
+anything you add with `sandbox.allowWrite`. `/dev/null` and the terminal keep working. State paths come from the
+daemon's own environment, never from `session.start.env`.
+
+Whatever the cwd, children never write the places that run code later, outside the sandbox: shell startup files
+(`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile`, `.profile`, `~/.config/fish`), `~/.gitconfig` and
+`~/.config/git`, `~/.ssh`, `~/Library/LaunchAgents` and login items on macOS, `~/.config/systemd`,
+`~/.local/share/systemd`, `~/.config/autostart` and `environment.d` on Linux, `~/.claude` and `~/.claude.json`, and
+an installed daemon package and the Node.js install that runs it (`PERSISTENCE_PATHS` in `src/sandbox/paths.ts`).
+On Linux, bwrap also sets `no_new_privs`, so setuid helpers such as `crontab` cannot run.
+
+A session `cwd` is refused with `daemon.invalid_request` when it is `/`, your home directory (in either spelling, if
+`$HOME` is a symlink), inside a denied or protected root, or a parent of one. Run agents in a project directory. The
+same rule applies to `sandbox.allowWrite` entries: a bad one makes the sandbox unavailable, with the reason.
+
+Every parent of a denied or protected root is write-protected too, up to `/`, so a child cannot rename, unlink or
+replace a directory to move a root out from under its rule. macOS denies writes to each parent's exact path. On
+Linux, each parent inside a writable tree is bound onto itself, and a mount point cannot be renamed or removed. A
+root reached through a symlink (a symlinked daemon home) also has the link itself protected. A read-only entry
+protects both a symlink's own path and its target.
+
+### Claude Code in the sandbox
+
+Sandboxed Claude Code runs with its own config dir, `~/.viewport/state/<daemon>/claude-code`, one per daemon home,
+set as `CLAUDE_CONFIG_DIR` after the session's own `env`. Your `~/.claude` and `~/.claude.json` stay read-only, so an
+agent cannot plant hooks, MCP servers, plugins or instructions that would run the next time you start `claude`
+yourself. At every spawn, your `settings.json` and `CLAUDE.md` are copied in read-only (a dotfiles symlink is copied
+as a file). Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
+sessions of one daemon.
+
+Your `claude` login does not carry over. Claude Code names its keychain entry after the config dir, and the daemon
+never copies OAuth credentials, because a copied refresh token would fork and could log your own `claude` out. Set
+it up once:
+
+1. Run `claude setup-token` and copy the long-lived token it prints.
+2. Run `vpd claude-token` and paste it, or pipe it in (`vpd claude-token < token-file`, or
+   `--from-file <0600 file>`). The token is read from stdin, never from the command line. It is stored 0600 in
+   `<home>/secrets/claude-code-token`, which children cannot read. It is given to claude-code sessions only, as
+   `CLAUDE_CODE_OAUTH_TOKEN`, and scrubbed from every other child's environment. `vpd claude-token --clear` removes
+   it.
+
+`ANTHROPIC_API_KEY` in the daemon's environment, Bedrock, Vertex and Foundry variables, and `apiKeyHelper` in your
+settings also work. Without any of them, `claude-code` reports `available: false` with this fix (`vpd status` and
+`vpd doctor` show it), and `session.start` fails with `daemon.runner_unavailable`.
+
+User-level MCP servers in `~/.claude.json` do not carry over either. Put the servers a project needs in its
+`.mcp.json`, at the root of the session's cwd, where Claude Code reads project-scoped servers.
 
 `session.start.env` applies inside the sandbox only. The launcher is a fixed system binary, and `LD_*` and `DYLD_*`
 are refused before anything starts.
@@ -62,11 +104,27 @@ are refused before anything starts.
 | Backend | `/usr/bin/sandbox-exec` with a generated profile | `bwrap` (bubblewrap) |
 | Read and write deny | profile `deny file-read* file-write*` on each real path, plus `network-outbound` to unix sockets under it | an empty read-only tmpfs mounted over each root (`/dev/null` over a file) |
 | Write allowlist | `deny file-write*` everywhere, then allow the roots and `/dev` | `/` bound read-only, then `--bind` for each root |
+| Parents of roots | write denied on each exact path | bound onto themselves (mount points cannot be renamed) |
+| Missing roots | path rules cover a root created later | daemon roots created 0700; others hidden by shadowing their parent |
 | Processes | not isolated (see below) | new PID namespace (`--unshare-pid`): the daemon is not in the child's `/proc` |
-| Lifetime | `sandbox-exec` execs the command (same pid) | `--die-with-parent` |
+| Lifetime | `sandbox-exec` execs the command (same pid) | `--die-with-parent`; a Node relay reports the command's real exit |
 
 Every rule uses real paths, so `/tmp` is `/private/tmp` on macOS and a symlinked home resolves. A deny rule always
-wins over an allow rule, even when a deny root sits inside the cwd or the temp directory.
+wins over an allow rule, even when a deny root sits inside the temp directory.
+
+On Linux a deny root that does not exist yet stays hidden if it is created while a child runs. The daemon creates its
+own roots (the daemon home and `~/.viewport/viewer`) 0700 before spawning. A missing root inside a writable tree
+gets an empty 0700 placeholder. Any other missing root has its nearest existing parent shadowed: an empty
+read-only tmpfs over it, with the entries that existed at spawn bound back read-only. Entries created after the
+spawn are invisible to the child.
+
+Interrupt, stop and Ctrl-C reach the command the same way on both platforms, and exit codes pass through. bwrap
+reports a signal death as exit code 128+N, so on Linux a small Node relay (the daemon's own binary) sits between
+bwrap and the command and records the real code or signal. That status is **advisory**: the relay writes it in the
+writable temp dir, so a sandboxed command can misreport how it ended, just as it chooses its own exit code. The
+daemon reads it after the process has ended, without following symlinks or blocking on a FIFO, reads at most
+1 KiB with a strict schema, and falls back to the raw exit. Nothing depends on the label: session status, approvals
+and cleanup are decided by the daemon alone.
 
 ### Fail closed, and the first-run fix
 
@@ -119,21 +177,25 @@ is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_
 - **Your projects.** An agent can edit anything under its cwd, including code, git hooks and build scripts that you
   run later outside the daemon.
 - **Temp and runner state.** Both are writable and shared. On macOS `/tmp` is shared with every process of your user.
-  Files under `~/.claude` other than the two settings files, such as `CLAUDE.md`, commands, agents and plugins,
-  still shape your next unsandboxed `claude` session.
+  The daemon's Claude Code config dir is writable by its sessions, so one session can shape the next sandboxed
+  one. It never reaches your own `claude`.
 - **Credentials listed above, and keychain items** whose access control allows the caller.
-- **Other processes on macOS.** There is no PID namespace. A child can read the arguments and environment of your
-  other processes through `sysctl(KERN_PROCARGS2)`, including the daemon's own, and the profile language cannot
-  deny it. Keep secrets out of the daemon's environment and command line. The local token lives in `<home>/token`,
-  which the sandbox denies. Keep relay tokens in a file inside the daemon home (`--relay-token-file`), not in
-  `$VIEWPORT_DAEMON_RELAY_TOKEN` or a flag. A token file outside the home is readable unless you add it to
-  `sandbox.denyRead`. A child can also signal your processes.
+- **Other processes on macOS.** There is no PID namespace. Measured on macOS 27: a child can read the **command
+  line** of your other processes, including the daemon's, through `sysctl(KERN_PROCARGS2)`, but **not their
+  environment**. `ps` is setuid and refused inside the profile. No profile rule blocks argv without breaking
+  ordinary programs (`process-info-pidinfo` crashes them). **Never put a secret in a command line.** The local
+  token lives in `<home>/token`, which the sandbox denies. Keep relay tokens in a file inside the daemon home
+  (`--relay-token-file`). If `$VIEWPORT_DAEMON_RELAY_TOKEN` is used, the daemon reads it once at startup and removes
+  it from its environment before any child exists, but the process's original environment block cannot be erased.
+  A token file outside the home is readable unless you add it to `sandbox.denyRead`. A child can also signal your
+  processes.
+- **Substring scrubbing has limits.** A child environment variable is dropped when its value contains a daemon
+  secret verbatim. A secret that is encoded (base64, URL-escaped), split across variables or reached through a file
+  path is not recognized.
 - **A child that escapes the kernel sandbox.** `sandbox-exec` is deprecated by Apple but still enforced by the kernel.
   bwrap depends on user namespaces.
-- **Linux paths that do not exist yet.** bwrap can only mount over existing paths. A missing deny root is skipped. If
-  it lies inside a writable tree (cwd set to your home, for example), a child could create it before the real owner
-  does. `~/.claude.json` is bound only once it exists, and Claude Code's atomic rename onto a bind-mounted file can
-  fail. Run Claude Code once outside the daemon first.
+- **Linux symlinked read-only entries.** bwrap mounts over a symlink's target, so the link itself in a writable tree
+  can still be replaced. The daemon's own read-only entries are real files.
 - **Claude Code's own sandbox** (`sandbox.enabled` in its settings) cannot nest inside the macOS profile. Leave it
   off for daemon sessions; the daemon's sandbox replaces it.
 

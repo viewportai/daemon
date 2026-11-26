@@ -10,6 +10,11 @@ export interface GroupOptions {
   sleep?: (ms: number) => Promise<unknown>;
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   now?: () => number;
+  /**
+   * Send SIGTERM once more partway through the grace. Only for a process stopped while it may still be starting
+   * (a sandbox relay before its handlers exist): a second SIGTERM can force-quit a program mid graceful shutdown.
+   */
+  resendTerm?: boolean;
 }
 
 export function groupExists(pid: number, kill: GroupOptions["kill"] = process.kill): boolean {
@@ -42,7 +47,15 @@ export async function terminateGroup(pid: number, graceMs = 2_000, options: Grou
   if (!groupExists(pid, kill)) return true;
   signalGroup(pid, "SIGTERM", kill);
   const graceDeadline = now() + graceMs;
-  while (now() < graceDeadline && groupExists(pid, kill)) await sleep(20);
+  const resendAt = now() + Math.min(250, graceMs / 2);
+  let resent = !options.resendTerm;
+  while (now() < graceDeadline && groupExists(pid, kill)) {
+    if (!resent && now() >= resendAt) {
+      resent = true;
+      signalGroup(pid, "SIGTERM", kill);
+    }
+    await sleep(20);
+  }
   if (groupExists(pid, kill)) signalGroup(pid, "SIGKILL", kill);
   const killDeadline = now() + 1_500;
   while (now() < killDeadline && groupExists(pid, kill)) await sleep(20);

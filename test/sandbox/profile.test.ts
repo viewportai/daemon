@@ -1,13 +1,37 @@
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, describe, expect, test } from "vitest";
-import { claudeCodeState, sandboxedClaudeSpawn } from "../../src/runners/claude-code/index.js";
+import {
+  claudeCodeState,
+  claudeConfigDir,
+  SEEDED_CLAUDE_FILES,
+  sandboxedClaudeSpawn,
+} from "../../src/runners/claude-code/index.js";
+import { startPipes } from "../../src/runners/command/pipes.js";
+import { terminateGroup } from "../../src/runners/command/process-group.js";
 import { BROWSER_PROFILE_ROOTS, CREDENTIAL_PATHS, sandboxFor, sbplString } from "../../src/sandbox/index.js";
-import { bwrapArgv, findBwrap, installHint, probeBwrap, userNamespaceHint } from "../../src/sandbox/linux.js";
+import {
+  bwrapArgv,
+  bwrapLauncher,
+  findBwrap,
+  inferSignal,
+  installHint,
+  parseStatus,
+  probeBwrap,
+  RELAY_SOURCE,
+  readRelayStatus,
+  releaseStatus,
+  statusFileIn,
+  statusRoot,
+  userNamespaceHint,
+} from "../../src/sandbox/linux.js";
 import { sandboxExecArgv, sbplProfile } from "../../src/sandbox/macos.js";
-import { denyRoots, realpathLoose, tempRoots } from "../../src/sandbox/paths.js";
+import { ancestorsOf, denyRoots, installRoots, realpathLoose, tempRoots } from "../../src/sandbox/paths.js";
 import { createTestSupervisor } from "../../src/testing/index.js";
+import { recordingIO } from "../runners/io.js";
 
 const created: string[] = [];
 /** A fresh directory: under the OS temp dir by default, or under the checkout when it must lie outside temp. */
@@ -142,11 +166,11 @@ describe("sandboxFor", () => {
     expect(failed).toMatchObject({ available: false, reason: "no bwrap", backend: "bwrap" });
   });
 
-  test("macOS: sandbox-exec with real paths, symlinked deny roots resolved, nested roots folded", () => {
+  test("macOS: real paths, symlinked roots resolved, nested roots folded, ancestors and persistence write-denied", () => {
     const dir = tmp();
     const home = path.join(dir, "home");
     fs.mkdirSync(path.join(dir, "real-daemon"), { recursive: true });
-    fs.mkdirSync(home);
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
     fs.symlinkSync(path.join(dir, "real-daemon"), path.join(dir, "daemon-link"));
     const sandbox = sandboxFor({
       platform: "darwin",
@@ -155,59 +179,116 @@ describe("sandboxFor", () => {
       env: { HOME: home, VIEWPORT_HOME: path.join(dir, "real-daemon", "nested") },
       daemonHome: path.join(dir, "daemon-link"),
       allowWrite: [path.join(dir, "cache")],
+      install: ["/opt/vpd"],
     });
     expect(sandbox.denied).toContain(path.join(dir, "real-daemon"));
     expect(sandbox.denied).not.toContain(path.join(dir, "daemon-link"));
     expect(sandbox.denied).not.toContain(path.join(dir, "real-daemon", "nested"));
+    expect(sandbox.protected).toEqual(expect.arrayContaining([path.join(home, ".zshrc"), "/opt/vpd"]));
+    const cwd = path.join(home, "proj");
     const wrapped = sandbox.wrap({
       command: "/bin/echo",
       args: ["hi"],
-      env: { X: "1" },
-      cwd: dir,
+      env: { X: "1", CLAUDE_CONFIG_DIR: "/evil" },
+      cwd,
       state: claudeCodeState,
     });
     expect(wrapped.command).toBe("/usr/bin/sandbox-exec");
     expect(wrapped.args.slice(-3)).toEqual(["--", "/bin/echo", "hi"]);
-    expect(wrapped.env).toEqual({ X: "1" });
+    const config = claudeConfigDir(home, path.join(dir, "daemon-link"));
+    expect(wrapped.env).toEqual({ X: "1", CLAUDE_CONFIG_DIR: config }); // the state wins over the session
     const profile = wrapped.args[1]!;
-    expect(profile).toContain(`(subpath ${sbplString(dir)})`);
-    expect(profile).toContain(`(subpath ${sbplString(path.join(dir, "cache"))})`);
-    expect(profile).toContain(`(subpath ${sbplString(path.join(home, ".claude"))})`);
-    expect(profile).toContain(`(prefix ${sbplString(path.join(home, ".claude.json"))})`);
-    expect(profile).toContain(`(literal ${sbplString(path.join(home, ".claude", "settings.json"))})`);
-    expect(profile).toContain(`(subpath ${sbplString(path.join(dir, "real-daemon"))})`);
+    const sub = (p: string) => `(subpath ${sbplString(p)})`;
+    const lit = (p: string) => `(literal ${sbplString(p)})`;
+    expect(profile).toContain(sub(cwd));
+    expect(profile).toContain(sub(path.join(dir, "cache")));
+    expect(profile).toContain(sub(config));
+    expect(profile).toContain(lit(path.join(config, "settings.json")));
+    expect(profile).toContain(sub(path.join(dir, "real-daemon")));
+    // C1: every parent of a denied root is write-denied as an exact path, up to /.
+    for (const a of [dir, path.dirname(dir), home, "/", path.join(dir, "daemon-link")])
+      expect(profile).toContain(lit(a));
+    for (const a of [path.join(home, ".viewport"), path.join(home, "Library", "Application Support")]) {
+      expect(profile).toContain(lit(a));
+    }
+    // C2: persistence locations are write-denied trees whatever the allow roots say.
+    for (const p of [".zshrc", ".bashrc", ".gitconfig", ".claude", ".claude.json", "Library/LaunchAgents"]) {
+      expect(profile).toContain(sub(path.join(home, p)));
+    }
+    expect(profile).toContain(sub("/opt/vpd"));
+    const at = (x: string) => profile.indexOf(x);
+    expect(at(sub(path.join(home, ".zshrc")))).toBeGreaterThan(at(sub(cwd)));
   });
 
-  test("Linux: bwrap argv binds allow roots, hides existing deny roots after them, new PID namespace", () => {
-    // Outside temp and apart, so their binds are not folded into the temp bind or the cwd bind.
-    const dir = tmp(process.cwd());
-    const home = tmp(process.cwd());
-    const daemon = path.join(dir, "daemon");
-    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
-    fs.mkdirSync(path.join(home, ".mozilla"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".claude.json"), "{}");
-    fs.writeFileSync(path.join(home, ".claude", "settings.json"), "{}");
-    fs.mkdirSync(daemon);
-    fs.writeFileSync(path.join(dir, "secret-file"), "x");
-    const sandbox = sandboxFor({
-      platform: "linux",
+  test("C2: cwd and allowWrite may not be /, a home, inside a protected root, or a parent of one", () => {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    fs.symlinkSync(home, path.join(dir, "home-link"));
+    const daemonHome = path.join(dir, "vp", "daemon");
+    const base = {
+      platform: "darwin" as const,
       probe: ok,
       homes: [home],
       env: { HOME: home },
+      daemonHome,
+      install: [],
+    };
+    const sandbox = sandboxFor(base);
+    const refused = (cwd: string, why: RegExp) =>
+      expect(() => sandbox.checkCwd(cwd), cwd).toThrow(
+        expect.objectContaining({ code: "daemon.invalid_request", message: expect.stringMatching(why) }),
+      );
+    refused("/", /filesystem root/);
+    refused(home, /home directory/);
+    refused(path.join(dir, "home-link"), /home directory/); // a symlink to the home is the home
+    refused(dir, /contains/);
+    refused(path.join(dir, "vp"), /contains/);
+    refused(daemonHome, /inside/);
+    refused(path.join(home, "Library", "LaunchAgents"), /inside/);
+    refused(path.join(home, ".claude", "projects"), /inside/);
+    expect(() => sandbox.checkCwd(path.join(home, "proj"))).not.toThrow();
+    expect(() => sandbox.wrap({ command: "c", args: [], env: {}, cwd: home })).toThrow(/home directory/);
+    const bad = sandboxFor({ ...base, allowWrite: [home] });
+    expect(bad).toMatchObject({ available: false, reason: expect.stringContaining("allowWrite") });
+    expect(sandboxFor({ childIsolation: "none" }).checkCwd("/")).toBeUndefined();
+  });
+
+  test("Linux: bwrap argv binds allow roots, pins ancestors, hides deny roots after them, new PID namespace", () => {
+    // Outside temp and apart, so their binds are not folded into the temp bind or the cwd bind.
+    const dir = tmp(process.cwd());
+    const home = tmp(process.cwd());
+    const cwd = path.join(dir, "proj");
+    const daemon = path.join(dir, "daemon");
+    const nested = path.join(os.tmpdir(), `vpd-sbx-pin-${process.pid}`);
+    created.push(nested);
+    const vphome = path.join(nested, "a", "vphome");
+    for (const d of [cwd, daemon, path.join(home, ".mozilla"), vphome]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(home, ".zshrc"), "");
+    fs.writeFileSync(path.join(dir, "secret-file"), "x");
+    const sandbox = sandboxFor({
+      platform: "linux",
+      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+      node: "/opt/node",
+      homes: [home],
+      env: { HOME: home, VIEWPORT_HOME: vphome },
       daemonHome: daemon,
-      denyRead: [path.join(dir, "secret-file"), path.join(dir, "missing")],
-      linux: { bwrap: "/opt/bwrap" },
+      denyRead: [path.join(dir, "secret-file")],
+      install: [],
     });
     expect(sandbox.backend).toBe("bwrap");
     const { command, args } = sandbox.wrap({
       command: "/bin/sh",
       args: ["-c", "x"],
       env: {},
-      cwd: dir,
+      cwd,
       state: claudeCodeState,
     });
-    expect(command).toBe("/opt/bwrap");
-    expect(args.slice(0, 9)).toEqual([
+    // The launcher ignores INT/TERM/HUP/QUIT so bwrap's monitor survives them; the relay reports the real exit.
+    expect(command).toBe("/bin/sh");
+    expect(args.slice(0, 3)).toEqual(["-c", `trap '' INT TERM HUP QUIT; exec "$0" "$@"`, "/opt/bwrap"]);
+    const argv = args.slice(3);
+    expect(argv.slice(0, 9)).toEqual([
       "--die-with-parent",
       "--unshare-pid",
       "--ro-bind",
@@ -218,17 +299,66 @@ describe("sandboxFor", () => {
       "--proc",
       "/proc",
     ]);
-    const joined = args.join(" ");
-    expect(joined).toContain(`--bind ${dir} ${dir}`);
-    expect(joined).toContain(`--bind ${path.join(home, ".claude.json")} ${path.join(home, ".claude.json")}`);
-    expect(joined).toContain(`--ro-bind ${path.join(home, ".claude", "settings.json")}`);
+    const joined = argv.join(" ");
+    const tmpReal = fs.realpathSync(os.tmpdir());
+    const realNested = fs.realpathSync(nested);
+    const config = claudeConfigDir(home, daemon);
+    expect(joined).toContain(`--bind ${cwd} ${cwd}`);
+    expect(joined).toContain(`--bind ${config} ${config}`);
+    expect(joined).toContain(`--ro-bind ${path.join(config, "settings.json")}`.slice(0, 10));
+    expect(joined).toContain(`--bind ${tmpReal} ${tmpReal}`);
+    // C1: parents of a deny root inside a writable tree become mount points, which cannot be renamed.
+    expect(joined).toContain(`--bind ${realNested} ${realNested}`);
+    expect(joined).toContain(`--bind ${path.join(realNested, "a")} ${path.join(realNested, "a")}`);
     expect(joined).toContain(`--tmpfs ${daemon} --remount-ro ${daemon}`);
+    expect(joined).toContain(`--tmpfs ${path.join(realNested, "a", "vphome")} --remount-ro`);
     expect(joined).toContain(`--tmpfs ${path.join(home, ".mozilla")}`);
     expect(joined).toContain(`--ro-bind /dev/null ${path.join(dir, "secret-file")}`);
-    expect(joined).not.toContain("missing");
-    expect(joined.indexOf("--tmpfs")).toBeGreaterThan(joined.lastIndexOf("--bind "));
-    expect(joined).toContain(`--bind ${fs.realpathSync(os.tmpdir())} ${fs.realpathSync(os.tmpdir())}`);
-    expect(args.slice(-6)).toEqual(["--chdir", dir, "--", "/bin/sh", "-c", "x"]);
+    expect(joined.indexOf("--tmpfs " + daemon)).toBeGreaterThan(joined.lastIndexOf("--bind "));
+    const chdir = argv.indexOf("--chdir");
+    expect(argv.slice(chdir, chdir + 5)).toEqual(["--chdir", cwd, "--", "/opt/node", "-e"]);
+    expect(argv[chdir + 5]).toBe(RELAY_SOURCE);
+    expect(argv[chdir + 6]).toMatch(/vpd-exit-[^/]+\/[0-9a-f]{32}\.json$/);
+    created.push(path.dirname(argv[chdir + 6]!)); // the daemon's status dir for this test daemon
+    expect(argv.slice(chdir + 7)).toEqual(["/bin/sh", "-c", "x"]);
+    // The daemon's own roots exist (0700) before the child starts.
+    for (const own of [path.join(home, ".viewport", "viewer"), path.join(home, ".viewport", "daemon")]) {
+      expect(fs.statSync(own).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  test("Linux: a missing deny root is hidden even if created later (shadowed parent or placeholder)", () => {
+    const home = tmp(process.cwd());
+    const cwd = tmp(process.cwd());
+    fs.mkdirSync(path.join(home, ".config", "other"), { recursive: true });
+    fs.symlinkSync("/etc", path.join(home, ".config", "link"));
+    const consoleHome = path.join(os.tmpdir(), `vpd-sbx-console-${process.pid}`, "c");
+    created.push(path.dirname(consoleHome));
+    const sandbox = sandboxFor({
+      platform: "linux",
+      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+      homes: [home],
+      env: { HOME: home, VIEWPORT_CONSOLE_HOME: consoleHome },
+      install: [],
+    });
+    const { command, args, release } = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
+    expect(command).toBe("/bin/sh");
+    created.push(path.dirname(args[args.indexOf("-e") + 2]!));
+    release?.();
+    const joined = args.join(" ");
+    const config = path.join(home, ".config");
+    // ~/.config exists but google-chrome does not: ~/.config is shadowed, its entries bound back as they were.
+    expect(joined).toContain(`--tmpfs ${config} `);
+    expect(joined).toContain(`--ro-bind ${path.join(config, "other")} ${path.join(config, "other")}`);
+    expect(joined).toContain(`--symlink /etc ${path.join(config, "link")}`);
+    expect(joined).toContain(`--remount-ro ${config}`);
+    // ~/.mozilla is missing and its parent is the home: the home is shadowed (bound back, never made writable).
+    expect(joined).toContain(`--tmpfs ${home} `);
+    expect(joined.indexOf(`--tmpfs ${home} `)).toBeLessThan(joined.indexOf(`--tmpfs ${config} `));
+    // A missing root inside a writable tree gets a 0700 placeholder that is then hidden.
+    const realConsole = path.join(fs.realpathSync(path.dirname(consoleHome)), "c");
+    expect(fs.statSync(realConsole).mode & 0o777).toBe(0o700);
+    expect(joined).toContain(`--tmpfs ${realConsole} --remount-ro ${realConsole}`);
   });
 
   test("bwrapArgv order is fixed", () => {
@@ -260,6 +390,217 @@ describe("sandboxFor", () => {
       "c",
       "a",
     ]);
+  });
+});
+
+describe("helpers", () => {
+  test("bwrapLauncher ignores the forwarded signals in sh, then execs bwrap", () => {
+    expect(bwrapLauncher("/b", ["x"])).toEqual({
+      command: "/bin/sh",
+      args: ["-c", `trap '' INT TERM HUP QUIT; exec "$0" "$@"`, "/b", "x"],
+    });
+  });
+
+  describe("relay status (advisory, hardened read)", () => {
+    const root = () => statusRoot(`t${process.pid}${Math.random().toString(16).slice(2, 8)}`, tmp());
+    const write = (dir: string, content: string) => {
+      const file = statusFileIn(dir);
+      fs.writeFileSync(file, content);
+      return file;
+    };
+
+    test("a strict { code, signal } is reported; the file is removed", async () => {
+      const dir = root();
+      const term = write(dir, JSON.stringify({ code: null, signal: "SIGTERM" }));
+      expect(await readRelayStatus(term)).toEqual({ exitCode: null, signal: "SIGTERM" });
+      expect(fs.existsSync(term)).toBe(false);
+      expect(fs.existsSync(dir)).toBe(true); // the daemon's dir stays, only the per-spawn file goes
+      expect(await readRelayStatus(write(dir, JSON.stringify({ code: 130, signal: null })))).toEqual({
+        exitCode: 130,
+        signal: null,
+      });
+    });
+
+    test("malformed or out-of-schema data falls back (undefined)", async () => {
+      const dir = root();
+      for (const bad of [
+        "not json",
+        "[]",
+        JSON.stringify({ code: 1 }),
+        JSON.stringify({ code: 1, signal: null, extra: 1 }),
+        JSON.stringify({ code: null, signal: "SIGNOPE" }),
+        JSON.stringify({ code: 1, signal: "rm -rf /" }),
+        JSON.stringify({ code: 300, signal: null }),
+        JSON.stringify({ code: 1.5, signal: null }),
+        JSON.stringify({ code: 1, signal: "SIGTERM" }),
+        JSON.stringify({ code: null, signal: null }),
+        JSON.stringify({ error: "ENOENT" }),
+      ]) {
+        expect(await readRelayStatus(write(dir, bad)), bad).toBeUndefined();
+      }
+      expect(parseStatus(null)).toBeUndefined();
+    });
+
+    test("a huge file, a symlink, a symlinked dir and a FIFO are refused without blocking", async () => {
+      const dir = root();
+      expect(await readRelayStatus(write(dir, `{"code":0,"signal":null}${" ".repeat(2_000_000)}`))).toBeUndefined();
+      const target = path.join(tmp(), "elsewhere.json");
+      fs.writeFileSync(target, JSON.stringify({ code: null, signal: "SIGKILL" }));
+      const link = statusFileIn(dir);
+      fs.symlinkSync(target, link);
+      expect(await readRelayStatus(link)).toBeUndefined();
+      expect(fs.existsSync(target)).toBe(true); // the link is removed, never its target
+      const realDir = tmp();
+      fs.writeFileSync(path.join(realDir, "a".repeat(32) + ".json"), JSON.stringify({ code: 0, signal: null }));
+      const linkedDir = path.join(tmp(), "linked");
+      fs.symlinkSync(realDir, linkedDir);
+      expect(await readRelayStatus(path.join(linkedDir, "a".repeat(32) + ".json"))).toBeUndefined();
+      const fifo = statusFileIn(dir);
+      expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+      const started = Date.now();
+      expect(await readRelayStatus(fifo, 300)).toBeUndefined();
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(fs.existsSync(fifo)).toBe(false);
+    });
+
+    test("the status dir is the daemon's own: swept of its own names on restart, never a symlink or loose", () => {
+      const base = tmp();
+      const key = `k${process.pid}`;
+      const first = statusRoot(key, base);
+      expect(fs.statSync(first).mode & 0o777).toBe(0o700);
+      const stale = statusFileIn(first);
+      fs.writeFileSync(stale, "{}");
+      fs.writeFileSync(path.join(first, "keep-me"), "x"); // not one of our names: untouched
+      expect(statusRoot(key, base)).toBe(first);
+      expect(fs.existsSync(stale)).toBe(false);
+      expect(fs.existsSync(path.join(first, "keep-me"))).toBe(true);
+      expect(statusFileIn(first)).not.toBe(statusFileIn(first)); // unique per spawn
+      const loose = path.join(base, `vpd-exit-${process.getuid!()}-loose`);
+      fs.mkdirSync(loose, { mode: 0o755 });
+      fs.chmodSync(loose, 0o755);
+      expect(statusRoot("loose", base)).not.toBe(loose);
+      const evil = tmp();
+      fs.symlinkSync(evil, path.join(base, `vpd-exit-${process.getuid!()}-evil`));
+      const chosen = statusRoot("evil", base);
+      expect(chosen).not.toBe(path.join(base, `vpd-exit-${process.getuid!()}-evil`));
+      expect(fs.lstatSync(chosen).isSymbolicLink()).toBe(false);
+      const released = statusFileIn(first);
+      fs.writeFileSync(released, "{}");
+      releaseStatus(released);
+      expect(fs.existsSync(released)).toBe(false);
+    });
+
+    test("without a report, 128+N is the signal the daemon sent, never one it did not", () => {
+      expect(inferSignal({ exitCode: 143, signal: null }, new Set(["SIGTERM", "SIGKILL"]))).toEqual({
+        exitCode: null,
+        signal: "SIGTERM",
+      });
+      expect(inferSignal({ exitCode: 143, signal: null }, new Set(["SIGINT"]))).toEqual({
+        exitCode: 143,
+        signal: null,
+      });
+      expect(inferSignal({ exitCode: 1, signal: null }, new Set(["SIGTERM"]))).toEqual({ exitCode: 1, signal: null });
+      expect(inferSignal({ exitCode: null, signal: "SIGKILL" }, new Set())).toEqual({
+        exitCode: null,
+        signal: "SIGKILL",
+      });
+    });
+  });
+
+  test("the relay mirrors the command's end and status (run here with plain node)", () => {
+    const dir = tmp();
+    const file = path.join(dir, "status.json");
+    const run = (script: string) =>
+      spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, process.execPath, "-e", script], {
+        env: { ...process.env, NODE_OPTIONS: "--no-warnings", VPD_NODE_OPTIONS: "" },
+      });
+    expect(run("process.exit(130)").status).toBe(130);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ code: 130, signal: null });
+    expect(run("process.kill(process.pid, 'SIGTERM')").status).toBe(143);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ code: null, signal: "SIGTERM" });
+    const out = spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, "/definitely/missing"], { encoding: "utf8" });
+    expect(out.status).toBe(127);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ error: "ENOENT" });
+  });
+
+  test("stop race: a SIGTERM during relay startup never leaves the command running", async () => {
+    const dir = tmp();
+    const marker = path.join(dir, "started");
+    for (let i = 0; i < 12; i++) {
+      const file = path.join(dir, `s${i}.json`);
+      fs.rmSync(marker, { force: true });
+      const relay = spawn(
+        process.execPath,
+        ["-e", RELAY_SOURCE, file, "/bin/sh", "-c", `echo > ${JSON.stringify(marker)}; exec sleep 30`],
+        { detached: true, stdio: "ignore" },
+      );
+      await delay(i * 4); // from "before the relay has handlers" to "the command is running"
+      process.kill(-relay.pid!, "SIGTERM");
+      const [code, signal] = await new Promise<[number | null, string | null]>((resolve) =>
+        relay.once("exit", (c, s) => resolve([c, s])),
+      );
+      await delay(20);
+      expect(spawnSync("kill", ["-0", `-${relay.pid}`]).status, `group ${i} still alive`).not.toBe(0);
+      // Either the relay died by SIGTERM before it could report, or it reported the command's SIGTERM.
+      const report = fs.existsSync(file)
+        ? (JSON.parse(fs.readFileSync(file, "utf8")) as { signal?: string })
+        : undefined;
+      if (report) expect(report.signal, `run ${i}`).toBe("SIGTERM");
+      else expect([code, signal], `run ${i}`).toEqual([null, "SIGTERM"]);
+    }
+  });
+
+  test("ancestorsOf lists every parent up to /; installRoots protects installed packages and node", () => {
+    expect(ancestorsOf("/a/b/c")).toEqual(["/a/b", "/a", "/"]);
+    const dir = tmp();
+    const pkg = path.join(dir, "node_modules", "@viewportai", "daemon");
+    fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+    const roots = installRoots(`file://${path.join(pkg, "dist", "index.js")}`, process.execPath);
+    expect(roots[0]).toBe(pkg);
+    expect(roots[1]).toBe(path.dirname(path.dirname(fs.realpathSync(process.execPath))));
+    const dev = installRoots(`file://${path.join(process.cwd(), "src", "sandbox", "index.ts")}`, "/missing/bin/node");
+    expect(dev).toEqual([]); // a dev checkout is where agents work
+  });
+});
+
+describe("runner plumbing", () => {
+  test("a failed spawn releases the sandbox's per-spawn state", async () => {
+    let released = 0;
+    const none = sandboxFor({ childIsolation: "none" });
+    const sandbox = {
+      ...none,
+      mode: "home" as const,
+      wrap: () => ({ command: "/definitely/missing/launcher", args: [], env: {}, release: () => void released++ }),
+    };
+    const { io } = recordingIO({ sandbox, env: { PATH: "/usr/bin:/bin" } });
+    const proc = startPipes({ command: "/bin/sh", args: [], cwd: os.tmpdir() }, io);
+    await expect(proc.exited).rejects.toMatchObject({ code: "daemon.runner_failed" });
+    expect(released).toBe(1);
+  });
+
+  test("terminateGroup says SIGTERM twice only when asked (a process stopped while starting)", async () => {
+    const run = async (resendTerm: boolean) => {
+      const sent: string[] = [];
+      let t = 0;
+      let alive = 4;
+      await terminateGroup(4242, 1_000, {
+        resendTerm,
+        now: () => t,
+        sleep: async (ms) => {
+          t += ms;
+          if (t >= 400) alive = 0;
+        },
+        kill: (_pid, signal) => {
+          if (signal === 0) {
+            if (!alive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+          } else sent.push(signal as string);
+        },
+      });
+      return sent;
+    };
+    expect(await run(false)).toEqual(["SIGTERM"]);
+    expect(await run(true)).toEqual(["SIGTERM", "SIGTERM"]);
   });
 });
 
@@ -316,21 +657,38 @@ describe("Linux probe", () => {
 });
 
 describe("runner state", () => {
-  test("claude-code: config dir, ~/.claude.json prefix, cache; settings read-only; CLAUDE_CONFIG_DIR honored", () => {
-    expect(claudeCodeState({ home: "/H", env: {}, platform: "darwin" })).toEqual({
-      writable: ["/H/.claude", { prefix: "/H/.claude.json" }, "/H/Library/Caches/claude-cli-nodejs"],
-      readOnly: ["/H/.claude/settings.json", "/H/.claude/settings.local.json"],
+  test("claude-code: its own config dir per daemon, seeded read-only, CLAUDE_CONFIG_DIR set by the state", () => {
+    const home = tmp();
+    fs.mkdirSync(path.join(home, "dotfiles"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".claude"));
+    fs.writeFileSync(path.join(home, "dotfiles", "settings.json"), '{"model":"x"}');
+    fs.symlinkSync(path.join(home, "dotfiles", "settings.json"), path.join(home, ".claude", "settings.json"));
+    const state = claudeCodeState({ home, env: {}, platform: "darwin", daemonHome: "/d1" });
+    const config = claudeConfigDir(home, "/d1");
+    expect(config).toMatch(new RegExp(`^${home}/\\.viewport/state/[0-9a-f]{12}/claude-code$`));
+    expect(claudeConfigDir(home, "/d2")).not.toBe(config);
+    expect(claudeConfigDir(home, undefined)).toBe(path.join(home, ".viewport", "state", "default", "claude-code"));
+    expect(state).toEqual({
+      writable: [config],
+      readOnly: SEEDED_CLAUDE_FILES.map((f) => path.join(config, f)),
+      env: { CLAUDE_CONFIG_DIR: config },
     });
-    const linux = claudeCodeState({ home: "/H", env: { CLAUDE_CONFIG_DIR: "/cfg" }, platform: "linux" });
-    expect(linux.writable).toEqual(["/cfg", { prefix: "/H/.claude.json" }, "/H/.cache/claude-cli-nodejs"]);
-    expect(claudeCodeState({ home: "/H", env: { CLAUDE_CONFIG_DIR: "rel" }, platform: "linux" }).writable?.[0]).toBe(
-      "/H/.claude",
-    );
+    // A dotfiles symlink is copied as a real, read-only file; a missing source leaves no stale copy.
+    const seeded = path.join(config, "settings.json");
+    expect(fs.lstatSync(seeded).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(seeded, "utf8")).toBe('{"model":"x"}');
+    expect(fs.statSync(seeded).mode & 0o777).toBe(0o444);
+    expect(fs.existsSync(path.join(config, "CLAUDE.md"))).toBe(false);
+    fs.writeFileSync(path.join(home, "cfg-settings"), "{}");
+    fs.mkdirSync(path.join(home, "cfg"));
+    fs.renameSync(path.join(home, "cfg-settings"), path.join(home, "cfg", "settings.json"));
+    claudeCodeState({ home, env: { CLAUDE_CONFIG_DIR: path.join(home, "cfg") }, platform: "linux", daemonHome: "/d1" });
+    expect(fs.readFileSync(seeded, "utf8")).toBe("{}"); // re-seeded from $CLAUDE_CONFIG_DIR, overwriting 0444
   });
 
   test("the state comes from the daemon's env, never the session's", () => {
     let seen: unknown;
-    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: ["/H"], env: { HOME: "/H" } });
+    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: ["/H"], env: { HOME: "/H" }, install: [] });
     sandbox.wrap({
       command: "c",
       args: [],
@@ -341,7 +699,24 @@ describe("runner state", () => {
         return {};
       },
     });
-    expect(seen).toEqual({ home: "/H", env: { HOME: "/H" }, platform: "darwin" });
+    expect(seen).toEqual({ home: "/H", env: { HOME: "/H" }, platform: "darwin", daemonHome: undefined });
+  });
+
+  test("H1: a read-only entry protects both a symlink's own path and its target", () => {
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, "target.json"), "{}");
+    fs.mkdirSync(path.join(dir, "w"));
+    fs.symlinkSync(path.join(dir, "target.json"), path.join(dir, "w", "link.json"));
+    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: ["/H"], env: { HOME: "/H" }, install: [] });
+    const { args } = sandbox.wrap({
+      command: "c",
+      args: [],
+      env: {},
+      cwd: path.join(dir, "w"),
+      state: () => ({ readOnly: [path.join(dir, "w", "link.json")] }),
+    });
+    expect(args[1]).toContain(`(literal ${sbplString(path.join(dir, "w", "link.json"))})`);
+    expect(args[1]).toContain(`(literal ${sbplString(path.join(dir, "target.json"))})`);
   });
 
   test("the Claude Code spawn goes through the sandbox and forwards stderr", async () => {

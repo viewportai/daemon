@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { takeEnvSecrets } from "../env.js";
 import { isDaemonError } from "../errors.js";
 import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/atomic.js";
 import type { Logger } from "../logger.js";
@@ -290,16 +291,17 @@ export const serveCommand: Command = {
     const { io, out, paths } = ctx;
     const config = daemonConfig(ctx);
     await ensurePrivateDir(paths.home);
+    const envTokens = takeEnvSecrets(io.env); // read once, gone from the environment before any child starts
     const tokens = {
       ...(config.relay?.tokenFile
         ? { token: await readSecretFile(config.relay.tokenFile, "relay-token-file") }
-        : io.env.VIEWPORT_DAEMON_RELAY_TOKEN
-          ? { token: io.env.VIEWPORT_DAEMON_RELAY_TOKEN }
+        : envTokens.VIEWPORT_DAEMON_RELAY_TOKEN
+          ? { token: envTokens.VIEWPORT_DAEMON_RELAY_TOKEN }
           : {}),
       ...(config.relay?.viewerTokenFile
         ? { viewerToken: await readSecretFile(config.relay.viewerTokenFile, "relay-viewer-token-file") }
-        : io.env.VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN
-          ? { viewerToken: io.env.VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN }
+        : envTokens.VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN
+          ? { viewerToken: envTokens.VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN }
           : {}),
     };
     const logger = lineLogger(io, config.logLevel);
@@ -680,6 +682,7 @@ function statusCommandFor(doctor: boolean): Command {
       const sameDaemon = state?.daemon_id === hello.daemon.id ? state : undefined;
       const warnings: string[] = [];
       if (hello.child_isolation === "none") warnings.push(NO_ISOLATION_WARNING);
+      for (const r of hello.runners) if (!r.available && r.reason) warnings.push(`${r.name}: ${r.reason}`);
       if (sameDaemon?.test_runners || hello.runners.some((r) => r.name === TEST_RUNNER_NAME)) {
         warnings.push(TEST_RUNNERS_WARNING);
       }

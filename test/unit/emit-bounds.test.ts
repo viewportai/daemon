@@ -4,8 +4,8 @@ import type { Logger } from "../../src/logger.js";
 import { MAX_EVENT_PUSH_BYTES } from "../../src/protocol/constants.js";
 import type { SessionEvent, SessionEventInit } from "../../src/protocol/events.js";
 import type { SessionInfo } from "../../src/protocol/info.js";
-import { eventRecord, shapeLarge } from "../../src/server/wire.js";
-import { MAX_EVENT_VALUES, MAX_STORED_EVENT_BYTES, SessionCore } from "../../src/session-core.js";
+import { eventRecord, fieldDigest, shapeLarge } from "../../src/server/wire.js";
+import { boundEvent, MAX_EVENT_VALUES, MAX_STORED_EVENT_BYTES, SessionCore } from "../../src/session-core.js";
 import { memoryStore } from "../../src/store/memory.js";
 import { budget } from "../timing.js";
 
@@ -117,7 +117,9 @@ describe("emit owns truncation and bounds every event (round 3 M2)", () => {
     expect(shapeMs).toBeLessThan(budget(100));
   });
 
-  test("args with 200k keys are over the value cap; at the cap, emit and shape stay under 100 ms", async () => {
+  // Round 4: a legitimate large result is not an error. The over-limit container is emptied like shaping step 3,
+  // its digest kept under the top-level field; the rest of the event stays. Bytes and depth stay hard refusals.
+  test("args with 100k keys are collapsed to {} with a digest; at the cap, emit and shape stay under 100 ms", async () => {
     const { session, stored } = await core();
     const keys = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i]));
     const tool = (args: Record<string, unknown>): SessionEventInit => ({
@@ -127,18 +129,69 @@ describe("emit owns truncation and bounds every event (round 3 M2)", () => {
       args,
       status: "started",
     });
-    const huge = keys(200_000);
+    const huge = keys(100_000);
     const atCap = keys(MAX_EVENT_VALUES - 10);
     const [, overMs] = timed(() => session.emit(tool(huge)));
     const [, emitMs] = timed(() => session.emit(tool(atCap)));
     const [over, kept] = await stored();
-    expect(over).toMatchObject({ type: "error", error: { details: { event_type: "tool_call", limit: "values" } } });
+    expect(over).toMatchObject({
+      type: "tool_call",
+      call_id: "c1",
+      tool_name: "Bash",
+      status: "started",
+      args: {},
+      truncated: true,
+      truncated_digests: { args: fieldDigest(huge) },
+    });
     expect(Object.keys((kept as { args: object }).args)).toHaveLength(MAX_EVENT_VALUES - 10);
     const [bytes, shapeMs] = timed(() => pushBytes(kept!));
     expect(bytes).toBeLessThanOrEqual(MAX_EVENT_PUSH_BYTES);
-    expect(overMs).toBeLessThan(budget(100));
+    // Collapsing walks the whole event and digests the dropped container (JCS sorts its 100k keys): linear in the
+    // event, which the 8 MiB cap bounds, so slower than the old early refusal but still bounded.
+    expect(overMs).toBeLessThan(budget(500));
     expect(emitMs).toBeLessThan(budget(100));
     expect(shapeMs).toBeLessThan(budget(100));
+  });
+
+  test("a result array of 60k items nested under one field is collapsed to []; the other fields stay", async () => {
+    const { session, stored } = await core();
+    const rows = Array.from({ length: 60_000 }, (_, i) => i);
+    session.emit({
+      type: "tool_call",
+      call_id: "c2",
+      tool_name: "Query",
+      args: { sql: "select *" },
+      status: "completed",
+      result: rows,
+    });
+    const [event] = await stored();
+    expect(event).toMatchObject({
+      type: "tool_call",
+      args: { sql: "select *" },
+      result: [],
+      truncated: true,
+      truncated_digests: { result: fieldDigest(rows) },
+    });
+  });
+
+  // L4: the walk stops at the value cap. Only the digest of the collapsed container reads all of it, once.
+  test("an over-limit container is walked only up to the cap, then read once for its digest", () => {
+    const n = 200_000;
+    let reads = 0;
+    const rows = new Proxy(
+      Array.from({ length: n }, (_, i) => i),
+      {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const bounded = boundEvent({ type: "tool_call", call_id: "c", tool_name: "Q", status: "completed", result: rows });
+    expect(bounded).toMatchObject({ ok: true, collapsed: ["result"] });
+    expect((bounded as { value: { result: unknown } }).value.result).toEqual([]);
+    // One pass for the digest plus at most the cap for the walk; an unbounded walk reads every item twice.
+    expect(reads).toBeLessThanOrEqual(n + MAX_EVENT_VALUES + 10);
   });
 
   test("an 8 MiB string with escapes and a plain one shape under 100 ms; nesting and cycles are refused", async () => {

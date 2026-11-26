@@ -31,9 +31,12 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
   child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
   child.stdin.on("error", () => {}); // EPIPE after the child closed stdin
   let exited = false;
+  const sent = new Set<string>(); // signals the daemon sent, for the sandbox's exit report
+  const startedAt = Date.now();
   const done = new Promise<RunnerExit>((resolve, reject) => {
     child.once("error", (error) => {
       exited = true;
+      wrapped.release?.();
       reject(
         new DaemonError("daemon.runner_failed", `Could not start ${JSON.stringify(spec.command)}: ${error.message}`, {
           cause: error,
@@ -46,7 +49,10 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
       exited = true;
       stdout.flush();
       stderr.flush();
-      resolve({ exitCode: code, signal });
+      // The label is advisory (a sandboxed command can misreport its end): it is only recorded, never acted on.
+      const raw = { exitCode: code, signal };
+      if (!wrapped.resolveExit) resolve(raw);
+      else wrapped.resolveExit(raw, sent).then(resolve, () => resolve(raw));
     });
   });
   const live = () => {
@@ -63,12 +69,16 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
     },
     async interrupt() {
       const pid = live();
+      sent.add("SIGINT");
       if (posix) signalProcessGroup(pid, "SIGINT");
       else child.kill("SIGINT");
     },
     async stop(graceMs) {
       if (!exited && child.pid !== undefined) {
-        if (posix) await terminateGroup(child.pid, graceMs);
+        sent.add("SIGTERM").add("SIGKILL");
+        // A bwrap session stopped right after it started may still be in its relay's startup: say SIGTERM twice.
+        const resendTerm = wrapped.resolveExit !== undefined && Date.now() - startedAt < 1_000;
+        if (posix) await terminateGroup(child.pid, graceMs, { resendTerm });
         else child.kill();
       }
       await done.catch(() => {});

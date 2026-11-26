@@ -4,6 +4,7 @@
  */
 import { DAEMON_VERSION } from "../server/serve.js";
 import { commandHelp, parseArgs } from "./args.js";
+import { claudeTokenCommand } from "./claude-token.js";
 import { type Command, doctorCommand, downCommand, serveCommand, statusCommand, upCommand } from "./daemon.js";
 import { CliError, EXIT, EXIT_CODES_HELP } from "./exit.js";
 import { type CliIO, resolveHome } from "./io.js";
@@ -38,12 +39,14 @@ export const COMMANDS: Record<string, Command> = {
   pair: pairCommand,
   "peers ls": peersLsCommand,
   "peers revoke": peersRevokeCommand,
+  "claude-token": claudeTokenCommand,
 };
 
 const GROUPS: [string, string[]][] = [
   ["Daemon", ["up", "down", "serve", "status", "doctor"]],
   ["Sessions", ["run", "start", "ls", "attach", "stop", "approve", "deny"]],
   ["Pairing", ["pair", "peers ls", "peers revoke"]],
+  ["Agents", ["claude-token"]],
 ];
 
 export function overallHelp(): string {

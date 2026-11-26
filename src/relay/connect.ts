@@ -2,6 +2,7 @@ import { type RawData, WebSocket } from "ws";
 import { fromBase64Url, toBase64Url } from "../channel/bytes.js";
 import { daemonIdOf } from "../channel/identity.js";
 import type { FramePipe } from "../channel/pipe.js";
+import { envSecret } from "../env.js";
 import { DaemonError } from "../errors.js";
 import { type Logger, silentLogger } from "../logger.js";
 import type { ErrorShape } from "../protocol/common.js";
@@ -207,7 +208,7 @@ class Link implements RelayLink {
     this.#ownServer = ownServer;
     this.#o = options;
     this.#logger = options.logger ?? silentLogger;
-    this.#token = options.token ?? process.env.VIEWPORT_DAEMON_RELAY_TOKEN ?? undefined;
+    this.#token = options.token ?? envSecret("VIEWPORT_DAEMON_RELAY_TOKEN") ?? undefined;
   }
 
   get server(): DaemonServer {

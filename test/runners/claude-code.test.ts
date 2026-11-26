@@ -143,6 +143,8 @@ function fakeClaude(...scripts: Step[][]) {
 function supervisorWith(fake: { query: ClaudeQuery }, options: Parameters<typeof createTestSupervisor>[0] = {}) {
   return createTestSupervisor({
     runners: [claudeCodeRunner({ loadQuery: async () => fake.query })],
+    // A scripted SDK spawns nothing; sandboxed auth has its own tests (test/sandbox).
+    sandbox: { childIsolation: "none" },
     ...options,
   });
 }
@@ -395,7 +397,7 @@ describe("claude-code runner: exit and errors", () => {
     const probe = await runner.probe();
     expect(probe).toMatchObject({ name: "claude-code", available: false, capabilities: { approvals: true } });
     expect(probe.reason).toContain("npm install @anthropic-ai/claude-agent-sdk");
-    const supervisor = createTestSupervisor({ runners: [runner] });
+    const supervisor = createTestSupervisor({ runners: [runner], sandbox: { childIsolation: "none" } });
     const res = await supervisor.run("claude-code", { prompt: "x" });
     expect(res.status).toBe("failed");
     expect(ofType(res.events, "error")[0]!.error.code).toBe("daemon.runner_unavailable");

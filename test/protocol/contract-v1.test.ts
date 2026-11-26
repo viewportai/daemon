@@ -164,12 +164,12 @@ describe("supervisor: tenant and list filters", () => {
     const { createTestSupervisor, fakeRunner, say, exit } = await import("../../src/testing/index.js");
     const supervisor = await createTestSupervisor({ runners: [fakeRunner("agent", [say("hi"), exit(0)])] });
     try {
-      const a = await supervisor.start("agent", { cwd: "/", tenant: "acme" });
-      await supervisor.start("agent", { cwd: "/", tenant: "zeta" });
+      const a = await supervisor.start("agent", { cwd: "/tmp", tenant: "acme" });
+      await supervisor.start("agent", { cwd: "/tmp", tenant: "zeta" });
       expect(a.info.tenant).toBe("acme");
       expect((await supervisor.list({ tenant: "acme" })).map((s) => s.id)).toEqual([a.id]);
       expect(await supervisor.list({ pendingApprovals: true })).toEqual([]);
-      await expect(supervisor.start("agent", { cwd: "/", tenant: "not ok" })).rejects.toThrow();
+      await expect(supervisor.start("agent", { cwd: "/tmp", tenant: "not ok" })).rejects.toThrow();
     } finally {
       await supervisor.close();
     }

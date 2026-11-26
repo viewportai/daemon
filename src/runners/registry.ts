@@ -1,6 +1,6 @@
 import { DaemonError } from "../errors.js";
 import type { RunnerInfo } from "../protocol/info.js";
-import type { AnyRunner } from "./types.js";
+import type { AnyRunner, RunnerContext } from "./types.js";
 
 /** Runners by name. Later registrations override earlier ones (user runners over built-ins). */
 export class RunnerRegistry {
@@ -26,11 +26,16 @@ export class RunnerRegistry {
   }
 
   /** Probe every runner. A probe that throws reports the runner unavailable. */
-  async probeAll(): Promise<RunnerInfo[]> {
+  /** Every registered runner. */
+  all(): AnyRunner[] {
+    return [...this.#runners.values()];
+  }
+
+  async probeAll(context?: RunnerContext): Promise<RunnerInfo[]> {
     return Promise.all(
       [...this.#runners.values()].map(async (runner) => {
         try {
-          return await runner.probe();
+          return await runner.probe(context);
         } catch (error) {
           return {
             name: runner.name,

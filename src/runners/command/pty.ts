@@ -66,14 +66,22 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     env: { TERM: "xterm-256color", ...io.env },
     cwd: spec.cwd,
   });
-  const handle = pty.spawn(wrapped.command, wrapped.args, {
-    name: "xterm-256color",
-    cols: spec.cols,
-    rows: spec.rows,
-    cwd: spec.cwd,
-    env: wrapped.env,
-    encoding: null,
-  });
+  let handle: PtyHandle;
+  try {
+    handle = pty.spawn(wrapped.command, wrapped.args, {
+      name: "xterm-256color",
+      cols: spec.cols,
+      rows: spec.rows,
+      cwd: spec.cwd,
+      env: wrapped.env,
+      encoding: null,
+    });
+  } catch (error) {
+    wrapped.release?.();
+    throw error;
+  }
+  const sent = new Set<string>(); // signals the daemon sent, for the sandbox's exit report
+  const startedAt = Date.now();
   const chunker = new OutputChunker((piece) => io.emit({ type: "output", stream: "pty", ...piece }));
   let exited = false;
   handle.onData((data) => chunker.push(typeof data === "string" ? new TextEncoder().encode(data) : data));
@@ -83,7 +91,10 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
       // node-pty can report exit before the last read drains; let pending data callbacks run first.
       setImmediate(() => {
         chunker.flush();
-        resolve(signal ? { exitCode: null, signal: SIGNALS[signal] ?? `SIG${signal}` } : { exitCode, signal: null });
+        const raw = signal ? { exitCode: null, signal: SIGNALS[signal] ?? `SIG${signal}` } : { exitCode, signal: null };
+        // The label is advisory (a sandboxed command can misreport its end): it is only recorded, never acted on.
+        if (!wrapped.resolveExit) resolve(raw);
+        else wrapped.resolveExit(raw, sent).then(resolve, () => resolve(raw));
       });
     });
   });
@@ -102,10 +113,15 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     },
     async interrupt() {
       live();
+      sent.add("SIGINT");
       handle.write("\x03"); // what Ctrl-C does: the line discipline signals the foreground job
     },
     async stop(graceMs) {
-      if (!exited) await terminateGroup(handle.pid, graceMs);
+      if (!exited) {
+        sent.add("SIGTERM").add("SIGKILL");
+        const resendTerm = wrapped.resolveExit !== undefined && Date.now() - startedAt < 1_000;
+        await terminateGroup(handle.pid, graceMs, { resendTerm });
+      }
       await done;
     },
   };

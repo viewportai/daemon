@@ -154,3 +154,84 @@ export function tempRoots(platform: NodeJS.Platform, env: Env): string[] {
 export function uniqueReal(paths: readonly string[], realpath?: (p: string) => string): string[] {
   return [...new Set(paths.map((p) => realpathLoose(p, realpath)))];
 }
+
+/**
+ * Files and directories that run code later, outside the sandbox: login and shell startup files, launch agents and
+ * user units, git config (hooks paths, fsmonitor), Claude Code's own config. Children never write them, whatever
+ * the cwd (review C2). Relative to each home; `{config}` as in {@link expandUnderHome}.
+ */
+export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", readonly string[]>> = {
+  common: [
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".config/fish",
+    ".gitconfig",
+    "{config}/git",
+    ".ssh",
+    ".claude",
+    ".claude.json",
+  ],
+  darwin: ["Library/LaunchAgents", "Library/Application Support/com.apple.backgroundtaskmanagementagent"],
+  linux: [
+    "{config}/systemd",
+    ".local/share/systemd",
+    "{config}/autostart",
+    "{config}/environment.d",
+    ".pam_environment",
+    ".xprofile",
+    ".xsessionrc",
+  ],
+};
+
+export function persistencePaths(platform: NodeJS.Platform, homes: readonly string[], env: Env): string[] {
+  const relative = [
+    ...PERSISTENCE_PATHS.common,
+    ...(platform === "darwin" ? PERSISTENCE_PATHS.darwin : []),
+    ...(platform === "linux" ? PERSISTENCE_PATHS.linux : []),
+  ];
+  return homes.flatMap((home) => relative.map((r) => expandUnderHome(r, home, env)));
+}
+
+/**
+ * Where the daemon's own code lives, when it is an installed package (a path through `node_modules`), and the
+ * Node.js install that runs it. A dev checkout is not protected: agents work on it.
+ */
+export function installRoots(moduleUrl: string, execPath: string = process.execPath): string[] {
+  const roots: string[] = [];
+  let dir = path.dirname(new URL(moduleUrl).pathname);
+  for (let i = 0; i < 6 && dir !== path.dirname(dir); i++, dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, "package.json"))) {
+      if (dir.split(path.sep).includes("node_modules")) roots.push(dir);
+      break;
+    }
+  }
+  try {
+    const prefix = path.dirname(path.dirname(fs.realpathSync(execPath)));
+    if (prefix !== "/" && prefix !== "/usr") roots.push(prefix);
+  } catch {
+    // no node binary path: nothing to protect
+  }
+  return roots;
+}
+
+/** Every proper ancestor of `p`, nearest first, up to and including `/`. */
+export function ancestorsOf(p: string): string[] {
+  const out: string[] = [];
+  for (let dir = path.dirname(p); ; dir = path.dirname(dir)) {
+    out.push(dir);
+    if (dir === path.dirname(dir)) return out;
+  }
+}
+
+/** `child` is `parent` or inside it. */
+export function within(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+}

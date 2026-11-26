@@ -60,3 +60,40 @@ export function childEnv(
   }
   return { ...env, ...policy.set, ...sessionEnv };
 }
+
+/** Daemon secrets that may arrive through the environment. Token files are the recommended path. */
+export const SECRET_ENV_KEYS = ["VIEWPORT_DAEMON_RELAY_TOKEN", "VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN"] as const;
+
+const taken = new Map<string, string>();
+
+/**
+ * Read the secret variables once and delete them from `env` (default `process.env`), so no child spawned later can
+ * inherit them, whatever scrubbing policy is in effect. Values stay readable through {@link envSecret}. Call it at
+ * startup, before any child exists. It cannot erase the process's original environment block (on Linux
+ * `/proc/<pid>/environ`, hidden from children by the PID namespace; macOS does not expose other processes' environment);
+ * prefer `--relay-token-file`.
+ */
+export function takeEnvSecrets(
+  env: Record<string, string | undefined> = process.env,
+  keys: readonly string[] = SECRET_ENV_KEYS,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of keys) {
+    const value = env[key];
+    if (value !== undefined && value.length > 0) {
+      taken.set(key, value);
+      out[key] = value;
+    }
+    delete env[key];
+  }
+  for (const key of keys) if (out[key] === undefined && taken.has(key)) out[key] = taken.get(key)!;
+  return out;
+}
+
+/** A secret taken by {@link takeEnvSecrets}, or the variable if it was never taken. */
+export function envSecret(
+  key: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  return taken.get(key) ?? env[key];
+}

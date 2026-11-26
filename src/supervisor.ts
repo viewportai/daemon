@@ -21,6 +21,7 @@ import { RunnerRegistry } from "./runners/registry.js";
 import type {
   AnyRunner,
   CommonStartOptions,
+  RunnerContext,
   RunnerExit,
   RunnerIO,
   RunnerOptions,
@@ -183,7 +184,9 @@ class SupervisorImpl implements Supervisor, SessionControl {
     this.#clock = options.clock ?? systemClock;
     this.#ids = options.ids ?? ulidIds(this.#clock);
     this.#logger = options.logger ?? silentLogger;
-    this.#store = options.store ?? (options.home ? fileStore(options.home, { clock: this.#clock }) : memoryStore());
+    this.#store =
+      options.store ??
+      (options.home ? fileStore(options.home, { clock: this.#clock, logger: this.#logger }) : memoryStore());
     this.#registry = new RunnerRegistry([commandRunner(), claudeCodeRunner(), ...(options.runners ?? [])]);
     this.#maxSessions = options.maxSessions ?? 16;
     this.#broker = new ApprovalBroker({
@@ -272,9 +275,18 @@ class SupervisorImpl implements Supervisor, SessionControl {
     }
   }
 
+  #context(sessionEnv?: Readonly<Record<string, string>>): RunnerContext {
+    return {
+      sandbox: this.sandbox,
+      env: this.options.baseEnv ?? process.env,
+      daemonHome: this.options.home,
+      ...(sessionEnv ? { sessionEnv } : {}),
+    };
+  }
+
   async runners(): Promise<RunnerInfo[]> {
     await this.#ready;
-    const infos = await this.#registry.probeAll();
+    const infos = await this.#registry.probeAll(this.#context());
     const sandbox = this.sandbox;
     if (sandbox.available) return infos;
     // Fail closed (wire 7): no runner is available without the sandbox, and the reason names the fix.
@@ -351,6 +363,15 @@ class SupervisorImpl implements Supervisor, SessionControl {
     const runnerOptions = Object.fromEntries(Object.entries(options).filter(([k]) => !COMMON_KEYS.has(k)));
     const parsed = runner.parseOptions ? runner.parseOptions(runnerOptions) : runnerOptions;
     const cwd = path.resolve(common.cwd ?? process.cwd());
+    sandbox.checkCwd(cwd); // review C2: never $HOME, /, or a parent of a denied or protected root
+    // Secrets every runner holds are scrubbed from all children; the starting runner may refuse (unauthenticated).
+    for (const r of this.#registry.all()) {
+      const pre = r.preflight?.(this.#context(common.env));
+      for (const secret of pre?.secrets ?? []) this.addSecret(secret);
+      if (r === runner && pre?.problem) {
+        throw new DaemonError("daemon.runner_unavailable", pre.problem, { details: { runner: runner.name } });
+      }
+    }
     const optional = <K extends keyof CommonStartOptions>(k: K) => (common[k] === undefined ? {} : { [k]: common[k] });
 
     if (this.#running() + this.#reserved >= this.#maxSessions) {
@@ -483,7 +504,15 @@ class SupervisorImpl implements Supervisor, SessionControl {
     return session;
   }
 
-  /** Exit event, deny open approvals, terminal status. Idempotent. */
+  /**
+   * Exit event, deny open approvals, terminal status. Idempotent.
+   *
+   * `outcome.exit` (code and signal) is ADVISORY for sandboxed children: on Linux it comes from the relay's status
+   * file, which the command itself can rewrite. Nothing here branches on it: the status is `failed` on a runner
+   * error, `stopped` when the daemon stopped it, else `exited`; open approvals are denied unconditionally; there is
+   * no restart or backoff. The label is only recorded (the exit event, `SessionInfo`, the store, the trajectory and
+   * receipts), so a forged value only misdescribes the child's own end, as choosing that exit code would.
+   */
   #finish(live: Live, outcome: { exit?: RunnerExit; error?: unknown }): void {
     const { core } = live;
     if (core.terminal) return;

@@ -42,6 +42,8 @@ const fakeQuery: ClaudeQuery = ({ options }) => {
 };
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-"));
+// The agent works in a project directory of its own: never inside the daemon home, which children cannot touch.
+const project = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-project-"));
 const clock = new FakeClock();
 // A real restart uses fresh ULIDs. One SequentialIds across both daemons keeps this transcript stable.
 const ids = new SequentialIds();
@@ -66,7 +68,7 @@ const paired = await pair((await first.server.pair()).link, viewer);
 const daemonId = paired.daemon.id;
 
 // An interactive session (no prompt): one turn, then it waits for more input. It is live when the daemon dies.
-const live = await paired.startSession({ runner: "claude-code", cwd: home });
+const live = await paired.startSession({ runner: "claude-code", cwd: project });
 let turnsDone = 0;
 for await (const event of live.events()) {
   if (event.type === "status" && event.status === "waiting_input") {
@@ -104,7 +106,7 @@ for await (const event of client.session(old.id).events({ afterSeq: old.last_seq
 // #region resume
 const start = {
   runner: "claude-code",
-  cwd: home,
+  cwd: project,
   prompt: "Fix it and run the test again.",
   resume: old.agent_session_id, // the Claude session to continue
   idempotency_key: `resume:${old.id}`, // a retried start returns the same session instead of forking it
@@ -132,3 +134,4 @@ client.close();
 await second.server.close();
 await second.supervisor.close();
 await fs.rm(home, { recursive: true, force: true });
+await fs.rm(project, { recursive: true, force: true });

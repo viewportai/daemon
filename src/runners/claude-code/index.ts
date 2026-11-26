@@ -1,23 +1,23 @@
-import { spawn } from "node:child_process";
-import path from "node:path";
-import type {
-  CanUseTool,
-  Options,
-  PermissionResult,
-  SDKMessage,
-  SpawnedProcess,
-  SpawnOptions,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ClockTimer } from "../../clock.js";
 import type { RunnerInfo } from "../../protocol/info.js";
-import type { RunnerStateFn } from "../../sandbox/index.js";
 import { startConversation } from "../agent/conversation.js";
 import { lazySdk, type SdkLoader } from "../agent/load.js";
 import type { Runner, RunnerIO, RunnerProcess, RunnerStartSpec } from "../types.js";
+import { claudeAuthProblem, readClaudeToken } from "./auth.js";
 import { ClaudeEventMapper, resultError } from "./events.js";
 import { type ClaudeCodeOptions, parseClaudeCodeOptions } from "./options.js";
+import { sandboxedClaudeSpawn } from "./sandbox.js";
 
+export {
+  CLAUDE_AUTH_FIX,
+  claudeAuthProblem,
+  claudeTokenPath,
+  readClaudeToken,
+  writeClaudeToken,
+} from "./auth.js";
 export type { ClaudeCodeOptions } from "./options.js";
+export { claudeCodeState, claudeConfigDir, SEEDED_CLAUDE_FILES, sandboxedClaudeSpawn } from "./sandbox.js";
 
 /** The part of a live SDK `Query` this runner uses. */
 export interface ClaudeQueryHandle extends AsyncIterable<SDKMessage> {
@@ -31,65 +31,17 @@ export type ClaudeQuery = (params: { prompt: string; options?: Options }) => Cla
 export interface ClaudeCodeRunnerOptions {
   /** Injectable for tests. Default: `query` from `@anthropic-ai/claude-agent-sdk`, imported on first use. */
   loadQuery?: SdkLoader<ClaudeQuery>;
+  /**
+   * Check that sandboxed Claude Code can authenticate before a session starts (`probe` and `preflight`). Default:
+   * on for the real SDK, off when `loadQuery` is injected (a scripted SDK starts no Claude Code).
+   */
+  checkAuth?: boolean;
 }
 
 const PACKAGE = "@anthropic-ai/claude-agent-sdk";
 const CAPABILITIES = { terminal: false, approvals: true, structured_events: true, resume: true, updated_input: true };
 /** How long an interrupted turn may wind down after `interrupt()` before its query is aborted. */
 export const INTERRUPT_GRACE_MS = 5_000;
-
-/**
- * Claude Code's own state, writable inside the sandbox: its config dir (`~/.claude` or `$CLAUDE_CONFIG_DIR`),
- * `~/.claude.json` and its atomic-write siblings, and its cache. The user settings files stay read-only: they can
- * define hooks, which would run unsandboxed the next time you start `claude` yourself.
- */
-export const claudeCodeState: RunnerStateFn = ({ home, env, platform }) => {
-  const config =
-    env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)
-      ? env.CLAUDE_CONFIG_DIR
-      : path.join(home, ".claude");
-  const cache =
-    platform === "darwin"
-      ? path.join(home, "Library", "Caches", "claude-cli-nodejs")
-      : path.join(home, ".cache", "claude-cli-nodejs");
-  return {
-    writable: [config, { prefix: path.join(home, ".claude.json") }, cache],
-    readOnly: [path.join(config, "settings.json"), path.join(config, "settings.local.json")],
-  };
-};
-
-/**
- * The SDK's `spawnClaudeCodeProcess`: the same spawn the SDK does, through the sandbox. `stderr` is forwarded to
- * `onStderr` because the SDK's own `stderr` option only applies to its built-in spawn.
- */
-export function sandboxedClaudeSpawn(
-  io: Pick<RunnerIO, "sandbox">,
-  cwd: string,
-  onStderr: (data: string) => void,
-): (options: SpawnOptions) => SpawnedProcess {
-  return (options) => {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
-    const dir = options.cwd ?? cwd;
-    const wrapped = io.sandbox.wrap({
-      command: options.command,
-      args: options.args,
-      env,
-      cwd: dir,
-      state: claudeCodeState,
-    });
-    const child = spawn(wrapped.command, wrapped.args, {
-      cwd: dir,
-      env: wrapped.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      signal: options.signal,
-      windowsHide: true,
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", onStderr);
-    return child;
-  };
-}
 
 /**
  * `claude-code`: Claude Code through the Claude Agent SDK. Every tool call the SDK asks about goes through the
@@ -102,15 +54,24 @@ export function claudeCodeRunner(options: ClaudeCodeRunnerOptions = {}): Runner<
     PACKAGE,
     options.loadQuery ?? (async () => (await import("@anthropic-ai/claude-agent-sdk")).query),
   );
+  const checkAuth = options.checkAuth ?? options.loadQuery === undefined;
   return {
     name: "claude-code",
-    async probe(): Promise<RunnerInfo> {
+    async probe(context): Promise<RunnerInfo> {
       try {
         await loadQuery();
-        return { name: "claude-code", available: true, capabilities: CAPABILITIES };
       } catch (error) {
         return { name: "claude-code", available: false, reason: (error as Error).message, capabilities: CAPABILITIES };
       }
+      const problem = context && checkAuth ? claudeAuthProblem(context) : undefined;
+      return problem
+        ? { name: "claude-code", available: false, reason: problem, capabilities: CAPABILITIES }
+        : { name: "claude-code", available: true, capabilities: CAPABILITIES };
+    },
+    preflight(context) {
+      const problem = checkAuth ? claudeAuthProblem(context) : undefined;
+      const token = readClaudeToken(context.daemonHome);
+      return { ...(problem ? { problem } : {}), ...(token ? { secrets: [token] } : {}) };
     },
     parseOptions: parseClaudeCodeOptions,
     async start(spec, io) {

@@ -4,7 +4,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, test, vi } from "vitest";
 import { systemClock } from "../../src/clock.js";
-import { childEnv, MINIMAL_ENV_KEYS } from "../../src/env.js";
+import { childEnv, envSecret, MINIMAL_ENV_KEYS, takeEnvSecrets } from "../../src/env.js";
 import { DaemonError, isDaemonError, toErrorShape } from "../../src/errors.js";
 import { toTrajectory } from "../../src/events.js";
 import { loadOrCreateIdentityFile, readIdentityFile, writeIdentityFile } from "../../src/identity-file.js";
@@ -63,6 +63,18 @@ describe("env", () => {
       { secrets: [secret] },
     );
     expect(env).toEqual({ NEAR: secret.slice(0, -1), KEEP: "unrelated" });
+  });
+  test("takeEnvSecrets reads relay tokens once and removes them from the environment", () => {
+    const env: Record<string, string | undefined> = {
+      VIEWPORT_DAEMON_RELAY_TOKEN: "relay-secret-1",
+      VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN: "",
+      KEEP: "1",
+    };
+    expect(takeEnvSecrets(env)).toEqual({ VIEWPORT_DAEMON_RELAY_TOKEN: "relay-secret-1" });
+    expect(env).toEqual({ KEEP: "1" });
+    expect(envSecret("VIEWPORT_DAEMON_RELAY_TOKEN", {})).toBe("relay-secret-1");
+    expect(takeEnvSecrets({})).toEqual({ VIEWPORT_DAEMON_RELAY_TOKEN: "relay-secret-1" }); // still known after
+    expect(envSecret("NEVER_TAKEN", { NEVER_TAKEN: "x" })).toBe("x");
   });
   test("minimal inheritance, drop rules, set and per-session env in that order", () => {
     expect(MINIMAL_ENV_KEYS).toContain("PATH");

@@ -1,14 +1,45 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DaemonError } from "../errors.js";
-import { bwrapArgv, type LinuxProbeOptions, type ProbeResult, probeBwrap } from "./linux.js";
+import {
+  bwrapArgv,
+  bwrapLauncher,
+  type ExitLabel,
+  inferSignal,
+  type LinuxProbeOptions,
+  type ProbeResult,
+  probeBwrap,
+  readRelayStatus,
+  releaseStatus,
+  type ShadowEntry,
+  statusFileIn,
+  statusRoot,
+} from "./linux.js";
 import { SANDBOX_EXEC, sandboxExecArgv, sbplProfile } from "./macos.js";
-import { denyRoots, homesOf, realpathLoose, tempRoots, uniqueReal, type WritablePath } from "./paths.js";
+import {
+  ancestorsOf,
+  denyRoots,
+  homesOf,
+  installRoots,
+  persistencePaths,
+  realpathLoose,
+  tempRoots,
+  uniqueReal,
+  type WritablePath,
+  within,
+} from "./paths.js";
 
 export { sbplString } from "./macos.js";
-export { BROWSER_PROFILE_ROOTS, CREDENTIAL_PATHS, realpathLoose, type WritablePath } from "./paths.js";
+export {
+  BROWSER_PROFILE_ROOTS,
+  CREDENTIAL_PATHS,
+  PERSISTENCE_PATHS,
+  realpathLoose,
+  type WritablePath,
+} from "./paths.js";
 
 /** `hello.child_isolation` (wire 7). */
 export type ChildIsolation = "home" | "none";
@@ -40,23 +71,32 @@ export interface SandboxOptions extends SandboxConfig {
   realpath?: (p: string) => string;
   /** Injectable for tests (Linux). */
   linux?: LinuxProbeOptions;
+  /** Injectable for tests (Linux): the Node binary that runs the exit-status relay. Default `process.execPath`. */
+  node?: string;
+  /** Injectable for tests: trees never writable besides the persistence list. Default: {@link installRoots}. */
+  install?: readonly string[];
 }
 
-/** A runner's own state on disk: writable in addition to `cwd` and temp (for example `~/.claude`). */
+/** A runner's own state on disk: writable in addition to `cwd` and temp. */
 export interface RunnerState {
   writable?: readonly WritablePath[];
-  /** Files inside a writable tree that stay read-only (for example a settings file that can define hooks). */
+  /** Files inside a writable tree that stay read-only. A symlink's own path and its target are both protected. */
   readOnly?: readonly string[];
+  /** Set in the child's environment after the session's own `env`, so a session cannot move the state. */
+  env?: Readonly<Record<string, string>>;
 }
 
 /**
  * Where a runner keeps its state, from the daemon's own home and environment. Never from the session's `env`: a
- * controller could otherwise point `CLAUDE_CONFIG_DIR` at `~/Library/LaunchAgents` and make it writable.
+ * controller could otherwise point `CLAUDE_CONFIG_DIR` at `~/Library/LaunchAgents` and make it writable. It may
+ * create and seed the directories it returns; it runs once per spawn.
  */
 export type RunnerStateFn = (daemon: {
   home: string;
   env: Readonly<Record<string, string | undefined>>;
   platform: NodeJS.Platform;
+  /** The supervisor's home, if any (for per-daemon state). */
+  daemonHome: string | undefined;
 }) => RunnerState;
 
 /** One spawn, before wrapping. */
@@ -72,6 +112,18 @@ export interface Wrapped {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /**
+   * After the process ended: the command's real exit code and signal when the launcher can know them better than
+   * the process's own status (bwrap turns a signal death into 128+N). Undefined means use the process's status.
+   */
+  /**
+   * After the process ended: its exit as the daemon should report it, given its own status and the signals the
+   * daemon sent it (bwrap folds a signal death into 128+N; the relay reports the real end). ADVISORY: the command
+   * can misreport its end, as it can choose its exit code; never branch on it for policy.
+   */
+  resolveExit?: (raw: ExitLabel, sent: ReadonlySet<string>) => Promise<ExitLabel>;
+  /** Drop per-spawn state (the relay's status file) when the spawn failed. Idempotent. */
+  release?: () => void;
 }
 
 export interface Sandbox {
@@ -84,6 +136,13 @@ export interface Sandbox {
   readonly backend: "sandbox-exec" | "bwrap" | "none";
   /** Real paths children can neither read nor write. */
   readonly denied: readonly string[];
+  /** Real paths children can never write (persistence locations, the daemon's install), whatever the cwd. */
+  readonly protected: readonly string[];
+  /**
+   * Throws `daemon.invalid_request` for a session cwd that would make the policy meaningless: `/`, a home
+   * directory, anything inside a denied or protected root, or an ancestor of one (review C2).
+   */
+  checkCwd(cwd: string): void;
   /** The spawn to run instead. Identity when the mode is `"none"`. */
   wrap(spec: WrapSpec): Wrapped;
 }
@@ -96,9 +155,11 @@ const isDirectory = (p: string): boolean | undefined => {
   }
 };
 
+const unique = <T>(items: Iterable<T>): T[] => [...new Set(items)];
+
 /** Drop paths that sit inside another path of the list (the outer rule already covers them). */
 function outermost(paths: readonly string[]): string[] {
-  return paths.filter((p) => !paths.some((q) => q !== p && p.startsWith(q.endsWith(path.sep) ? q : q + path.sep)));
+  return paths.filter((p) => !paths.some((q) => q !== p && within(p, q)));
 }
 
 function probeSandboxExec(): ProbeResult {
@@ -144,26 +205,32 @@ function defaultProbe(platform: NodeJS.Platform, linux: LinuxProbeOptions): Prob
 /**
  * The child sandbox (wire 7, W9). With `"home"` every child runs under `sandbox-exec` (macOS) or `bwrap` (Linux):
  * no reads or writes of the daemon home, Console's home, `~/.viewport/viewer` or browser profiles; writes only to
- * the session `cwd`, the temp directory and the runner's state; on Linux a new PID namespace. Without a working
- * backend it is unavailable and {@link Sandbox.wrap} throws, so runners fail closed.
+ * the session `cwd`, the temp directory and the runner's state, never to persistence locations or the parents of a
+ * denied root; on Linux a new PID namespace. Without a working backend it is unavailable and {@link Sandbox.wrap}
+ * throws, so runners fail closed.
  */
 export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const mode = options.childIsolation ?? "home";
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const realpath = options.realpath;
-  const denied = outermost(
-    uniqueReal(
-      denyRoots({
-        platform,
-        homes: options.homes ?? homesOf(env),
-        env,
-        daemonHome: options.daemonHome,
-        denyRead: options.denyRead,
-        denyCredentials: options.denyCredentials,
-      }),
-      realpath,
-    ),
+  const real = (p: string) => realpathLoose(p, realpath);
+  const homes = options.homes ?? homesOf(env);
+  const denyLexical = denyRoots({
+    platform,
+    homes,
+    env,
+    daemonHome: options.daemonHome,
+    denyRead: options.denyRead,
+    denyCredentials: options.denyCredentials,
+  });
+  const denied = outermost(uniqueReal(denyLexical, realpath));
+  const protectLexical = unique([
+    ...persistencePaths(platform, homes, env),
+    ...(options.install ?? installRoots(import.meta.url)),
+  ]).map((p) => path.resolve(p));
+  const protectedReal = outermost(uniqueReal(protectLexical, realpath)).filter(
+    (p) => !denied.some((d) => within(p, d)),
   );
   if (mode === "none") {
     return {
@@ -171,20 +238,55 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       available: true,
       backend: "none",
       denied: [],
+      protected: [],
+      checkCwd() {},
       wrap: ({ command, args, env }) => ({ command, args: [...args], env }),
     };
   }
+
+  const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
+  const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical]);
+  /** Why `p` cannot be writable, or undefined when it can. */
+  const refusal = (p: string): string | undefined => {
+    for (const form of unique([path.resolve(p), real(p)])) {
+      if (form === path.parse(form).root) return "it is the filesystem root";
+      if (homesAll.includes(form)) return "it is your home directory";
+      const inside = roots.find((r) => within(form, r));
+      if (inside) return `it is inside ${inside}, which children may not write`;
+      const contains = roots.find((r) => within(r, form));
+      if (contains) return `it contains ${contains}, which children may not write`;
+    }
+    return undefined;
+  };
+  const checkCwd = (cwd: string): void => {
+    const why = refusal(cwd);
+    if (why) {
+      throw new DaemonError(
+        "daemon.invalid_request",
+        `The session cwd ${cwd} is not allowed under child isolation: ${why}. Use a project directory.`,
+        { details: { cwd } },
+      );
+    }
+  };
+
   const linux: LinuxProbeOptions = { path: env.PATH, ...options.linux };
   const probe = options.probe?.() ?? defaultProbe(platform, linux);
   const backend = platform === "darwin" ? "sandbox-exec" : platform === "linux" ? "bwrap" : "none";
-  if (!probe.ok) {
-    const reason = probe.reason;
+  const badAllow = (options.allowWrite ?? []).map((p) => [p, refusal(p)] as const).find(([, why]) => why);
+  const reason = !probe.ok
+    ? probe.reason
+    : badAllow
+      ? `sandbox.allowWrite entry ${badAllow[0]} is refused: ${badAllow[1]}`
+      : undefined;
+  if (reason !== undefined) {
     return {
       mode,
       available: false,
       reason,
       backend,
       denied,
+      protected: protectedReal,
+      checkCwd,
       wrap() {
         throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${reason}`, {
           details: { child_isolation: mode },
@@ -192,13 +294,26 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       },
     };
   }
+  const ok = probe as { ok: true; bwrap?: string };
   const temp = tempRoots(platform, env);
   const userHome = env.HOME && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
   const extraWrite = options.allowWrite ?? [];
-  const bwrap = platform === "linux" ? ((probe as { bwrap?: string }).bwrap ?? linux.bwrap ?? "bwrap") : "";
+  // Every parent of a denied or protected root, in both spellings (a symlinked HOME has two).
+  // A root reached through a symlink (a symlinked daemon home) also has the link itself write-denied: replacing the
+  // link would point the root's path somewhere the child controls.
+  const links = [...denyLexical, ...protectLexical].filter((p) => real(p) !== p);
+  const ancestors = unique([...roots.flatMap(ancestorsOf), ...links]).filter((a) => !denied.some((d) => within(a, d)));
+  const daemonOwned = unique(
+    [
+      options.daemonHome,
+      env.VIEWPORT_HOME,
+      ...homes.flatMap((h) => [path.join(h, ".viewport", "daemon"), path.join(h, ".viewport", "viewer")]),
+    ].filter((p): p is string => typeof p === "string" && p.length > 0),
+  );
 
   const wrap = (spec: WrapSpec): Wrapped => {
-    const state = spec.state?.({ home: userHome, env, platform }) ?? {};
+    checkCwd(spec.cwd);
+    const state = spec.state?.({ home: userHome, env, platform, daemonHome: options.daemonHome }) ?? {};
     const dirs = [spec.cwd, ...temp, ...extraWrite];
     const prefixes: string[] = [];
     for (const w of state.writable ?? []) {
@@ -206,29 +321,102 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       else prefixes.push(w.prefix);
     }
     const write = uniqueReal(dirs, realpath);
-    const readOnly = uniqueReal(state.readOnly ?? [], realpath);
+    const readOnly = unique((state.readOnly ?? []).flatMap((p) => [path.resolve(p), real(p)]));
+    const childEnv = { ...spec.env, ...state.env };
     if (platform === "darwin") {
-      const profile = sbplProfile({ deny: denied, write, writePrefix: uniqueReal(prefixes, realpath), readOnly });
-      return { command: SANDBOX_EXEC, args: sandboxExecArgv(profile, spec.command, spec.args), env: spec.env };
+      const profile = sbplProfile({
+        deny: denied,
+        write,
+        writePrefix: uniqueReal(prefixes, realpath),
+        readOnly,
+        protect: unique([...protectedReal, ...protectLexical]),
+        ancestors,
+      });
+      return { command: SANDBOX_EXEC, args: sandboxExecArgv(profile, spec.command, spec.args), env: childEnv };
     }
-    // bwrap can only mount over paths that exist. A missing deny root outside every writable tree cannot be
-    // created by the child; a missing prefix is bound once it exists (the next session).
-    const existing = (p: string) => isDirectory(p) !== undefined;
-    const prefixFiles = uniqueReal(prefixes, realpath).filter(existing);
+    return linuxWrap(spec, childEnv, write, prefixes, readOnly);
+  };
+
+  /**
+   * bwrap mounts only over paths that exist. The daemon's own roots are created (0700) first. Another missing root
+   * inside a writable tree gets an empty placeholder directory; outside one, its nearest existing parent is
+   * shadowed, so the root stays hidden if it is created while the child runs.
+   */
+  let statusDir: string | undefined;
+  const statusKey = options.daemonHome
+    ? createHash("sha256").update(real(options.daemonHome)).digest("hex").slice(0, 12)
+    : `pid${process.pid}`;
+  const linuxWrap = (
+    spec: WrapSpec,
+    childEnv: Record<string, string>,
+    write: string[],
+    prefixes: string[],
+    readOnly: string[],
+  ): Wrapped => {
+    for (const p of daemonOwned) {
+      if (isDirectory(p) === undefined) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
+    }
+    const writable = (p: string) => write.some((w) => within(p, w));
+    const shadowed = new Set<string>();
+    const deny: { path: string; directory: boolean }[] = [];
+    for (const d of denied) {
+      const directory = isDirectory(d);
+      if (directory !== undefined) {
+        deny.push({ path: d, directory });
+        continue;
+      }
+      const parent = ancestorsOf(d).find((a) => isDirectory(a));
+      if (!parent || parent === "/") continue;
+      if (writable(parent)) {
+        fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+        deny.push({ path: d, directory: true });
+      } else shadowed.add(parent);
+    }
+    const shadow = [...shadowed]
+      .sort((a, b) => a.length - b.length)
+      .map((dir) => ({
+        path: dir,
+        entries: fs.readdirSync(dir).map((name): ShadowEntry => {
+          const entry = path.join(dir, name);
+          return fs.lstatSync(entry).isSymbolicLink()
+            ? { path: entry, symlink: fs.readlinkSync(entry) }
+            : { path: entry };
+        }),
+      }));
+    const exists = (p: string) => isDirectory(p) !== undefined;
+    const prefixFiles = uniqueReal(prefixes, realpath).filter(exists);
+    const binds = outermost([...write, ...prefixFiles]).filter(exists);
+    const realAncestors = unique([...denied, ...protectedReal].flatMap(ancestorsOf));
+    // The relay's status file: unique per spawn, in the daemon's own 0700 dir (swept on first use).
+    statusDir ??= statusRoot(statusKey);
+    const statusFile = statusFileIn(statusDir);
+    const pin = realAncestors.filter((a) => exists(a) && writable(a) && !binds.includes(a));
     const argv = bwrapArgv(
       {
-        write: outermost([...write, ...prefixFiles]).filter(existing),
-        readOnly: readOnly.filter(existing),
-        deny: denied.flatMap((p) => {
-          const directory = isDirectory(p);
-          return directory === undefined ? [] : [{ path: p, directory }];
-        }),
+        shadow,
+        write: binds,
+        pin,
+        readOnly: unique([...readOnly.map(real), ...protectedReal.filter(writable)]).filter(exists),
+        deny,
       },
-      realpathLoose(spec.cwd, realpath),
+      real(spec.cwd),
       spec.command,
       spec.args,
+      { relay: { node: options.node ?? process.execPath, statusFile } },
     );
-    return { command: bwrap, args: argv, env: spec.env };
+    const launch = bwrapLauncher(ok.bwrap ?? linux.bwrap ?? "bwrap", argv);
+    const env = { ...childEnv };
+    if (env.NODE_OPTIONS !== undefined) {
+      env.VPD_NODE_OPTIONS = env.NODE_OPTIONS;
+      delete env.NODE_OPTIONS;
+    }
+    return {
+      ...launch,
+      env,
+      resolveExit: async (raw, sent) => (await readRelayStatus(statusFile)) ?? inferSignal(raw, sent),
+      release: () => releaseStatus(statusFile),
+    };
   };
-  return { mode, available: true, backend, denied, wrap };
+
+  return { mode, available: true, backend, denied, protected: protectedReal, checkCwd, wrap };
 }

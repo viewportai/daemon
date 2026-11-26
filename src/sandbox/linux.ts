@@ -1,34 +1,223 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
+export interface ShadowEntry {
+  /** Absolute path of an existing entry of the shadowed directory. */
+  path: string;
+  /** A symlink keeps its target; anything else is bound back read-only. */
+  symlink?: string;
+}
+
 export interface BwrapRules {
+  /**
+   * Directories covered by an empty tmpfs with their current entries bound back read-only, so a deny root that does
+   * not exist yet stays hidden if it is created while the child runs.
+   */
+  shadow?: readonly { path: string; entries: readonly ShadowEntry[] }[];
   /** Real paths that exist: bound read-write. */
   write: readonly string[];
-  /** Real paths that exist: directories get an empty tmpfs on top, files are replaced by `/dev/null`. */
-  deny: readonly { path: string; directory: boolean }[];
+  /** Ancestors of deny roots inside a writable tree, bound onto themselves: a mount point cannot be renamed (C1). */
+  pin?: readonly string[];
   /** Real paths inside a writable tree that stay read-only. */
   readOnly: readonly string[];
+  /** Real paths that exist: directories get an empty tmpfs on top, files are replaced by `/dev/null`. */
+  deny: readonly { path: string; directory: boolean }[];
+}
+
+/** Signals the launcher ignores so bwrap's monitor survives them; the relay's child gets them by default again. */
+export const FORWARDED_SIGNALS = ["INT", "TERM", "HUP", "QUIT"] as const;
+
+/**
+ * The relay between bwrap and the command (Node, the daemon's own binary). bwrap reports a command killed by
+ * signal N as exit code 128+N, which cannot be told apart from a command that exits 128+N itself; the relay writes
+ * the real `{ code, signal }` to a status file the daemon reads. Its own INT/TERM/HUP/QUIT handlers are no-ops: the
+ * group signal already reached the command, whose dispositions libuv reset to the defaults. `NODE_OPTIONS` is kept
+ * from the relay and restored for the command.
+ */
+export const RELAY_SOURCE = [
+  'const { spawn } = require("node:child_process"); const fs = require("node:fs"); const os = require("node:os");',
+  "const [file, cmd, ...args] = process.argv.slice(1);",
+  "let child; let early;",
+  // A stop or interrupt that lands while the relay starts up (before the command exists) ends it: never start a
+  // command whose signal was already delivered and lost.
+  'for (const s of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) process.on(s, () => { if (!child) early ??= s; });',
+  "const done = (status, code) => { try { fs.writeFileSync(file, JSON.stringify(status)); } catch {} process.exit(code); };",
+  "setImmediate(() => {",
+  "  if (early) return done({ code: null, signal: early }, 128 + os.constants.signals[early]);",
+  "  const env = { ...process.env }; if (env.VPD_NODE_OPTIONS !== undefined) { env.NODE_OPTIONS = env.VPD_NODE_OPTIONS; }",
+  "  delete env.VPD_NODE_OPTIONS;",
+  '  child = spawn(cmd, args, { stdio: "inherit", env });',
+  '  child.on("error", (e) => done({ error: e.code ?? String(e) }, 127));',
+  '  child.on("exit", (code, signal) => done({ code, signal }, code ?? 128 + (os.constants.signals[signal] ?? 0)));',
+  "});",
+].join(" ");
+
+export type ExitLabel = { exitCode: number | null; signal: string | null };
+
+const STATUS_NAME = /^[0-9a-f]{32}\.json$/;
+
+/**
+ * The daemon's own directory for relay status files: `<tmp>/vpd-exit-<uid>-<key>`, 0700, one per daemon home (so a
+ * restart can sweep what a crash left). It sits in the writable temp dir because the relay runs in the sandbox.
+ * Anything not exactly ours (a symlink, another owner, other permissions) is never used: a fresh private dir is.
+ * The sweep removes only entries named like ours, inside this one directory.
+ */
+export function statusRoot(key: string, tmp: string = os.tmpdir()): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const root = path.join(tmp, `vpd-exit-${uid}-${key}`);
+  const ours = (p: string): boolean => {
+    try {
+      const st = fs.lstatSync(p);
+      return st.isDirectory() && !st.isSymbolicLink() && st.uid === uid && (st.mode & 0o777) === 0o700;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    fs.mkdirSync(root, { mode: 0o700 });
+  } catch {
+    // exists: checked below
+  }
+  if (!ours(root)) return fs.mkdtempSync(path.join(tmp, `vpd-exit-${uid}-`));
+  for (const name of fs.readdirSync(root)) {
+    if (STATUS_NAME.test(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
+  }
+  return root;
+}
+
+/** A fresh, unique status file path under `root` (one per spawn). */
+export function statusFileIn(root: string): string {
+  return path.join(root, `${crypto.randomBytes(16).toString("hex")}.json`);
+}
+
+/** Remove one status file (exact path), ignoring errors. */
+export function releaseStatus(statusFile: string): void {
+  fs.rmSync(statusFile, { recursive: true, force: true });
+}
+
+/**
+ * The command's end as the relay saw it, or undefined: no relay, the relay itself was killed, or anything about the
+ * file is off. ADVISORY: the status dir is writable by the sandboxed command (same uid, inside temp), so the command
+ * can misreport how it ended, exactly as it can choose its own exit code. The daemon never branches on it for
+ * policy (see `#finish` in supervisor.ts). The read happens after the process ended, never follows a symlink
+ * (directory or file), never blocks on a FIFO (O_NONBLOCK, plus a 500 ms bound), reads at most 1 KiB, accepts only
+ * `{ code, signal }` of the right shapes, and removes the file.
+ */
+export async function readRelayStatus(statusFile: string, timeoutMs = 500): Promise<ExitLabel | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([readStatusFile(statusFile), timeout]);
+  } finally {
+    clearTimeout(timer);
+    releaseStatus(statusFile);
+  }
+}
+
+async function readStatusFile(statusFile: string): Promise<ExitLabel | undefined> {
+  try {
+    const dir = await fs.promises.lstat(path.dirname(statusFile));
+    if (!dir.isDirectory() || dir.isSymbolicLink()) return undefined;
+    const fh = await fs.promises.open(
+      statusFile,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    let raw: string;
+    try {
+      const st = await fh.stat();
+      if (!st.isFile() || st.size > 1024) return undefined;
+      const { buffer, bytesRead } = await fh.read(Buffer.alloc(1024), 0, 1024, 0);
+      raw = buffer.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await fh.close();
+    }
+    return parseStatus(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The strict schema: exactly `code` and `signal`; a known signal name, or an exit code 0..255. */
+export function parseStatus(value: unknown): ExitLabel | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !keys.includes("code") || !keys.includes("signal")) return undefined;
+  const { code, signal } = value as { code: unknown; signal: unknown };
+  const known = typeof signal === "string" && Object.hasOwn(os.constants.signals, signal);
+  if (signal !== null && !known) return undefined;
+  if (code !== null && !(typeof code === "number" && Number.isInteger(code) && code >= 0 && code <= 255)) {
+    return undefined;
+  }
+  if ((signal === null) === (code === null)) return undefined; // exactly one of them
+  return { exitCode: signal === null ? (code as number) : null, signal: signal as string | null };
+}
+
+/**
+ * When the relay could not report (it was killed before the command existed), bwrap's 128+N exit is the signal
+ * the daemon itself sent, if it sent one.
+ */
+export function inferSignal(
+  exit: { exitCode: number | null; signal: string | null },
+  sent: ReadonlySet<string>,
+): { exitCode: number | null; signal: string | null } {
+  if (exit.signal !== null || exit.exitCode === null || exit.exitCode <= 128) return exit;
+  for (const name of sent) {
+    if ((os.constants.signals as Record<string, number>)[name] === exit.exitCode - 128)
+      return { exitCode: null, signal: name };
+  }
+  return exit;
 }
 
 /**
  * `bwrap` arguments: the whole filesystem read-only, a fresh `/dev` and `/proc`, a new PID namespace (the daemon is
- * not in the child's `/proc`), the allow roots bound writable, then the deny roots hidden. Later mounts win, so a
- * deny root inside an allow root stays hidden.
+ * not in the child's `/proc`), shadowed parents, the allow roots bound writable, pinned ancestors, read-only files,
+ * then the deny roots hidden. Later mounts win, so a deny root inside an allow root stays hidden.
  */
-export function bwrapArgv(rules: BwrapRules, cwd: string, command: string, args: readonly string[]): string[] {
+export function bwrapArgv(
+  rules: BwrapRules,
+  cwd: string,
+  command: string,
+  args: readonly string[],
+  options: { relay?: { node: string; statusFile: string } } = {},
+): string[] {
   const argv = ["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"];
+  for (const s of rules.shadow ?? []) {
+    argv.push("--tmpfs", s.path);
+    for (const e of s.entries) {
+      if (e.symlink !== undefined) argv.push("--symlink", e.symlink, e.path);
+      else argv.push("--ro-bind", e.path, e.path);
+    }
+    argv.push("--remount-ro", s.path);
+  }
   for (const p of rules.write) argv.push("--bind", p, p);
+  for (const p of rules.pin ?? []) argv.push("--bind", p, p);
   for (const p of rules.readOnly) argv.push("--ro-bind", p, p);
   for (const d of rules.deny) {
     if (d.directory) argv.push("--tmpfs", d.path, "--remount-ro", d.path);
     else argv.push("--ro-bind", "/dev/null", d.path);
   }
-  argv.push("--chdir", cwd, "--", command, ...args);
+  argv.push("--chdir", cwd, "--");
+  if (options.relay) argv.push(options.relay.node, "-e", RELAY_SOURCE, options.relay.statusFile);
+  argv.push(command, ...args);
   return argv;
 }
 
-export type ProbeResult = { ok: true } | { ok: false; reason: string };
+/**
+ * How bwrap is started: through `sh`, which ignores {@link FORWARDED_SIGNALS} and execs bwrap, so Ctrl-C, an
+ * interrupt to the process group or `stop()`'s SIGTERM reaches the command instead of killing bwrap's monitor
+ * (whose death would SIGKILL everything through `--die-with-parent`).
+ */
+export function bwrapLauncher(bwrap: string, argv: readonly string[]): { command: string; args: string[] } {
+  return { command: "/bin/sh", args: ["-c", `trap '' ${FORWARDED_SIGNALS.join(" ")}; exec "$0" "$@"`, bwrap, ...argv] };
+}
+
+export type ProbeResult = { ok: true; bwrap?: string } | { ok: false; reason: string };
 
 /** The package manager command that installs bubblewrap here, if one is recognizable. */
 export function installHint(exists: (p: string) => boolean = fs.existsSync): string {

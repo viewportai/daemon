@@ -96,10 +96,27 @@ export interface RunnerProcess {
   readonly supportsUpdatedInput?: boolean;
 }
 
+/** What the supervisor knows when it probes or starts a runner. */
+export interface RunnerContext {
+  readonly sandbox: Sandbox;
+  /** The daemon's own environment (before scrubbing). */
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** The supervisor's home, if any. */
+  readonly daemonHome?: string | undefined;
+  /** The session's `env`, when starting. */
+  readonly sessionEnv?: Readonly<Record<string, string>>;
+}
+
 export interface Runner<O = Record<string, unknown>> {
   readonly name: string;
   /** Availability and capabilities. Cheap, side-effect free. */
-  probe(): Promise<RunnerInfo>;
+  probe(context?: RunnerContext): Promise<RunnerInfo>;
+  /**
+   * Checked before a session exists: a returned `problem` fails `start` with `daemon.runner_unavailable`. `secrets`
+   * are daemon secrets this runner holds (scrubbed from every child environment except where the runner injects
+   * them through its sandbox state).
+   */
+  preflight?(context: RunnerContext): { problem?: string; secrets?: readonly string[] };
   /** Validate runner options before a session exists. Throw `daemon.invalid_request`. */
   parseOptions?(options: Record<string, unknown>): O;
   start(spec: RunnerStartSpec<O>, io: RunnerIO): Promise<RunnerProcess>;
