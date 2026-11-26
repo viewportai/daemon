@@ -453,7 +453,9 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   runner state (`~/.claude`, settings read-only); `denyRead`, `allowWrite` and `denyCredentials` in config. Fail
   closed: probes report the one-command fix, including the Ubuntu 24.04 AppArmor userns case. Real-sandbox tests run
   on macOS locally and on Linux in the `Sandbox` workflow, which fails when they skip. Env scrubbing matches secret
-  substrings. Gaps: macOS has no PID isolation (`KERN_PROCARGS2`), and Linux skips deny roots that do not exist yet
+  substrings. On Linux a deny root created after spawn stays hidden (shadowed parent), and a Node relay reports the
+  command's real exit and forwards stop and interrupt with no startup race (`test/sandbox/profile.test.ts`). Gap:
+  macOS has no PID isolation (`KERN_PROCARGS2`). Linux behaviour is verified only in CI (`Sandbox` workflow).
 - [x] Client: `parsePairLink`, `fingerprint` from `./client`, `pair()` / `connect()` over direct with explicit
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)

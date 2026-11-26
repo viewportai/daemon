@@ -526,27 +526,65 @@ describe("helpers", () => {
   test("stop race: a SIGTERM during relay startup never leaves the command running", async () => {
     const dir = tmp();
     const marker = path.join(dir, "started");
+    // process.kill, not the kill(1) binary: procps kill's exit status for "-0 -PGID" is not reliable on CI runners.
+    const alive = (target: number) => {
+      try {
+        process.kill(target, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+    // Who is left, as ps sees them (pid, parent, group, state): the failure message names the survivor.
+    const survivors = (groups: number[]) =>
+      spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,command="], { encoding: "utf8" })
+        .stdout.split("\n")
+        .filter((line) => {
+          const [pid, , pgid] = line.trim().split(/\s+/).map(Number);
+          return groups.some((g) => g > 0 && (g === pgid || g === pid));
+        })
+        .map((line) => line.slice(0, 200))
+        .join("\n");
     for (let i = 0; i < 12; i++) {
       const file = path.join(dir, `s${i}.json`);
+      const timeline = path.join(dir, `relay${i}.log`);
       fs.rmSync(marker, { force: true });
       const relay = spawn(
         process.execPath,
-        ["-e", RELAY_SOURCE, file, "/bin/sh", "-c", `echo > ${JSON.stringify(marker)}; exec sleep 30`],
-        { detached: true, stdio: "ignore" },
+        ["-e", RELAY_SOURCE, file, "/bin/sh", "-c", `echo $$ > ${JSON.stringify(marker)}; exec sleep 30`],
+        { detached: true, stdio: "ignore", env: { ...process.env, VPD_RELAY_DEBUG: timeline } },
+      );
+      const exited = new Promise<[number | null, string | null]>((resolve) =>
+        relay.once("exit", (c, s) => resolve([c, s])),
       );
       await delay(i * 4); // from "before the relay has handlers" to "the command is running"
       process.kill(-relay.pid!, "SIGTERM");
-      const [code, signal] = await new Promise<[number | null, string | null]>((resolve) =>
-        relay.once("exit", (c, s) => resolve([c, s])),
-      );
-      await delay(20);
-      expect(spawnSync("kill", ["-0", `-${relay.pid}`]).status, `group ${i} still alive`).not.toBe(0);
+      // Bounded: a relay that never ends (its command kept running) must fail with the diagnosis below, not hang.
+      const ended = await Promise.race([exited, delay(5_000).then(() => undefined)]);
+      const [code, signal] = ended ?? ["still running", "after 5 s"];
+      // The command may run in its own group (no terminal): check the relay's group and the command's own.
+      const command = fs.existsSync(marker) ? Number(fs.readFileSync(marker, "utf8").trim()) : 0;
+      const targets = [-relay.pid!, ...(command ? [command, -command] : [])];
+      // An exiting process can linger for a moment (an orphan waits to be reaped); a running one stays.
+      for (let t = 0; t < 50 && targets.some(alive); t++) await delay(20);
+      const left = targets.filter(alive);
+      const ps = left.length ? survivors([relay.pid!, command]) : "";
+      for (const target of left) {
+        try {
+          process.kill(target, "SIGKILL");
+        } catch {}
+      }
+      if (!ended) await exited;
+      const why = () =>
+        `run ${i}: still alive ${left.join(" ")}; exit ${code}/${signal}\nps (pid ppid pgid stat command):\n${ps}\n` +
+        `relay timeline:\n${fs.existsSync(timeline) ? fs.readFileSync(timeline, "utf8") : "(none: killed before its handlers)"}`;
+      expect(left, why()).toEqual([]);
       // Either the relay died by SIGTERM before it could report, or it reported the command's SIGTERM.
       const report = fs.existsSync(file)
         ? (JSON.parse(fs.readFileSync(file, "utf8")) as { signal?: string })
         : undefined;
-      if (report) expect(report.signal, `run ${i}`).toBe("SIGTERM");
-      else expect([code, signal], `run ${i}`).toEqual([null, "SIGTERM"]);
+      if (report) expect(report.signal, why()).toBe("SIGTERM");
+      else expect([code, signal], why()).toEqual([null, "SIGTERM"]);
     }
   });
 

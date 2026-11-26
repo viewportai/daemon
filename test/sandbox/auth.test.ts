@@ -24,7 +24,7 @@ afterAll(() => {
   for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const TOKEN = "sk-ant-oat01-test-token-0123456789abcdef";
+const TOKEN = "test-claude-token-not-real-0002";
 const fakeQuery = async () => () => {
   throw new Error("not called");
 };
@@ -88,7 +88,7 @@ describe("claude-code auth under child isolation", () => {
     writeClaudeToken(withToken.daemonHome, TOKEN);
     expect((await withToken.supervisor.runners()).find((r) => r.name === "claude-code")?.available).toBe(true);
 
-    const withKey = supervisorFor(tmp(), { ANTHROPIC_API_KEY: "sk-ant-api" });
+    const withKey = supervisorFor(tmp(), { ANTHROPIC_API_KEY: "test-api-key-not-real" });
     expect((await withKey.supervisor.runners()).find((r) => r.name === "claude-code")?.available).toBe(true);
 
     const home = tmp();

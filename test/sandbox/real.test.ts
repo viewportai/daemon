@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -25,9 +25,11 @@ const probe = sandboxFor({ env: process.env });
 const enabled = probe.available && probe.mode === "home";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-test.runIf(required)("the sandbox backend is available (required in this job)", () => {
+test.runIf(required)("the sandbox backend and node-pty are available (required in this job)", async () => {
   expect(probe.reason ?? "available").toBe("available");
   expect(probe.backend).toBe(process.platform === "darwin" ? "sandbox-exec" : "bwrap");
+  // The terminal tests below return early without node-pty; in the required job they must really run.
+  expect(await loadNodePty()).toBeDefined();
 });
 
 const text = (events: readonly SessionEvent[]) =>
@@ -302,7 +304,9 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     for (const terminal of [false, true]) {
       if (terminal && !(await loadNodePty())) continue;
       for (let i = 0; i < 3; i++) {
-        const session = await supervisor.start("command", { command: "/bin/sleep", args: ["30"], terminal, cwd });
+        // A unique argument marks every process of this spawn: the launcher, bwrap, its pid 1, the relay and sleep.
+        const mark = `30.${process.pid}${Date.now() % 100_000}${i}`;
+        const session = await supervisor.start("command", { command: "/bin/sleep", args: [mark], terminal, cwd });
         const started = Date.now();
         const info = await session.stop({ graceMs: 2_000 });
         expect({ terminal, i, status: info.status, signal: info.signal }).toEqual({
@@ -312,6 +316,14 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
           signal: "SIGTERM",
         });
         expect(Date.now() - started).toBeLessThan(1_900); // not escalated to SIGKILL
+        // Nothing of the session survives: not the command, not the sandbox (on Linux, the PID namespace).
+        const left = () =>
+          spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,command="], { encoding: "utf8" })
+            .stdout.split("\n")
+            .filter((line) => line.includes(mark))
+            .map((line) => line.slice(0, 200));
+        for (let t = 0; t < 25 && left().length > 0; t++) await delay(20);
+        expect(left(), `terminal ${terminal}, run ${i}`).toEqual([]);
       }
     }
   });

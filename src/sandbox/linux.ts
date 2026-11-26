@@ -33,25 +33,59 @@ export const FORWARDED_SIGNALS = ["INT", "TERM", "HUP", "QUIT"] as const;
 /**
  * The relay between bwrap and the command (Node, the daemon's own binary). bwrap reports a command killed by
  * signal N as exit code 128+N, which cannot be told apart from a command that exits 128+N itself; the relay writes
- * the real `{ code, signal }` to a status file the daemon reads. Its own INT/TERM/HUP/QUIT handlers are no-ops: the
- * group signal already reached the command, whose dispositions libuv reset to the defaults. `NODE_OPTIONS` is kept
- * from the relay and restored for the command.
+ * the real `{ code, signal }` to a status file the daemon reads. `NODE_OPTIONS` is kept from the relay and restored
+ * for the command.
+ *
+ * Stop and interrupt (INT/TERM/HUP/QUIT) reach the relay through the launcher's process group: bwrap does not
+ * forward signals, the launcher and bwrap ignore them, and bwrap's pid 1 is immune to them, but the relay inside the
+ * PID namespace is still a member of that group. A signal can land at any point of the relay's startup:
+ * - before its handlers exist: the relay dies by it and no command ever starts;
+ * - before the command is spawned: it is recorded and the command is never started;
+ * - while or after the command is spawned: the relay forwards it.
+ * Without a terminal the command runs in its own session and process group, so the group signal never reaches it
+ * directly: the relay forwards every signal, exactly once, to the command's whole group. On a terminal the command
+ * must stay in the foreground group (job control), so it gets the group signal itself; one the relay saw in the
+ * first event-loop turn after spawn may predate the fork, so that one is forwarded too (a rare duplicate beats a
+ * command that keeps running after a stop). If the relay exits while the command still runs, it SIGKILLs the
+ * command (its group, without a terminal): bwrap's pid 1 would otherwise keep waiting for an orphan.
+ * `VPD_RELAY_DEBUG=<file>` appends a timeline of these steps to that file (tests use it to diagnose races).
  */
 export const RELAY_SOURCE = [
+  // Handlers first: from here on a forwarded signal can never kill or bypass the relay.
+  "let child; let early; let fresh = false; let tty = false; let exited = false;",
+  "const dbg = process.env.VPD_RELAY_DEBUG; const t0 = process.hrtime.bigint();",
+  "const note = (...m) => { if (!dbg) return; const us = (process.hrtime.bigint() - t0) / 1000n;",
+  '  try { require("node:fs").appendFileSync(dbg, [process.pid, "+" + us + "us", ...m].join(" ") + "\\n"); } catch {} };',
+  "const target = () => (tty ? child.pid : -child.pid);",
+  'for (const s of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) process.on(s, () => {',
+  '  if (!child || !child.pid) { early ??= s; note("signal", s, "before spawn"); return; }',
+  '  if (tty && !fresh) return note("signal", s, "reached the command through the group");',
+  '  note("signal", s, "forward to", target()); try { process.kill(target(), s); } catch {}',
+  "});",
+  'process.on("exit", () => {',
+  '  if (child && child.pid && !exited) { note("exit: kill", target()); try { process.kill(target(), "SIGKILL"); } catch {} }',
+  "});",
+  'note("handlers");',
   'const { spawn } = require("node:child_process"); const fs = require("node:fs"); const os = require("node:os");',
+  'tty = [0, 1, 2].some((fd) => require("node:tty").isatty(fd));',
   "const [file, cmd, ...args] = process.argv.slice(1);",
-  "let child; let early;",
-  // A stop or interrupt that lands while the relay starts up (before the command exists) ends it: never start a
-  // command whose signal was already delivered and lost.
-  'for (const s of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) process.on(s, () => { if (!child) early ??= s; });',
-  "const done = (status, code) => { try { fs.writeFileSync(file, JSON.stringify(status)); } catch {} process.exit(code); };",
+  "const done = (status, code) => {",
+  '  note("done", JSON.stringify(status));',
+  "  try { fs.writeFileSync(file, JSON.stringify(status)); } catch {}",
+  "  process.exit(code);",
+  "};",
   "setImmediate(() => {",
   "  if (early) return done({ code: null, signal: early }, 128 + os.constants.signals[early]);",
   "  const env = { ...process.env }; if (env.VPD_NODE_OPTIONS !== undefined) { env.NODE_OPTIONS = env.VPD_NODE_OPTIONS; }",
-  "  delete env.VPD_NODE_OPTIONS;",
-  '  child = spawn(cmd, args, { stdio: "inherit", env });',
-  '  child.on("error", (e) => done({ error: e.code ?? String(e) }, 127));',
-  '  child.on("exit", (code, signal) => done({ code, signal }, code ?? 128 + (os.constants.signals[signal] ?? 0)));',
+  "  delete env.VPD_NODE_OPTIONS; delete env.VPD_RELAY_DEBUG;",
+  '  note("spawn start, tty", tty);',
+  '  child = spawn(cmd, args, { stdio: "inherit", env, detached: !tty });',
+  // A signal handled from here on may have reached the group before the fork. No handler can run between the
+  // `early` check and this line (one thread), so the handler forwards it.
+  "  fresh = true; setImmediate(() => { fresh = false; });",
+  '  note("spawn end", child.pid);',
+  '  child.on("error", (e) => { exited = true; done({ error: e.code ?? String(e) }, 127); });',
+  '  child.on("exit", (code, signal) => { exited = true; done({ code, signal }, code ?? 128 + (os.constants.signals[signal] ?? 0)); });',
   "});",
 ].join(" ");
 
@@ -212,6 +246,12 @@ export function bwrapArgv(
  * How bwrap is started: through `sh`, which ignores {@link FORWARDED_SIGNALS} and execs bwrap, so Ctrl-C, an
  * interrupt to the process group or `stop()`'s SIGTERM reaches the command instead of killing bwrap's monitor
  * (whose death would SIGKILL everything through `--die-with-parent`).
+ *
+ * The teardown backstop needs no help from the relay. `exec` makes bwrap the daemon's direct child, in the group
+ * the daemon signals. When stop's grace runs out, SIGKILL to that group kills bwrap. `--die-with-parent` then kills
+ * bwrap's pid 1, and the kernel kills every process in the PID namespace once its pid 1 is gone. A daemon crash
+ * does the same: bwrap itself has `PR_SET_PDEATHSIG`. bwrap's pid 1 waits for every process in the namespace, so
+ * the group stays alive, and the escalation fires, for as long as anything inside still runs.
  */
 export function bwrapLauncher(bwrap: string, argv: readonly string[]): { command: string; args: string[] } {
   return { command: "/bin/sh", args: ["-c", `trap '' ${FORWARDED_SIGNALS.join(" ")}; exec "$0" "$@"`, bwrap, ...argv] };

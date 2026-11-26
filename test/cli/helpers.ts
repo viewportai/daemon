@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import { PassThrough } from "node:stream";
+import { findLeftovers, killLeftovers } from "../../scripts/leftovers.js";
 import type { CliIO } from "../../src/cli/io.js";
 import { main } from "../../src/cli/main.js";
 import { LEGACY_TEST_RUNNERS_ENV } from "../../src/cli/test-runner.js";
@@ -103,4 +105,38 @@ export async function serving(home: string, flags: string[] = [], env: Record<st
       return done;
     },
   };
+}
+
+/**
+ * Teardown for a home that ran `up`: `down` within `deadlineMs`, then SIGKILL whatever still runs with that home
+ * (the detached daemon's whole group), even when `down` failed or hung.
+ */
+export async function stopDaemon(
+  home: string,
+  down: () => Promise<unknown> = () => cli(["down", "--home", home]),
+  deadlineMs = 5_000,
+): Promise<void> {
+  await within(down, deadlineMs);
+  killDaemonsOf(home);
+}
+
+/** SIGKILL every process started with `--home <home>` (a detached daemon and its group), without asking it. */
+export function killDaemonsOf(home: string): void {
+  const spellings = [home, ...(fs.existsSync(home) ? [fs.realpathSync(home)] : [])];
+  killLeftovers(findLeftovers(spellings.map((h) => `--home ${h}`)));
+}
+
+/** Run `close` but give up after `deadlineMs`: a hung teardown must not hang the suite. */
+export async function within(close: () => Promise<unknown>, deadlineMs = 5_000): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      close().catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, deadlineMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

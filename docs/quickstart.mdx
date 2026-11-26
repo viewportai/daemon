@@ -69,7 +69,7 @@ on stdout.
 | 1 | Error: the daemon refused, a request failed, a timeout |
 | 2 | Usage: bad flags or arguments |
 | 3 | The daemon is not running |
-| 4 | Child isolation unavailable (`--child-isolation home` until the sandbox ships) |
+| 4 | Child isolation unavailable (`--child-isolation home` with no working sandbox backend) |
 | 130 | Interrupted while waiting (`pair`) |
 
 `run` and `attach` exit with the session's own code once it ends (128 + n for signal n). `down` exits 0 when

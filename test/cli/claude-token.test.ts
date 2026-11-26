@@ -5,7 +5,7 @@ import { EXIT } from "../../src/cli/exit.js";
 import { claudeTokenPath, readClaudeToken } from "../../src/runners/claude-code/auth.js";
 import { cleanup, cli, tempHome, terminal } from "./helpers.js";
 
-const TOKEN = "sk-ant-oat01-cli-test-0123456789abcdef";
+const TOKEN = "test-claude-token-not-real-0001";
 
 describe("claude-token", () => {
   test("reads the token from stdin, stores it 0600 in the daemon home, and --clear removes it", async () => {

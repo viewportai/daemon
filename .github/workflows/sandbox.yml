@@ -8,6 +8,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,6 +16,9 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
   linux-bwrap:
@@ -53,15 +57,26 @@ jobs:
           corepack pnpm exec vitest run test/sandbox --reporter=default --reporter=json --outputFile=sandbox-results.json
           node -e '
             const r = require("./sandbox-results.json");
-            const real = r.testResults.find((f) => f.name.endsWith("test/sandbox/real.test.ts"));
-            if (!real) throw new Error("real.test.ts did not run");
-            const skipped = real.assertionResults.filter((t) => t.status !== "passed");
-            const passed = real.assertionResults.filter((t) => t.status === "passed");
-            if (skipped.length > 0 || passed.length < 8) {
-              console.error("Linux sandbox tests were skipped or failed:", skipped.map((t) => `${t.status} ${t.fullName}`));
-              process.exit(1);
+            // Nothing in test/sandbox may skip under bwrap. The one exception is a test named "macOS: ...", which
+            // only runs on sandbox-exec. The minimums catch a whole describe block that never registered.
+            const need = { "test/sandbox/real.test.ts": 15, "test/sandbox/auth.test.ts": 5, "test/sandbox/profile.test.ts": 30 };
+            let failed = false;
+            for (const f of r.testResults) {
+              const file = Object.keys(need).find((n) => f.name.endsWith(n)) ?? f.name;
+              const macOnly = (t) => t.title.startsWith("macOS:") && (t.status === "skipped" || t.status === "pending");
+              const bad = f.assertionResults.filter((t) => t.status !== "passed" && !macOnly(t));
+              const passed = f.assertionResults.filter((t) => t.status === "passed").length;
+              if (bad.length > 0 || passed < (need[file] ?? 0)) {
+                failed = true;
+                console.error(`${file}: ${passed} passed (need ${need[file] ?? 0}); not passed:`, bad.map((t) => `${t.status} ${t.fullName}`));
+              } else console.log(`${file}: ${passed} passed under bwrap`);
+              delete need[file];
             }
-            console.log(`${passed.length} real-sandbox tests passed under bwrap`);
+            for (const file of Object.keys(need)) {
+              failed = true;
+              console.error(`${file} did not run`);
+            }
+            process.exit(failed ? 1 : 0);
           '
 
       - name: Full suite under bwrap

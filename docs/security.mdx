@@ -121,7 +121,10 @@ spawn are invisible to the child.
 
 Interrupt, stop and Ctrl-C reach the command the same way on both platforms, and exit codes pass through. bwrap
 reports a signal death as exit code 128+N, so on Linux a small Node relay (the daemon's own binary) sits between
-bwrap and the command and records the real code or signal. That status is **advisory**: the relay writes it in the
+bwrap and the command and records the real code or signal. Stop and interrupt signals reach the relay through
+the launcher's process group, and the relay forwards them. Without a terminal the command runs in its own process
+group, so each signal reaches it exactly once, through the relay. A signal that lands while the relay is still
+starting keeps the command from starting at all. If the relay exits early, it kills the command. The recorded status is **advisory**: the relay writes it in the
 writable temp dir, so a sandboxed command can misreport how it ended, just as it chooses its own exit code. The
 daemon reads it after the process has ended, without following symlinks or blocking on a FIFO, reads at most
 1 KiB with a strict schema, and falls back to the raw exit. Nothing depends on the label: session status, approvals

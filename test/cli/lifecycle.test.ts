@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
+import { findLeftovers } from "../../scripts/leftovers.js";
 import { EXIT } from "../../src/cli/exit.js";
 import { nodeIO } from "../../src/cli/io.js";
 import { processStartTime } from "../../src/cli/proc.js";
@@ -13,7 +14,7 @@ import { LEGACY_TEST_RUNNERS_ENV, TEST_RUNNER_NAME, TEST_RUNNERS_WARNING } from 
 import { createIdentity, memoryPairedDaemonStore, pair } from "../../src/client/index.js";
 import { sandboxFor } from "../../src/sandbox/index.js";
 import { createTestRelay, type TestRelay } from "../../src/testing/index.js";
-import { cleanup, cli, serving, tempHome, terminal, until } from "./helpers.js";
+import { cleanup, cli, killDaemonsOf, serving, stopDaemon, tempHome, terminal, until, within } from "./helpers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const ENTRY = [process.execPath, "--import", import.meta.resolve("tsx"), path.join(ROOT, "src/cli/bin.ts")];
@@ -21,7 +22,9 @@ const ENTRY = [process.execPath, "--import", import.meta.resolve("tsx"), path.jo
 const homes: string[] = [];
 const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
-  for (const close of closers.splice(0).reverse()) await close();
+  for (const close of closers.splice(0).reverse()) await within(close);
+  // Whatever a failed test left running on its homes (an `up` whose closer was never registered) dies here.
+  for (const home of homes) killDaemonsOf(home);
   for (const home of homes.splice(0)) await cleanup(home);
 });
 
@@ -120,7 +123,7 @@ describe("up and down in process", () => {
     expect(up.code).toBe(0);
     const status = up.json[0] as { pid: number; running: boolean };
     expect(status.running).toBe(true);
-    closers.push(() => cli(["down", "--home", dir]));
+    closers.push(() => stopDaemon(dir));
     expect(status.pid).not.toBe(process.pid);
     expect((await fs.stat(path.join(dir, "daemon.log"))).mode & 0o777).toBe(0o600);
 
@@ -143,7 +146,7 @@ describe("up and down in process", () => {
     const inherited = terminal({ [LEGACY_TEST_RUNNERS_ENV]: "1" }, ENTRY);
     const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], inherited);
     expect(up.code).toBe(0);
-    closers.push(() => cli(["down", "--home", dir]));
+    closers.push(() => stopDaemon(dir));
     const status = up.json[0] as { runners: { name: string }[]; warnings: string[] };
     expect(status.runners.map((r) => r.name)).not.toContain(TEST_RUNNER_NAME);
     expect(status.warnings).not.toContain(TEST_RUNNERS_WARNING);
@@ -168,7 +171,7 @@ describe("up and down in process", () => {
     const dir = await home();
     const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], terminal({}, ENTRY));
     expect(up.code).toBe(0);
-    closers.push(() => cli(["down", "--home", dir]));
+    closers.push(() => stopDaemon(dir));
     const pid = (up.json[0] as { pid: number }).pid;
     const statePath = path.join(dir, "daemon.json");
     const lockPath = path.join(dir, "writer.lock");
@@ -194,6 +197,17 @@ describe("up and down in process", () => {
     const down = await cli(["down", "--home", dir]);
     expect(down.code).toBe(0);
     expect(down.out).toContain(`Stopped the daemon (pid ${pid}).`);
+  });
+
+  test("up stops a daemon that never answers instead of leaving it running", async () => {
+    const dir = await home();
+    // An entry point that starts but never listens: up must give up and stop it.
+    const silent = [process.execPath, "-e", "setInterval(() => {}, 1000)"];
+    const up = await cli(["up", "--home", dir, "--timeout", "0.5"], terminal({}, silent));
+    expect(up.code).toBe(EXIT.error);
+    expect(up.err).toContain("was stopped");
+    const left = findLeftovers([`--home ${dir}`, `--home ${await fs.realpath(dir)}`]);
+    expect(left).toEqual([]);
   });
 
   // `--child-isolation home` is the startup failure only where no sandbox backend exists.

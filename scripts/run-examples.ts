@@ -7,18 +7,21 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { describeLeftovers, findLeftovers, killLeftovers, runTempDir } from "./leftovers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLES = path.join(ROOT, "examples", "ts");
 const TSX = path.join(ROOT, "node_modules", ".bin", "tsx");
 const TIMEOUT_MS = 60_000;
 
-function run(name: string): Promise<{ code: number | null; output: string; timedOut: boolean }> {
+// Each example gets its own TMPDIR, so a daemon it leaves running (`up` detaches it into its own group, out of
+// reach of the timeout's group kill) carries that path in its argv: it is killed and the example fails.
+function run(name: string, tmp: string): Promise<{ code: number | null; output: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const child = spawn(TSX, ["--tsconfig", "examples/tsconfig.json", path.join("examples", "ts", name, "main.ts")], {
       cwd: ROOT,
       detached: true, // its own process group, so a timeout kills tsx and the node child together
-      env: { ...process.env, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" },
+      env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -55,10 +58,20 @@ if (names.length === 0) {
 let failed = 0;
 for (const name of names) {
   const started = Date.now();
-  const { code, output, timedOut } = await run(name);
-  const ok = code === 0 && !timedOut;
-  console.log(`\n== ${name}: ${ok ? "ok" : timedOut ? `timed out after ${TIMEOUT_MS} ms` : `exit ${code}`}`);
+  const { dir, spellings } = runTempDir("vpde-");
+  const { code, output, timedOut } = await run(name, dir);
+  let left = findLeftovers(spellings);
+  for (let t = 0; t < 20 && left.length > 0; t++) {
+    await new Promise((resolve) => setTimeout(resolve, 50)); // a daemon that is exiting right now
+    left = findLeftovers(spellings);
+  }
+  killLeftovers(left);
+  fs.rmSync(dir, { recursive: true, force: true });
+  const ok = code === 0 && !timedOut && left.length === 0;
+  const why = timedOut ? `timed out after ${TIMEOUT_MS} ms` : code !== 0 ? `exit ${code}` : "left processes running";
+  console.log(`\n== ${name}: ${ok ? "ok" : why}`);
   process.stdout.write(output.replace(/^/gm, "   "));
+  if (left.length > 0) console.log(`   still running after the example (now killed):\n${describeLeftovers(left)}`);
   if (!ok) failed += 1;
   else console.log(`   (${Date.now() - started} ms)`);
 }

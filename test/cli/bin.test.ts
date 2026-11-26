@@ -8,7 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { cleanup, tempHome } from "./helpers.js";
+import { cleanup, stopDaemon, tempHome } from "./helpers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const BIN = path.join(ROOT, "src/cli/bin.ts");
@@ -47,7 +47,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await vpd(["down", "--home", home]);
+  await stopDaemon(home, () => vpd(["down", "--home", home]));
   await cleanup(home);
 });
 

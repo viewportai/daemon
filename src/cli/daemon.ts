@@ -11,6 +11,7 @@ import { isDaemonError } from "../errors.js";
 import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/atomic.js";
 import type { Logger } from "../logger.js";
 import { connectRelay, type RelayLink, type RelayLinkState } from "../relay/connect.js";
+import { terminateGroup } from "../runners/command/process-group.js";
 import { DAEMON_VERSION, type DaemonServer, NO_ISOLATION_WARNING, serve } from "../server/serve.js";
 import { createSupervisor } from "../supervisor.js";
 import { type CommandSpec, type FlagSpec, parseHostPort } from "./args.js";
@@ -74,7 +75,8 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
   "child-isolation": {
     type: "string",
     value: "<home|none>",
-    description: "Child sandbox: home (default; without a sandbox backend, home given here fails with exit 4) or none",
+    description:
+      "Child sandbox: home (default; with no sandbox backend runners are unavailable, and an explicit home exits 4) or none",
   },
   "sandbox-deny-read": {
     type: "string",
@@ -469,6 +471,7 @@ export const upCommand: Command = {
     await ensurePrivateDir(paths.home);
     const log = await fs.open(paths.log, "a", 0o600);
     let child: ReturnType<typeof spawn>;
+    const launchedAt = Date.now();
     try {
       await log.chmod(0o600);
       const forwarded = FORWARDED.flatMap((name) => {
@@ -514,11 +517,19 @@ export const upCommand: Command = {
       const daemon = await probe(paths).catch(() => undefined);
       if (daemon) {
         daemon.close();
-        break;
+        // The socket answers a moment before serve records daemon.json (atomically): `up` reports a daemon only
+        // once daemon.json names the daemon that answers, so status and down see it.
+        const state = (await readJson(paths.state).catch(() => undefined)) as Partial<DaemonState> | undefined;
+        // A daemon.json a crashed daemon left behind has the same id but an older start.
+        const fresh = typeof state?.started_at === "string" && Date.parse(state.started_at) >= launchedAt;
+        if (fresh && state?.daemon_id !== undefined && state.daemon_id === daemon.hello?.daemon.id) break;
       }
       if (Date.now() > deadline) {
+        // Never leave a daemon behind that `up` reported as failed: stop its group (it runs detached).
+        if (child.pid !== undefined && process.platform !== "win32") await terminateGroup(child.pid, 2_000);
+        else child.kill();
         throw new CliError(
-          `The daemon did not answer within ${timeoutS} s; see ${paths.log}.`,
+          `The daemon did not answer within ${timeoutS} s and was stopped; see ${paths.log}.`,
           EXIT.error,
           "cli.timeout",
         );

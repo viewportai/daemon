@@ -12,10 +12,7 @@
 - Chosen title:
 
 ## Testing
-- [ ] `npm run typecheck`
-- [ ] `npm run lint`
-- [ ] `npm run test`
-- [ ] `npm run test:coverage` (or explain why skipped)
+- [ ] `make check` (lint, types, tests with coverage, build, examples, docs)
 - Additional manual checks performed:
 
 ## Release Impact
