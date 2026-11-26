@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from "vitest";
+import { WebSocketServer } from "ws";
 import { type ConnectionState, connect, type DaemonClient, pair, parsePairLink } from "../../src/client/index.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
+import { ConnPipe, MAX_RETRY_AFTER_MS } from "../../src/relay/connect.js";
+import { decodeRelayFrame, RELAY_OP } from "../../src/relay/frames.js";
 import { connectRelay, type RelayLink, type RelayLinkState } from "../../src/relay/index.js";
 import { type DaemonServer, serve } from "../../src/server/index.js";
 import {
@@ -36,6 +39,7 @@ async function setup(options: { relay?: Parameters<typeof createTestRelay>[0]; s
   const link: RelayLink = await connectRelay(server, {
     url: relay.url,
     token: TOKEN,
+    sharedToken: true,
     backoff: { initialMs: 10, maxMs: 40 },
     ...(options.states ? { onState: (s: RelayLinkState) => options.states!.push(s) } : {}),
   });
@@ -197,5 +201,118 @@ describe("relay (wire 6)", () => {
     await expect(connectRelay(supervisor, { url: "https://nope" })).rejects.toMatchObject({
       code: "daemon.invalid_request",
     });
+  });
+});
+
+describe("relay link hardening (final review M1, L1)", () => {
+  test("links never carry the daemon's relay token unless told to", async () => {
+    const relay = await createTestRelay({ daemonTokens: [TOKEN], viewerTokens: ["viewer-token-abcdefghijklmnop"] });
+    closers.push(() => relay.close());
+    const supervisor = createTestSupervisor();
+    closers.push(() => supervisor.close());
+    const server = await serve(supervisor, { socket: false, direct: false, name: "box" });
+    closers.push(() => server.close());
+    const bare = await connectRelay(server, { url: relay.url, token: TOKEN });
+    expect(parsePairLink((await server.pair()).link).relayToken).toBeUndefined();
+    await bare.close();
+    const split = await connectRelay(server, {
+      url: relay.url,
+      token: TOKEN,
+      viewerToken: "viewer-token-abcdefghijklmnop",
+    });
+    closers.push(() => split.close());
+    expect(parsePairLink((await server.pair()).link).relayToken).toBe("viewer-token-abcdefghijklmnop");
+  });
+
+  test("a relay's retry_after_ms is honored up to 1 h", async () => {
+    let refuseDaemons = false;
+    const states: RelayLinkState[] = [];
+    const { relay, server } = await setup({
+      states,
+      relay: {
+        refuse: (role) => (role === "daemon" && refuseDaemons ? { code: 4008, retryAfterMs: 10 ** 12 } : undefined),
+      },
+    });
+    refuseDaemons = true;
+    relay.dropDaemon(server.daemon.id);
+    await waitFor(() => states.some((s) => s.status === "waiting" && s.retryInMs >= 1_000), 5_000);
+    const waiting = states.filter((s) => s.status === "waiting").at(-1) as { retryInMs: number };
+    expect(waiting.retryInMs).toBe(MAX_RETRY_AFTER_MS);
+  });
+
+  test("a relay message over 1 MiB closes the relay socket", async () => {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    closers.push(() => new Promise((r) => wss.close(() => r(undefined))));
+    wss.on("connection", (ws) => ws.send(Buffer.alloc(2 * 1024 * 1024), { binary: true }));
+    await new Promise((r) => wss.once("listening", r));
+    const port = (wss.address() as { port: number }).port;
+    const supervisor = createTestSupervisor();
+    closers.push(() => supervisor.close());
+    // Without the cap the link would hold 2 MiB and wait out the 15 s register timeout.
+    const started = Date.now();
+    await expect(connectRelay(supervisor, { url: `ws://127.0.0.1:${port}` })).rejects.toMatchObject({
+      code: "channel.rejected",
+    });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test("a viewer channel whose inbox overflows is closed, not the relay link", () => {
+    const sent: Buffer[] = [];
+    let ended = 0;
+    const socket = { readyState: 1, send: (b: Buffer) => sent.push(b) } as never;
+    const pipe = new ConnPipe(socket, 7, () => ended++, 1000);
+    pipe.deliver(new Uint8Array(600));
+    expect(pipe.closed).toBe(false);
+    pipe.deliver(new Uint8Array(600));
+    expect(pipe.closed).toBe(true);
+    expect(pipe.closeReason).toMatchObject({ code: "daemon.slow_consumer" });
+    expect(ended).toBe(1);
+    const frame = decodeRelayFrame(sent[0]!);
+    expect(frame).toMatchObject({ op: RELAY_OP.close, conn: 7 });
+  });
+});
+
+describe("children never see daemon tokens (wire 7)", () => {
+  test("the relay tokens and the local token are scrubbed from any variable after connectRelay and serve", async () => {
+    const { tempHome, cleanup } = await import("../server/helpers.js");
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    const home = await tempHome();
+    closers.push(() => cleanup(home));
+    await fs.writeFile(path.join(home, "token"), "local-token-0123456789abcdefghij\n", { mode: 0o600 });
+    const relay = await createTestRelay({ daemonTokens: [TOKEN], viewerTokens: ["viewer-token-abcdefghijklmnop"] });
+    closers.push(() => relay.close());
+    const seen: Record<string, string>[] = [];
+    const base = fakeRunner("probe", [exit(0)]);
+    const probe = {
+      ...base,
+      start: (spec: Parameters<typeof base.start>[0], io: Parameters<typeof base.start>[1]) => {
+        seen.push(io.env);
+        return base.start(spec, io);
+      },
+    };
+    const supervisor = createTestSupervisor({
+      runners: [probe],
+      baseEnv: {
+        HARMLESS: "1",
+        MY_RELAY: TOKEN,
+        MY_VIEWER: "viewer-token-abcdefghijklmnop",
+        MY_LOCAL: "local-token-0123456789abcdefghij",
+      },
+    });
+    closers.push(() => supervisor.close());
+    const before = await supervisor.run("probe" as never, { cwd: "/tmp" } as never);
+    expect(before).toBeDefined();
+    expect(seen[0]).toMatchObject({ MY_RELAY: TOKEN, MY_LOCAL: "local-token-0123456789abcdefghij" });
+    const server = await serve(supervisor, { home, direct: false, name: "box" });
+    closers.push(() => server.close());
+    const link = await connectRelay(server, {
+      url: relay.url,
+      token: TOKEN,
+      viewerToken: "viewer-token-abcdefghijklmnop",
+    });
+    closers.push(() => link.close());
+    await supervisor.run("probe" as never, { cwd: "/tmp" } as never);
+    expect(seen[1]).toEqual({ HARMLESS: "1" });
   });
 });

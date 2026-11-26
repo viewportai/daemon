@@ -77,6 +77,8 @@ export class DaemonClient {
   readonly #listeners = new Set<(push: Push) => void>();
   readonly #onState: ((state: ConnectionState) => void) | undefined;
   #next = 0;
+  /** session id -> `events()` streams open on this connection. */
+  readonly #streams = new Map<string, number>();
   #closedWith: ErrorShape | undefined;
   #closed = false;
   readonly closed: Promise<ErrorShape | undefined>;
@@ -188,6 +190,14 @@ export class DaemonClient {
     return () => this.#listeners.delete(listener);
   }
 
+  /** @internal `RemoteSession.events` bookkeeping: whether this connection is subscribed to a session. */
+  streams(sessionId: string, delta: 1 | -1 | 0 = 0): number {
+    const count = (this.#streams.get(sessionId) ?? 0) + delta;
+    if (count > 0) this.#streams.set(sessionId, count);
+    else this.#streams.delete(sessionId);
+    return count;
+  }
+
   /** Sessions, newest first (one page). */
   async list(filter: RequestFields<"sessions.list"> = {}): Promise<ResultDataOf<"sessions.list">> {
     return this.request("sessions.list", filter);
@@ -237,14 +247,19 @@ export class RemoteSession {
   }
 
   /**
-   * Subscribe and stream events: stored ones after `afterSeq`, then live (wire 3.5). Seqs already delivered are
-   * dropped, `session.lagged` gaps are filled with `session.events`, and any gap left before the terminal status is
-   * filled before it is yielded. Ends after the terminal `status` event, on abort, or when the channel closes.
+   * Subscribe and stream events: stored ones after `afterSeq`, then live (wire 3.5), always in seq order. Seqs already
+   * delivered are dropped. Events after a gap are held until `session.lagged` (or the terminal status) fills it with
+   * `session.events`, so a consumer never sees a seq lower than one it already got. Seqs the store no longer holds
+   * (compacted output) are skipped. Ends after the terminal `status` event, on abort, or when the channel closes.
    */
   async *events(options: { afterSeq?: number; signal?: AbortSignal } = {}): AsyncGenerator<SessionEvent> {
     const client = this.#client;
     const start = options.afterSeq ?? 0;
-    const held = new Set<number>();
+    /** The next seq to yield. */
+    let next = start + 1;
+    /** Seqs below this that are still missing are gone (compacted, or not in a fill): skip them. */
+    let floor = 0;
+    const held = new Map<number, SessionEvent>();
     const queue = new AsyncQueue<Push>(options.signal ? { signal: options.signal } : {});
     const off = client.onPush((push) => {
       if ((push.type === "event" || push.type === "session.lagged") && push.session_id === this.id) queue.push(push);
@@ -252,50 +267,84 @@ export class RemoteSession {
     void client.closed.then(() => queue.end());
     const toEvent = (record: Pick<EventRecord, "seq" | "at" | "event">): SessionEvent =>
       ({ ...record.event, seq: record.seq, at: record.at }) as SessionEvent;
-    const fill = async (from: number, until: number): Promise<SessionEvent[]> => {
-      const out: SessionEvent[] = [];
-      for (let after = from; after < until; ) {
+    /** Fetch the stored events with `from < seq < until` into `held`. */
+    const fill = async (from: number, until: number): Promise<void> => {
+      for (let after = Math.max(from, next - 1); after < until - 1; ) {
         const page = await client.request("session.events", { session_id: this.id, after_seq: after });
         for (const record of page.events) {
-          if (record.seq >= until) return out;
-          if (!held.has(record.seq)) {
-            held.add(record.seq);
-            out.push(toEvent(record));
-          }
+          if (record.seq >= until) break;
+          if (record.seq >= next) held.set(record.seq, toEvent(record));
         }
         const last = page.events.at(-1);
-        if (!last || !page.more) return out;
+        if (!last || !page.more || last.seq >= until - 1) break;
         after = last.seq;
       }
-      return out;
+      floor = Math.max(floor, until);
     };
+    function* flush(): Generator<SessionEvent> {
+      for (;;) {
+        const event = held.get(next);
+        if (event) {
+          held.delete(next);
+          next += 1;
+          yield event;
+        } else if (next < floor) next += 1;
+        else return;
+      }
+    }
+    client.streams(this.id, 1);
     try {
-      await client.request("session.subscribe", { session_id: this.id, after_seq: start });
+      const subscribed = await client.request("session.subscribe", { session_id: this.id, after_seq: start });
+      floor = Math.max(floor, subscribed.earliest_seq);
       for await (const push of queue) {
         if (push.type === "session.lagged") {
-          yield* await fill(push.skipped_from_seq - 1, push.resume_from_seq);
+          await fill(push.skipped_from_seq - 1, push.resume_from_seq);
+          yield* flush();
           continue;
         }
-        if (push.type !== "event" || held.has(push.seq)) continue;
+        if (push.type !== "event" || push.seq < next || held.has(push.seq)) continue;
         const event = toEvent(push);
+        held.set(event.seq, event);
         if (event.type === "status" && isTerminalStatus(event.status as Status)) {
-          yield* await fill(start, event.seq);
-          held.add(event.seq);
-          yield event;
+          await fill(next - 1, event.seq);
+          yield* flush();
           return;
         }
-        held.add(event.seq);
-        yield event;
+        yield* flush();
       }
     } finally {
       off();
       queue.end();
-      client.request("session.unsubscribe", { session_id: this.id }).catch(() => {});
+      // Another events() stream of this session on this connection shares the subscription: keep it for that one.
+      if (client.streams(this.id, -1) === 0) {
+        client.request("session.unsubscribe", { session_id: this.id }).catch(() => {});
+      }
     }
   }
 
+  /** The session's current `SessionInfo`. Leaves no subscription behind. */
   async info(): Promise<SessionInfo> {
-    return (await this.#client.request("session.subscribe", { session_id: this.id, after_seq: 0 })).session;
+    const client = this.#client;
+    if (client.streams(this.id) > 0) {
+      // A stream is subscribed: re-subscribing would restart it and unsubscribing would end it. Find it in the list.
+      for (let before: string | undefined; ; ) {
+        const page = await client.request("sessions.list", { limit: 500, ...(before ? { before } : {}) });
+        const found = page.sessions.find((s) => s.id === this.id);
+        if (found) return found;
+        if (!page.more || page.sessions.length === 0) break;
+        before = page.sessions.at(-1)!.id;
+      }
+      throw new DaemonError("daemon.session_not_found", `No session ${this.id}.`, { details: { session_id: this.id } });
+    }
+    // After the last possible seq: the subscription replays nothing, and is dropped right away.
+    try {
+      return (await client.request("session.subscribe", { session_id: this.id, after_seq: Number.MAX_SAFE_INTEGER }))
+        .session;
+    } finally {
+      if (client.streams(this.id) === 0) {
+        await client.request("session.unsubscribe", { session_id: this.id }).catch(() => {});
+      }
+    }
   }
 
   async input(input: string | Uint8Array): Promise<void> {
@@ -359,19 +408,33 @@ export interface AnswerOptions {
   actionDigest?: string;
 }
 
+/** A full action is at most this large; a daemon claiming more is refused rather than buffered. */
+export const MAX_APPROVAL_ACTION_BYTES = 16 * 1024 * 1024;
+
 async function fetchApproval(client: DaemonClient, approvalId: string) {
   const parts: Uint8Array[] = [];
   let offset = 0;
   let digest = "";
+  let total: number | undefined;
+  const broken = (message: string) => new DaemonError("channel.protocol_error", `approval.get: ${message}`);
   for (;;) {
     const page = await client.request("approval.get", { approval_id: approvalId, offset });
+    if (page.offset !== offset) throw broken(`asked for offset ${offset}, got ${page.offset}.`);
+    if (!(page.total_bytes >= 0 && page.total_bytes <= MAX_APPROVAL_ACTION_BYTES)) {
+      throw broken(`total_bytes ${page.total_bytes} is over ${MAX_APPROVAL_ACTION_BYTES}.`);
+    }
+    if (total !== undefined && page.total_bytes !== total) throw broken("total_bytes changed between chunks.");
+    if (digest !== "" && page.action_digest !== digest) throw broken("action_digest changed between chunks.");
+    total = page.total_bytes;
     digest = page.action_digest;
     const chunk = fromBase64Url(page.chunk_b64);
+    if (offset + chunk.byteLength > total) throw broken("chunks run past total_bytes.");
     parts.push(chunk);
     offset += chunk.byteLength;
     if (!page.more) break;
-    if (chunk.byteLength === 0) throw new DaemonError("channel.protocol_error", "approval.get made no progress.");
+    if (chunk.byteLength === 0) throw broken("no progress.");
   }
+  if (offset !== total) throw broken(`got ${offset} of ${total} bytes.`);
   const joined = new Uint8Array(offset);
   let at = 0;
   for (const part of parts) {

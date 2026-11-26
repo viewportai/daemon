@@ -27,7 +27,7 @@ import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
 import { PeerStore, peerInfoOf } from "./peers.js";
 import { bearerMatches, loadOrCreateToken } from "./token.js";
-import { shapeInfo } from "./wire.js";
+import { EventRecordCache, shapeInfo } from "./wire.js";
 
 /** The daemon version reported in `hello` and handshake message 2. */
 export const DAEMON_VERSION = "0.32.0-dev";
@@ -73,10 +73,15 @@ export interface ServeOptions {
   };
   /** wire 3.5 outbound thresholds. Defaults 4 MiB (stop output), 1 MiB (resume), 16 MiB (close). */
   backpressure?: Partial<BackpressureLimits>;
-  /** Reported by `hello`. `"none"` until child isolation (W9) enforces `"home"`. */
+  /**
+   * Reported by `hello` (wire 7). Only `"none"` today: `"home"` throws `daemon.runner_unavailable` until child
+   * isolation (W9) enforces it, because reporting an isolation nothing enforces would be a false security claim.
+   */
   childIsolation?: "home" | "none";
   /** How long a channel has to finish its handshake and send its first message. Default 10 s. For tests. */
   handshakeTimeoutMs?: number;
+  /** Direct channels allowed in their handshake at once. Defaults 64 in all, 8 per remote address. For tests. */
+  pendingHandshakes?: { total?: number; perAddress?: number };
   clock?: Clock;
   ids?: IdGenerator;
   logger?: Logger;
@@ -89,6 +94,13 @@ export interface RelayTarget {
   registered(): boolean;
   /** `t` in links. */
   viewerToken?: string;
+}
+
+export interface AcceptPipeOptions {
+  /** Bytes the transport holds but has not written, for backpressure (wire 3.5). */
+  buffered?: () => number;
+  /** Called once when the handshake phase ends: the first message arrived, or the channel failed or closed. */
+  onHandshakeDone?: () => void;
 }
 
 export interface PairOffer {
@@ -123,17 +135,22 @@ export interface DaemonServer {
   peers(): PeerInfo[];
   /** Remove a peer and close its channels. */
   revoke(peerId: string): Promise<void>;
+  /** Scrub `value` from children's environments (wire 7), e.g. a relay token. */
+  addSecret(value: string): void;
   /**
    * Accept one channel on any `FramePipe` (the relay client and tests use it). `buffered` reports bytes the
    * transport holds but has not written, for backpressure (wire 3.5).
    */
-  acceptPipe(pipe: FramePipe, options?: { buffered?: () => number }): Promise<void>;
+  acceptPipe(pipe: FramePipe, options?: AcceptPipeOptions): Promise<void>;
   /** `bye`, close every connection and endpoint, remove the socket. Does not close the supervisor. */
   close(): Promise<void>;
 }
 
 const PROBE_BUDGET_MS = 3_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Direct channels still in their handshake: at most this many in all, and per remote address. */
+export const MAX_PENDING_HANDSHAKES = 64;
+export const MAX_PENDING_HANDSHAKES_PER_ADDRESS = 8;
 /** One channel message is at most a tag plus one Noise message. */
 const MAX_WS_PAYLOAD = 65_536 + 64;
 const WS_TARGET = /^wss?:\/\/[^\s#]+$/;
@@ -187,6 +204,9 @@ class Server implements DaemonServer {
   readonly #http: http.Server[] = [];
   readonly #sockets = new Set<{ terminate(): void }>();
   readonly #relays = new Set<RelayTarget>();
+  /** Direct channels in their handshake, by remote address. */
+  readonly #handshaking = new Map<string, number>();
+  #handshakingTotal = 0;
   #offers!: OfferStore;
   #peers!: PeerStore;
   #hub!: Hub;
@@ -225,6 +245,9 @@ class Server implements DaemonServer {
   }
 
   async start(): Promise<void> {
+    if (this.#o.childIsolation === "home") {
+      throw new DaemonError("daemon.runner_unavailable", "child isolation is not implemented yet");
+    }
     const identity = await this.#supervisor.identity();
     const name = this.#o.name ?? os.hostname();
     if (!PeerName.safeParse(name).success) {
@@ -242,23 +265,26 @@ class Server implements DaemonServer {
     this.#hub = {
       supervisor: this.#supervisor,
       daemon: this.#daemon,
-      childIsolation: this.#o.childIsolation ?? "none",
+      childIsolation: "none",
       localApprovals: this.#o.localApprovals ?? false,
       localPairing: this.#o.localPairing ?? true,
       logger: this.#logger,
       clock: this.#clock,
       ...(this.#o.backpressure ? { backpressure: this.#o.backpressure } : {}),
+      records: new EventRecordCache(),
       offer: (request) => this.#offerRequest(request),
       peers: () => this.#peers.list(),
       revoke: (peerId, o) => this.#revoke(peerId, o?.keep),
     };
     this.#hooks = this.#acceptHooks(identity);
+    if (this.#o.relayToken) this.#supervisor.addSecret(this.#o.relayToken);
     void this.#broadcastUpdates();
 
     const socket = this.#o.socket ?? (this.#home ? path.join(this.#home, "daemon.sock") : false);
     if (socket !== false) {
       if (!this.#home) throw new DaemonError("daemon.invalid_request", "The local socket needs a home for its token.");
       this.#token = await loadOrCreateToken(path.join(this.#home, "token"));
+      this.#supervisor.addSecret(this.#token); // children never see the local token (wire 7)
       await this.#listenLocal(socket);
     }
     if (this.#o.direct !== false) await this.#listenDirect(this.#o.direct ?? {});
@@ -322,8 +348,18 @@ class Server implements DaemonServer {
       throw new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
     }
     await this.#offers.redeem(offer.offerId); // compare and set: a racing redeem gets pair_offer_invalid
+    const previous = this.#peers.get(peerId);
     const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
     this.#logger.info("peer paired", { peer_id: peer.peer_id, role: peer.role });
+    if (previous && previous.role !== peer.role) {
+      // A role is fixed when a connection authenticates (wire 3.2): the peer's older connections hold the old one.
+      // This channel is not tracked yet, so it stays.
+      for (const connection of [...this.#connections]) {
+        if (connection.peerId === peerId) {
+          connection.close({ code: "daemon.peer_unknown", message: "This peer was paired again." }, { bye: true });
+        }
+      }
+    }
     this.#pending.get(offer.offerId)?.resolve(peerInfoOf(peer));
     this.#pending.delete(offer.offerId);
   }
@@ -421,6 +457,7 @@ class Server implements DaemonServer {
     ]);
     if (!relayUrl && !reachableDirect) throw unreachable();
 
+    this.#prunePending();
     const offer = this.#offers.create({
       ...(options.role ? { role: options.role } : {}),
       ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
@@ -455,8 +492,29 @@ class Server implements DaemonServer {
     return this.#peers.list();
   }
 
+  /** @internal Offers still waiting to be redeemed, for tests. */
+  get pendingOffers(): number {
+    this.#prunePending();
+    return this.#pending.size;
+  }
+
+  /** Forget waiters of offers that expired, were cancelled or were used elsewhere (final review L3). */
+  #prunePending(): void {
+    for (const offerId of [...this.#pending.keys()]) {
+      try {
+        this.#offers.get(offerId);
+      } catch {
+        this.#pending.delete(offerId);
+      }
+    }
+  }
+
   revoke(peerId: string): Promise<void> {
     return this.#revoke(peerId);
+  }
+
+  addSecret(value: string): void {
+    this.#supervisor.addSecret(value);
   }
 
   async #revoke(peerId: string, keep?: Connection): Promise<void> {
@@ -479,9 +537,10 @@ class Server implements DaemonServer {
     this.#connections.delete(connection);
   }
 
-  async acceptPipe(pipe: FramePipe, options: { buffered?: () => number } = {}): Promise<void> {
+  async acceptPipe(pipe: FramePipe, options: AcceptPipeOptions = {}): Promise<void> {
     if (this.#closed) {
       pipe.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." });
+      options.onHandshakeDone?.();
       return;
     }
     const timer = setTimeout(
@@ -489,11 +548,18 @@ class Server implements DaemonServer {
       this.#o.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
     );
     timer.unref();
+    let handshaking = true;
+    const settle = () => {
+      clearTimeout(timer);
+      if (!handshaking) return;
+      handshaking = false;
+      options.onHandshakeDone?.();
+    };
     const hooks: AcceptHooks = {
       ...this.#hooks,
       // The first message decrypted: the handshake is done. `--confirm` has its own 120 s budget from here.
       established: (request) => {
-        clearTimeout(timer);
+        settle();
         return this.#established(request, pipe);
       },
     };
@@ -501,7 +567,7 @@ class Server implements DaemonServer {
     try {
       accepted = await acceptChannel(pipe, hooks);
     } catch (error) {
-      clearTimeout(timer);
+      settle();
       this.#logger.debug("channel refused", { code: isDaemonError(error) ? error.code : String(error) });
       return;
     }
@@ -510,24 +576,26 @@ class Server implements DaemonServer {
     try {
       // The first message runs `established` (the commit) before it is returned; held during --confirm.
       const first = await channel.receive();
-      clearTimeout(timer);
+      settle();
       if (first === undefined) return;
       if (this.#closed) {
         channel.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." });
         return;
       }
-      connection = new Connection(this.#hub, channelSink(channel, options.buffered), { role, peerId });
+      connection = new Connection(this.#hub, channelSink(channel, options.buffered, this.#logger), { role, peerId });
       this.#track(connection);
       connection.receive(first);
       for (;;) {
+        await connection.ready(); // at 32 requests in flight, stop reading (final review M3)
         const text = await channel.receive();
         if (text === undefined) break;
         connection.receive(text);
       }
     } catch (error) {
-      clearTimeout(timer);
+      settle();
       this.#logger.debug("channel closed", { code: isDaemonError(error) ? error.code : String(error) });
     } finally {
+      settle();
       if (connection) {
         connection.close();
         this.#untrack(connection);
@@ -545,10 +613,32 @@ class Server implements DaemonServer {
     });
     httpServer.on("upgrade", (req, socket, head) => {
       if (pathOf(req.url) !== "/v1/connect") return refuse(socket, 404);
+      // Unauthenticated handshakes are cheap to open and cost the daemon a slot each: cap them (final review L2).
+      const address = req.socket.remoteAddress ?? "";
+      const total = this.#o.pendingHandshakes?.total ?? MAX_PENDING_HANDSHAKES;
+      const perAddress = this.#o.pendingHandshakes?.perAddress ?? MAX_PENDING_HANDSHAKES_PER_ADDRESS;
+      if (this.#handshakingTotal >= total || (this.#handshaking.get(address) ?? 0) >= perAddress) {
+        return refuse(socket, 503);
+      }
+      this.#handshakingTotal += 1;
+      this.#handshaking.set(address, (this.#handshaking.get(address) ?? 0) + 1);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.#handshakingTotal -= 1;
+        const left = (this.#handshaking.get(address) ?? 1) - 1;
+        if (left > 0) this.#handshaking.set(address, left);
+        else this.#handshaking.delete(address);
+      };
+      socket.once("close", release);
       wss.handleUpgrade(req, socket, head, (ws) => {
         this.#sockets.add(ws);
         ws.once("close", () => this.#sockets.delete(ws));
-        void this.acceptPipe(webSocketPipe(ws as unknown as WebSocketLike), { buffered: () => ws.bufferedAmount });
+        void this.acceptPipe(webSocketPipe(ws as unknown as WebSocketLike), {
+          buffered: () => ws.bufferedAmount,
+          onHandshakeDone: release,
+        });
       });
     });
     await listen(httpServer, { host, port: config.port ?? 7070 });
@@ -592,6 +682,11 @@ class Server implements DaemonServer {
         return;
       }
       connection.receive(data.toString());
+      if (connection.saturated) {
+        // At 32 requests in flight, stop reading the socket until one finishes.
+        ws.pause();
+        void connection.ready().then(() => ws.resume());
+      }
     });
     ws.once("close", () => {
       this.#sockets.delete(ws);
@@ -624,7 +719,15 @@ class Server implements DaemonServer {
   }
 }
 
-function channelSink(channel: SecureChannel, transportBuffered: () => number = () => 0): L3Sink {
+/**
+ * An L3 sink over a secure channel. A failed send is never silent: it is logged, and one that was too large closes
+ * the channel (the viewer would otherwise wait forever for a result or miss an event without a gap to detect).
+ */
+export function channelSink(
+  channel: Pick<SecureChannel, "send" | "close">,
+  transportBuffered: () => number = () => 0,
+  logger: Logger = silentLogger,
+): L3Sink {
   let inflight = 0;
   /** The last send: encryption is async, so a close must wait for it or the last result (and `bye`) is lost. */
   let last: Promise<unknown> = Promise.resolve();
@@ -636,8 +739,13 @@ function channelSink(channel: SecureChannel, transportBuffered: () => number = (
         () => {
           inflight -= bytes;
         },
-        () => {
+        (error: unknown) => {
           inflight -= bytes;
+          const code = isDaemonError(error) ? error.code : undefined;
+          logger.warn("channel send failed", { code: code ?? String(error), bytes });
+          if (code === "channel.message_too_large") {
+            channel.close({ code: "channel.message_too_large", message: "An L3 message exceeded 60 KiB." });
+          }
         },
       );
     },

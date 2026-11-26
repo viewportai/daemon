@@ -31,8 +31,13 @@ export interface ConnectRelayOptions {
   url: string;
   /** Daemon relay token. Default: env `VIEWPORT_DAEMON_RELAY_TOKEN`. Omit for an open (loopback) relay. */
   token?: string;
-  /** The relay token viewers present, put in pair links as `t`. Default: `token`. */
+  /**
+   * The relay token viewers present, put in pair links as `t`. Without it links carry no `t`: the daemon's own
+   * token is never handed to viewers unless `sharedToken` says the relay uses one token for both roles.
+   */
   viewerToken?: string;
+  /** The relay admits daemons and viewers with the same token, so `token` may go in links. Default false. */
+  sharedToken?: boolean;
   /** Name sent in `register`. Default: the server's daemon name. */
   name?: string;
   /** Reconnect backoff with full jitter. Defaults 500 ms to 30 s. */
@@ -61,6 +66,12 @@ export interface RelayLink {
 /** Refusals that retrying cannot fix: the token or the proof is wrong. */
 const FATAL = new Set<number>([RELAY_CLOSE.unauthorized, RELAY_CLOSE.forbidden, RELAY_CLOSE.registerFailed]);
 const REGISTER_TIMEOUT_MS = 15_000;
+/** A relay's `retry_after_ms` is honored up to this (1 h); a larger value would park the link for good. */
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+/** Largest relay WebSocket message accepted: one frame is a header plus at most 65,600 bytes. */
+export const RELAY_MAX_PAYLOAD = 1024 * 1024;
+/** Bytes a viewer channel may queue before the daemon reads them; beyond this the channel is closed. */
+export const CONN_INBOX_BYTES = 4 * 1024 * 1024;
 
 const isServer = (target: Supervisor | DaemonServer): target is DaemonServer => "acceptPipe" in target;
 
@@ -101,16 +112,19 @@ export async function connectRelay(
   return link;
 }
 
-class ConnPipe implements FramePipe {
+/** @internal One viewer channel multiplexed on the relay socket. Exported for tests. */
+export class ConnPipe implements FramePipe {
   readonly #inbox: Uint8Array[] = [];
+  #queued = 0;
   #waiter: ((value: Uint8Array | undefined) => void) | undefined;
   closed = false;
   closeReason: ErrorShape | undefined;
 
   constructor(
-    private readonly socket: WebSocket,
+    private readonly socket: Pick<WebSocket, "readyState" | "send">,
     private readonly conn: number,
     private readonly onClose: () => void,
+    private readonly inboxLimit = CONN_INBOX_BYTES,
   ) {}
 
   deliver(bytes: Uint8Array): void {
@@ -119,7 +133,15 @@ class ConnPipe implements FramePipe {
     if (w) {
       this.#waiter = undefined;
       w(bytes);
-    } else this.#inbox.push(bytes);
+      return;
+    }
+    if (this.#queued + bytes.byteLength > this.inboxLimit) {
+      // The viewer sends faster than the daemon reads: end this channel, not the relay link.
+      this.close({ code: "daemon.slow_consumer", message: "The viewer sent more than the daemon could queue." });
+      return;
+    }
+    this.#queued += bytes.byteLength;
+    this.#inbox.push(bytes);
   }
 
   /** The other side (or the relay) ended this channel. */
@@ -140,7 +162,10 @@ class ConnPipe implements FramePipe {
 
   receive(): Promise<Uint8Array | undefined> {
     const next = this.#inbox.shift();
-    if (next) return Promise.resolve(next);
+    if (next) {
+      this.#queued -= next.byteLength;
+      return Promise.resolve(next);
+    }
     if (this.closed) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       this.#waiter = resolve;
@@ -196,7 +221,9 @@ class Link implements RelayLink {
 
   async start(): Promise<void> {
     this.hub = this.#server.daemon.id;
-    const viewerToken = this.#o.viewerToken ?? this.#token;
+    const viewerToken = this.#o.viewerToken ?? (this.#o.sharedToken ? this.#token : undefined);
+    // Children never see a relay token, whatever variable holds it (wire 7).
+    for (const secret of [this.#token, this.#o.viewerToken]) if (secret) this.#server.addSecret(secret);
     this.#detach = this.#server.attachRelay({
       url: this.url,
       registered: () => this.state.status === "registered",
@@ -212,6 +239,7 @@ class Link implements RelayLink {
     const socket = new WebSocket(`${this.url}/v1/daemon`, {
       ...(this.#token ? { headers: { authorization: `Bearer ${this.#token}` } } : {}),
       perMessageDeflate: false,
+      maxPayload: RELAY_MAX_PAYLOAD,
       handshakeTimeout: REGISTER_TIMEOUT_MS,
     });
     this.#socket = socket;
@@ -233,7 +261,8 @@ class Link implements RelayLink {
             return;
           }
           if (message.type === "status" && typeof message.retry_after_ms === "number") {
-            retryAfterMs = message.retry_after_ms;
+            const asked = message.retry_after_ms;
+            retryAfterMs = Number.isFinite(asked) ? Math.min(Math.max(0, asked), MAX_RETRY_AFTER_MS) : undefined;
           } else if (message.type === "challenge" && !registered) {
             void this.#register(socket, message).catch((error: unknown) => {
               this.#logger.warn("relay register failed", { error: String(error) });

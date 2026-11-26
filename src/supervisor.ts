@@ -92,6 +92,11 @@ export interface Supervisor {
    * still stored. `undefined` when unknown.
    */
   approval(approvalId: string): Promise<ApprovalRecord | undefined>;
+  /**
+   * Treat `value` as a daemon secret (wire 7): children started from now on never see a variable holding it,
+   * whatever its name. `serve()` adds the local token and `connectRelay()` the relay tokens.
+   */
+  addSecret(value: string): void;
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
 }
@@ -113,7 +118,17 @@ export interface ListFilter {
   before?: string;
 }
 
-const COMMON_KEYS = new Set(["cwd", "prompt", "name", "model", "env", "idempotencyKey", "tenant", "stdio"]);
+const COMMON_KEYS = new Set([
+  "cwd",
+  "prompt",
+  "name",
+  "model",
+  "env",
+  "idempotencyKey",
+  "tenant",
+  "attributes",
+  "stdio",
+]);
 
 interface Live {
   core: SessionCore;
@@ -141,6 +156,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
   readonly #ready: Promise<Identity>;
   #reserved = 0;
   #closed = false;
+  readonly #secrets = new Set<string>();
 
   constructor(readonly options: SupervisorOptions) {
     this.#clock = options.clock ?? systemClock;
@@ -167,6 +183,10 @@ class SupervisorImpl implements Supervisor, SessionControl {
     return this.options.home
       ? loadOrCreateIdentityFile(path.join(this.options.home, "identity.json"))
       : createIdentity();
+  }
+
+  addSecret(value: string): void {
+    if (value.length > 0) this.#secrets.add(value);
   }
 
   get home(): string | undefined {
@@ -300,6 +320,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         last_seq: 0,
         ...(common.tenant === undefined ? {} : { tenant: Tenant.parse(common.tenant) }),
         pending_approvals: [],
+        ...(common.attributes === undefined ? {} : { attributes: common.attributes }),
       };
       const intent = common.idempotencyKey
         ? {
@@ -312,6 +333,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
               ...optional("model"),
               ...optional("env"),
               ...optional("tenant"),
+              ...optional("attributes"),
               options: parsed,
             }),
           }
@@ -369,7 +391,11 @@ class SupervisorImpl implements Supervisor, SessionControl {
           supportsUpdatedInput: () => live.process?.supportsUpdatedInput ?? false,
         }),
       setAgentSessionId: (id) => core.update({ agent_session_id: id }),
-      env: childEnv(this.options.baseEnv ?? process.env, this.options.env, common.env),
+      env: childEnv(
+        this.options.baseEnv ?? process.env,
+        { ...this.options.env, secrets: [...(this.options.env?.secrets ?? []), ...this.#secrets] },
+        common.env,
+      ),
       clock: this.#clock,
       logger: this.#logger,
       messageId: () => this.#ids.next("msg"),

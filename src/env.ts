@@ -8,7 +8,7 @@ export interface EnvPolicy {
   inherit?: "all" | "minimal";
   /** Extra names or patterns to drop. `VIEWPORT_*` is always dropped. */
   drop?: readonly (string | RegExp)[];
-  /** Secret values: any variable holding one of these is dropped. The relay token is added automatically. */
+  /** Secret values: any variable holding one of these is dropped. `serve()` adds the local token and `connectRelay()` the relay tokens (`Supervisor.addSecret`). */
   secrets?: readonly string[];
   /** Set after scrubbing (before the per-session `env`). */
   set?: Readonly<Record<string, string>>;

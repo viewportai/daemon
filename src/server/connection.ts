@@ -19,7 +19,10 @@ import type { ResultDataOf } from "../protocol/results.js";
 import type { Session } from "../session.js";
 import type { Supervisor } from "../supervisor.js";
 import { type BackpressureLimits, type EventMeta, type L3Sink, Outbound } from "./outbound.js";
-import { eventRecord, fitItems, shapeInfo } from "./wire.js";
+import { type EventRecordCache, eventRecord, fitItems, shapeInfo } from "./wire.js";
+
+/** Requests one connection may have running at once; beyond it the transport stops reading. */
+export const MAX_INFLIGHT_REQUESTS = 32;
 
 /** What every connection shares: the server's state and policy. */
 export interface Hub {
@@ -32,6 +35,8 @@ export interface Hub {
   clock: Clock;
   /** wire 3.5 thresholds; defaults 4 / 1 / 16 MiB. */
   backpressure?: Partial<BackpressureLimits>;
+  /** Shaped event records shared by every connection, keyed by (session, seq). */
+  records?: EventRecordCache;
   offer(request: RequestOf<"pair.offer">): Promise<ResultDataOf<"pair.offer">>;
   peers(): PeerInfo[];
   /** Remove a peer and close its channels, except `keep` (closed by its caller after the result). */
@@ -96,6 +101,10 @@ export class Connection {
   readonly #sink: L3Sink;
   readonly #subscriptions = new Map<string, AbortController>();
   #closed = false;
+  #inflight = 0;
+  /** Messages a transport delivered after the cap; normally empty, since transports stop reading first. */
+  readonly #backlog: string[] = [];
+  #waiters: (() => void)[] = [];
 
   constructor(hub: Hub, sink: L3Sink, auth: { role: Role; peerId?: string }) {
     this.#hub = hub;
@@ -117,8 +126,28 @@ export class Connection {
     return this.#closed;
   }
 
+  /** True while 32 requests are running: the transport should stop reading until `ready()` resolves. */
+  get saturated(): boolean {
+    return this.#inflight >= MAX_INFLIGHT_REQUESTS;
+  }
+
+  /** Resolves once the connection can take another request (or has closed). */
+  ready(): Promise<void> {
+    if (!this.saturated || this.#closed) return Promise.resolve();
+    return new Promise((resolve) => this.#waiters.push(resolve));
+  }
+
   /** Handle one incoming L3 message. Never throws. */
   receive(text: string): void {
+    if (this.#closed) return;
+    if (this.saturated) {
+      this.#backlog.push(text);
+      return;
+    }
+    this.#receiveNow(text);
+  }
+
+  #receiveNow(text: string): void {
     const parsed = parseRequest(text);
     if (!parsed.ok) {
       if (parsed.error.code === "channel.message_too_large") {
@@ -130,7 +159,12 @@ export class Connection {
       else this.#hub.logger.debug("unanswerable L3 message dropped", { error: parsed.error.code });
       return;
     }
-    void this.#handle(parsed.value);
+    this.#inflight += 1;
+    void this.#handle(parsed.value).finally(() => {
+      this.#inflight -= 1;
+      while (!this.saturated && this.#backlog.length > 0 && !this.#closed) this.#receiveNow(this.#backlog.shift()!);
+      if (!this.saturated) for (const wake of this.#waiters.splice(0)) wake();
+    });
   }
 
   async #handle(request: Request): Promise<void> {
@@ -144,7 +178,8 @@ export class Connection {
     }
   }
 
-  #result(id: string, outcome: { data: unknown } | { error: ErrorShape }): void {
+  /** Send a result. Returns false when it could not be sent as given (too large, or the connection closed). */
+  #result(id: string, outcome: { data: unknown } | { error: ErrorShape }): boolean {
     const message =
       "data" in outcome
         ? { type: "result", id, ok: true, data: outcome.data }
@@ -160,9 +195,12 @@ export class Connection {
           error: { code: "channel.message_too_large", message: "The result would exceed one L3 message." },
         }),
       );
-      return;
+      this.#hub.logger.warn("result too large for one L3 message", { id, bytes: utf8Length(text) });
+      return false;
     }
+    if (this.#closed) return false;
     this.#send(text);
+    return true;
   }
 
   /** Send a push (`session.updated`, `bye`, ...). */
@@ -180,6 +218,8 @@ export class Connection {
     if (this.#closed) return;
     if (reason && options.bye) this.push({ type: "bye", reason });
     this.#closed = true;
+    this.#backlog.length = 0;
+    for (const wake of this.#waiters.splice(0)) wake();
     for (const controller of this.#subscriptions.values()) controller.abort();
     this.#subscriptions.clear();
     this.#out.close();
@@ -300,7 +340,7 @@ export class Connection {
   async #events(request: RequestOf<"session.events">): Promise<ResultDataOf<"session.events">> {
     const session = await this.#session(request.session_id);
     const page = await session.page(request.after_seq, request.limit ?? DEFAULT_EVENTS_LIMIT);
-    const records = page.events.map((e) => eventRecord(session.id, e));
+    const records = page.events.map((e) => this.#record(session.id, e));
     const base = { earliest_seq: page.earliestSeq, latest_seq: page.latestSeq, more: false };
     const events = fitItems((items: typeof records) => this.#envelope({ events: items, ...base }), records);
     if (events.length === 0 && records.length > 0) throw tooLarge("event", records[0]!.seq);
@@ -315,10 +355,15 @@ export class Connection {
     this.#subscriptions.get(session.id)?.abort();
     const controller = new AbortController();
     this.#subscriptions.set(session.id, controller);
-    // The result goes out before any event of this subscription (wire 3.1).
-    this.#result(request.id, {
+    // The result goes out before any event of this subscription (wire 3.1). No result, no events.
+    const sent = this.#result(request.id, {
       data: { session: shapeInfo(session.info), earliest_seq: head.earliestSeq, latest_seq: head.latestSeq },
     });
+    if (!sent) {
+      controller.abort();
+      if (this.#subscriptions.get(session.id) === controller) this.#subscriptions.delete(session.id);
+      return undefined;
+    }
     void this.#pump(session, after, controller.signal);
     return undefined;
   }
@@ -327,7 +372,7 @@ export class Connection {
     try {
       for await (const event of session.events({ afterSeq: after, signal })) {
         if (signal.aborted || this.#closed) return;
-        const text = JSON.stringify({ type: "event", ...eventRecord(session.id, event) });
+        const text = JSON.stringify({ type: "event", ...this.#record(session.id, event) });
         if (utf8Length(text) > MAX_MESSAGE_BYTES) {
           // wire 3.3 says a single event never exceeds the budget; only unsplit runner payloads can. Skip it
           // rather than break the channel; the viewer can still see its seq is missing.
@@ -339,6 +384,11 @@ export class Connection {
     } catch (error) {
       this.#hub.logger.warn("subscription ended", { session_id: session.id, error: String(error) });
     }
+  }
+
+  #record(sessionId: string, event: Parameters<typeof eventRecord>[1]): ReturnType<typeof eventRecord> {
+    const cache = this.#hub.records;
+    return cache ? cache.get(sessionId, event) : eventRecord(sessionId, event);
   }
 
   async #start(request: RequestOf<"session.start">): Promise<Session> {

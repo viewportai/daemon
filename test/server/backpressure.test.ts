@@ -124,10 +124,16 @@ describe("backpressure end to end", () => {
         waits += 1;
         if (waits === 1) {
           pressure.bytes = 5000; // the transport is backed up: output is skipped from here
+          // The transport drains on its own once the next status went out; RemoteSession holds that status back
+          // until the gap is filled, so the drain cannot wait for the consumer.
+          const waiting = (p: Push) =>
+            p.type === "event" && p.event.type === "status" && p.event.status === "waiting_input";
+          void waitFor(() => pushes.filter(waiting).length >= 2).then(() => {
+            pressure.bytes = 0; // drained: the daemon resumes and reports the gap
+          });
           await remote.input("go");
         } else {
-          pressure.bytes = 0; // drained: the daemon resumes and reports the gap
-          await waitFor(() => pushes.some((p) => p.type === "session.lagged"));
+          expect(pushes.some((p) => p.type === "session.lagged")).toBe(true);
           await remote.input("end");
         }
       }
@@ -136,7 +142,7 @@ describe("backpressure end to end", () => {
     expect(lagged).toMatchObject({ type: "session.lagged", session_id: remote.id });
     const liveOutputs = pushes.filter((p) => p.type === "event" && p.event.type === "output");
     expect(liveOutputs).toEqual([]);
-    expect([...seqs].sort((a, b) => a - b)).toEqual(seqs.map((_, i) => i + 1));
+    expect(seqs).toEqual(seqs.map((_, i) => i + 1)); // in order, no hole (final review L4)
     client.close();
   });
 

@@ -105,6 +105,34 @@ describe("RemoteSession verbs", () => {
   });
 });
 
+describe("RemoteSession.info", () => {
+  test("leaves no subscription behind, and does not end a running events() stream", async () => {
+    const remote = await client.startSession({ runner: "agent", cwd: "/tmp" });
+    const pushed: number[] = [];
+    client.onPush((push) => {
+      if (push.type === "event" && push.session_id === remote.id) pushed.push(push.seq);
+    });
+    const info = await remote.info();
+    expect(info.id).toBe(remote.id);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pushed).toEqual([]); // nothing replayed, and no live events either
+    await remote.input("go"); // the session moves on: a leaked subscription would push its events
+    await new Promise((r) => setTimeout(r, 50));
+    expect(pushed).toEqual([]);
+
+    // With a stream open, info() comes from the list and the stream runs to its end.
+    const seen: string[] = [];
+    for await (const event of remote.events()) {
+      seen.push(event.type);
+      if (event.type === "approval_requested") {
+        expect((await remote.info()).status).toBe("waiting_approval");
+        await remote.approve(event.approval_id, { actionDigest: event.action_digest });
+      }
+    }
+    expect(seen.at(-1)).toBe("status");
+  });
+});
+
 describe("connect and pair failures", () => {
   test("no transport, unknown daemon, tampered record, unreachable target", async () => {
     const record = (await v.store.get(server.daemon.id))!;

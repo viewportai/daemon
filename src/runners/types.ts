@@ -30,6 +30,11 @@ export interface CommonStartOptions {
   idempotencyKey?: string;
   /** A label for multi-tenant viewers (wire 3.3): stored, listed and filtered on, never an isolation boundary. */
   tenant?: string;
+  /**
+   * Free-form data stored on `SessionInfo.attributes` (library only, not settable over the wire). Shaped like the
+   * rest of `SessionInfo` on the wire (wire 3.6 "Size"): dropped with `attributes_truncated` when too large.
+   */
+  attributes?: Record<string, unknown>;
   /** Mirror output to this process and forward its stdin. For `run()` and the CLI. */
   stdio?: "inherit";
 }

@@ -32,7 +32,8 @@ const supervisor = createTestSupervisor({
 });
 // No local socket, no direct endpoint: the daemon only dials out.
 const server = await serve(supervisor, { socket: false, direct: false, name: "build-box", clock: supervisor.clock });
-const link = await connectRelay(server, { url: relay.url, token: TOKEN });
+// This relay admits both roles with one token, so it may go in pair links. Prefer a separate `viewerToken`.
+const link = await connectRelay(server, { url: relay.url, token: TOKEN, sharedToken: true });
 console.log(`daemon | relay link ${link.state.status}, hub = daemon_id: ${link.hub === server.daemon.id}`);
 
 const offer = await server.pair({ role: "controller" }); // targets the registered relay

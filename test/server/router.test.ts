@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { WebSocket } from "ws";
 import { connect, type DaemonClient, pair } from "../../src/client/index.js";
 import { REQUEST_TYPES } from "../../src/protocol/requests.js";
 import { allowed } from "../../src/server/connection.js";
@@ -194,7 +195,7 @@ describe("requests", () => {
   });
 
   test("byte budgets: sessions.list and session.events stop before 60 KiB and set more", async () => {
-    const big = "x".repeat(25_000);
+    const big = "x".repeat(23_000); // a SessionInfo stays under 24 KiB, so it is not shaped (wire 3.6 "Size")
     const { owner, supervisor } = await setup({}, [output(big), output(big), output(big), output(big), exit(0)]);
     for (let i = 0; i < 5; i++) await owner.ok("session.start", { runner: "agent", cwd: "/tmp", name: big });
     await waitFor(async () => (await supervisor.list({ status: ["exited"] })).length === 5);
@@ -327,8 +328,8 @@ describe("pair --confirm (wire 5.3)", () => {
 
   test("the 10 s handshake timer does not run during the confirm hook (real timers)", async () => {
     const { server } = await setup({
-      handshakeTimeoutMs: 50,
-      confirmPair: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 250)),
+      handshakeTimeoutMs: 300,
+      confirmPair: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 900)),
     });
     const offer = await server.pair();
     const v = await viewer();
@@ -369,6 +370,26 @@ describe("pair --confirm (wire 5.3)", () => {
     expect(server.peers()).toHaveLength(1);
   });
 
+  test("re-pairing with a new role closes the peer's older connections (final review M4)", async () => {
+    const { server, owner } = await setup();
+    const v = await viewer();
+    const asViewer = await pair((await owner.ok("pair.offer", { role: "viewer" })).link as string, {
+      identity: v.identity,
+      store: v.store,
+    });
+    closers.push(() => asViewer.close());
+    expect(asViewer.role).toBe("viewer");
+    const asController = await pair((await owner.ok("pair.offer", { role: "controller" })).link as string, {
+      identity: v.identity,
+      store: v.store,
+    });
+    closers.push(() => asController.close());
+    expect(await asViewer.closed).toMatchObject({ code: "daemon.peer_unknown" });
+    expect(asController.role).toBe("controller");
+    expect(await asController.request("ping", {})).toHaveProperty("at");
+    expect(server.peers()).toMatchObject([{ peer_id: asController.peerId, role: "controller" }]);
+  });
+
   test("no answer within 120 s closes the channel", async () => {
     const { server, supervisor } = await setup({ confirmPair: () => new Promise<boolean>(() => {}) });
     const offer = await server.pair();
@@ -378,6 +399,92 @@ describe("pair --confirm (wire 5.3)", () => {
     supervisor.clock.advance(120_000);
     await expect(attempt).rejects.toMatchObject({ details: { reject: { code: "daemon.pair_not_confirmed" } } });
     expect(server.peers()).toEqual([]);
+  });
+});
+
+describe("SessionInfo.attributes (library start option)", () => {
+  test("stored on SessionInfo; a huge object comes out attributes_truncated over the wire", async () => {
+    const { owner, supervisor } = await setup({}, [waitForInput(), exit(0)]);
+    const small = await supervisor.start("agent" as never, { cwd: "/tmp", attributes: { team: "infra" } } as never);
+    const huge = await supervisor.start(
+      "agent" as never,
+      {
+        cwd: "/tmp",
+        attributes: { blob: "a".repeat(100_000) },
+        idempotencyKey: "k1",
+      } as never,
+    );
+    expect(huge.info.attributes).toEqual({ blob: "a".repeat(100_000) });
+    const { sessions } = (await owner.ok("sessions.list")) as { sessions: Record<string, unknown>[] };
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    expect(byId.get(small.id)).toMatchObject({ attributes: { team: "infra" } });
+    expect(byId.get(huge.id)!.attributes).toBeUndefined();
+    expect(byId.get(huge.id)!.attributes_truncated).toBe(true);
+    // Part of the idempotency intent.
+    await expect(
+      supervisor.start("agent" as never, { cwd: "/tmp", attributes: { blob: "b" }, idempotencyKey: "k1" } as never),
+    ).rejects.toMatchObject({ code: "daemon.idempotency_conflict" });
+  });
+});
+
+describe("child isolation (wire 7)", () => {
+  test('serve refuses childIsolation "home" until it is enforced; hello reports "none"', async () => {
+    const supervisor = createTestSupervisor();
+    closers.push(() => supervisor.close());
+    await expect(serve(supervisor, { direct: false, socket: false, childIsolation: "home" })).rejects.toMatchObject({
+      code: "daemon.runner_unavailable",
+      message: "child isolation is not implemented yet",
+    });
+  });
+});
+
+describe("pair offers (final review L3)", () => {
+  test("waiters of expired offers are pruned", async () => {
+    const { server, supervisor } = await setup();
+    const pending = () => (server as unknown as { pendingOffers: number }).pendingOffers;
+    for (let i = 0; i < 5; i++) await server.pair({ ttlMs: 30_000 });
+    expect(pending()).toBe(5);
+    supervisor.clock.advance(30_001);
+    expect(pending()).toBe(0);
+    await server.pair({ ttlMs: 30_000 });
+    expect(pending()).toBe(1);
+  });
+});
+
+describe("pending handshakes (final review L2)", () => {
+  const openRaw = (url: string) =>
+    new Promise<WebSocket | number>((resolve) => {
+      const ws = new WebSocket(url);
+      ws.once("open", () => resolve(ws));
+      ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      ws.once("error", () => resolve(0));
+    });
+
+  test("at most 8 per remote address; a finished handshake frees its slot", async () => {
+    const { server } = await setup();
+    const open: WebSocket[] = [];
+    for (let i = 0; i < 8; i++) open.push((await openRaw(server.directUrl!)) as WebSocket);
+    closers.push(() => {
+      for (const ws of open) ws.terminate();
+    });
+    expect(open.every((ws) => typeof ws === "object")).toBe(true);
+    expect(await openRaw(server.directUrl!)).toBe(503);
+    open.pop()!.close();
+    await waitFor(async () => {
+      const again = await openRaw(server.directUrl!);
+      if (typeof again === "object") open.push(again);
+      return typeof again === "object";
+    });
+  });
+
+  test("at most 64 in all", async () => {
+    const { server } = await setup({ pendingHandshakes: { total: 3, perAddress: 8 } });
+    const open: WebSocket[] = [];
+    for (let i = 0; i < 3; i++) open.push((await openRaw(server.directUrl!)) as WebSocket);
+    closers.push(() => {
+      for (const ws of open) ws.terminate();
+    });
+    expect(await openRaw(server.directUrl!)).toBe(503);
   });
 });
 

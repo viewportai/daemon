@@ -22,9 +22,9 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
   role fails with `daemon.forbidden`.
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
   `localApprovals: true`. `action_digest` binds an answer to what the human saw. See [Approvals](./approvals.mdx).
-- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value is listed in
-  `env.secrets` is dropped whatever its name; 0.32 does not add the relay token there for you, so list it
-  yourself. `env: { inherit: "minimal" }` keeps only a short allowlist. `LD_*` and `DYLD_*` in
+- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value is a known secret is dropped whatever its name:
+  `serve()` registers the local token and the relay token, `connectRelay()` registers its daemon and viewer
+  tokens, and `supervisor.addSecret()` adds your own. `env: { inherit: "minimal" }` keeps only a short allowlist. `LD_*` and `DYLD_*` in
   `session.start.env` are refused.
 - **Store.** Records and logs are written atomically with 0600. One writer per home; the lock is never stolen.
 
@@ -43,8 +43,8 @@ What that means today:
   viewer.
 - An agent can write anywhere your user can, including files that later run outside the daemon.
 
-`hello` reports this honestly as `child_isolation: "none"`, and viewers should warn on it. Do not pass
-`childIsolation: "home"` to `serve()` before the sandbox exists: the option only changes what `hello` reports.
+`hello` reports this honestly as `child_isolation: "none"`, and viewers should warn on it. `serve({ childIsolation: "home" })` fails with
+`daemon.runner_unavailable` until the sandbox exists, so the daemon never claims isolation it does not enforce.
 
 Until isolation ships, run agents you do not trust under a separate OS user, keep viewer keys off the daemon's
 machine, and keep `localApprovals` off.

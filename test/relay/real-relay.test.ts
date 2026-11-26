@@ -31,7 +31,7 @@ describe.skipIf(!enabled)("real relay (../relay/dist)", () => {
     const { url } = await relay.listen({ port: 0, host: "127.0.0.1" });
     const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [say("hi"), exit(0)])] });
     const server = await serve(supervisor, { socket: false, direct: false });
-    const link = await connectRelay(server, { url, token });
+    const link = await connectRelay(server, { url, token, sharedToken: true });
     try {
       const v = await viewer();
       const paired = await pair((await server.pair()).link, { identity: v.identity, store: v.store });
