@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -142,12 +143,29 @@ export function denyRoots(input: DenyRootInput): string[] {
   return out;
 }
 
-/** The OS temp directories: `os.tmpdir()` (macOS: the per-user `$TMPDIR`) and `/tmp` on POSIX. */
+/**
+ * The OS temp directories: `os.tmpdir()`, `$TMPDIR`, `/tmp` on POSIX, and on macOS the per-user temp dir that
+ * `confstr(_CS_DARWIN_USER_TEMP_DIR)` names (clang and other tools use it when `$TMPDIR` is unset or elsewhere).
+ */
 export function tempRoots(platform: NodeJS.Platform, env: Env): string[] {
   const roots = [os.tmpdir()];
   if (env.TMPDIR && path.isAbsolute(env.TMPDIR)) roots.push(env.TMPDIR);
   if (platform !== "win32") roots.push("/tmp");
+  if (platform === "darwin" && process.platform === "darwin") {
+    const user = darwinUserTemp();
+    if (user) roots.push(user);
+  }
   return roots;
+}
+
+let userTemp: string | null | undefined;
+function darwinUserTemp(): string | undefined {
+  if (userTemp === undefined) {
+    const r = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8", timeout: 2_000 });
+    const out = r.status === 0 ? r.stdout.trim() : "";
+    userTemp = out && path.isAbsolute(out) ? out : null;
+  }
+  return userTemp ?? undefined;
 }
 
 /** Resolve every path, drop duplicates, keep order. */
@@ -157,7 +175,7 @@ export function uniqueReal(paths: readonly string[], realpath?: (p: string) => s
 
 /**
  * Files and directories that run code later, outside the sandbox: login and shell startup files, launch agents and
- * user units, git config (hooks paths, fsmonitor), Claude Code's own config. Children never write them, whatever
+ * user units, git config (hooks paths, fsmonitor), Claude Code's own config, the user's own bin dirs on PATH. Children never write them, whatever
  * the cwd (review C2). Relative to each home; `{config}` as in {@link expandUnderHome}.
  */
 export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", readonly string[]>> = {
@@ -178,6 +196,8 @@ export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", r
     ".ssh",
     ".claude",
     ".claude.json",
+    ".local/bin", // on PATH: a binary planted here runs as you later (review H-B)
+    "bin",
   ],
   darwin: ["Library/LaunchAgents", "Library/Application Support/com.apple.backgroundtaskmanagementagent"],
   linux: [

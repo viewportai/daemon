@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { DaemonError } from "../errors.js";
 import {
+  EXEC_HOME_ROOTS,
+  EXEC_SYSTEM_ROOTS,
+  execRootsFromPath,
+  linuxSocketHides,
+  machServiceAllowlist,
+  TEMP_SOCKET_SCAN_DEPTH,
+  unixSocketAllowlist,
+} from "./allowlist.js";
+import {
   bwrapArgv,
   bwrapLauncher,
   type ExitLabel,
@@ -32,6 +41,18 @@ import {
   within,
 } from "./paths.js";
 
+export {
+  type AllowEntry,
+  EXEC_HOME_ROOTS,
+  EXEC_SYSTEM_ROOTS,
+  type ExecRoot,
+  execRootsFromPath,
+  MACH_SERVICE_ALLOW,
+  type MachEntry,
+  machServiceAllowlist,
+  UNIX_SOCKET_ALLOW,
+  unixSocketAllowlist,
+} from "./allowlist.js";
 export { sbplString } from "./macos.js";
 export {
   BROWSER_PROFILE_ROOTS,
@@ -54,6 +75,21 @@ export interface SandboxConfig {
   allowWrite?: readonly string[];
   /** Also deny `~/.ssh`, cloud CLI configs and other tool credentials ({@link CREDENTIAL_PATHS}). Default `false`. */
   denyCredentials?: boolean;
+  /**
+   * More unix sockets (or directories of them) children may connect to, beyond the built-in list in
+   * `src/sandbox/allowlist.ts` and `$SSH_AUTH_SOCK`. Every other socket is refused (review H-A).
+   */
+  allowUnixSockets?: readonly string[];
+  /**
+   * macOS: more Mach services children may look up (exact global names), beyond the built-in list in
+   * `src/sandbox/allowlist.ts`. Every other lookup is refused.
+   */
+  allowMachServices?: readonly string[];
+  /**
+   * macOS: more directories children may run executables from, beyond the built-in roots in
+   * `src/sandbox/allowlist.ts`, the daemon's PATH, the session cwd and temp.
+   */
+  allowExec?: readonly string[];
 }
 
 export interface SandboxOptions extends SandboxConfig {
@@ -157,9 +193,58 @@ const isDirectory = (p: string): boolean | undefined => {
 
 const unique = <T>(items: Iterable<T>): T[] => [...new Set(items)];
 
+/** Socket files at most `depth` levels under each root (no symlinks followed; at most 2000 entries looked at). */
+function socketsUnder(roots: readonly string[], depth: number): string[] {
+  const found: string[] = [];
+  let budget = 2_000;
+  const visit = (dir: string, level: number) => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (--budget < 0) return;
+      const entry = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(entry);
+      } catch {
+        continue;
+      }
+      if (st.isSocket()) found.push(entry);
+      else if (st.isDirectory() && level < depth) visit(entry, level + 1);
+    }
+  };
+  for (const root of roots) visit(root, 1);
+  return [...new Set(found)];
+}
+
 /** Drop paths that sit inside another path of the list (the outer rule already covers them). */
 function outermost(paths: readonly string[]): string[] {
   return paths.filter((p) => !paths.some((q) => q !== p && within(p, q)));
+}
+
+/**
+ * The daemon's own executables: the Node install that runs it (and the relay), and its package's `node_modules`,
+ * where the claude-code SDK keeps its CLI. Not the whole package: a dev checkout is also where agents work.
+ */
+function daemonExecRoots(node: string): string[] {
+  const roots: string[] = [];
+  try {
+    roots.push(path.dirname(path.dirname(fs.realpathSync(node))));
+  } catch {
+    // no node binary: nothing to add
+  }
+  let dir = path.dirname(new URL(import.meta.url).pathname);
+  for (let i = 0; i < 6 && dir !== path.dirname(dir); i++, dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, "package.json"))) {
+      roots.push(path.join(dir, "node_modules"));
+      break;
+    }
+  }
+  return roots.filter((r) => r !== "/" && r !== "/usr");
 }
 
 function probeSandboxExec(): ProbeResult {
@@ -246,14 +331,19 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
 
   const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
   const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical]);
-  /** Why `p` cannot be writable, or undefined when it can. */
-  const refusal = (p: string): string | undefined => {
+  // `~/.viewport` holds the daemons' homes and the runners' state dirs. A session's cwd or an allowWrite entry there
+  // could replace a runner's state dir with a symlink (review H-B); runner state itself lives there.
+  const viewportRoots = unique(homes.flatMap((h) => [path.join(h, ".viewport"), path.join(real(h), ".viewport")]));
+  const strictRoots = unique([...roots, ...viewportRoots]);
+  /** Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`. */
+  const refusal = (p: string, strict = true): string | undefined => {
+    const all = strict ? strictRoots : roots;
     for (const form of unique([path.resolve(p), real(p)])) {
       if (form === path.parse(form).root) return "it is the filesystem root";
       if (homesAll.includes(form)) return "it is your home directory";
-      const inside = roots.find((r) => within(form, r));
+      const inside = all.find((r) => within(form, r));
       if (inside) return `it is inside ${inside}, which children may not write`;
-      const contains = roots.find((r) => within(r, form));
+      const contains = all.find((r) => within(r, form));
       if (contains) return `it contains ${contains}, which children may not write`;
     }
     return undefined;
@@ -311,12 +401,38 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     ].filter((p): p is string => typeof p === "string" && p.length > 0),
   );
 
+  const socketAllow = unixSocketAllowlist(platform, env, options.allowUnixSockets).map((e) => ({
+    path: real(e.path),
+    directory: isDirectory(e.path) === true,
+  }));
+  const socketHides = linuxSocketHides(env);
+  // macOS exec roots that do not depend on the spawn (the cwd, temp and runner state are added per spawn).
+  const execBase = uniqueReal(
+    [
+      ...EXEC_SYSTEM_ROOTS.map((r) => r.path),
+      ...homesAll.flatMap((h) => EXEC_HOME_ROOTS.map((r) => path.join(h, r.path))),
+      ...execRootsFromPath(env.PATH, homesAll).map((r) => r.path),
+      ...daemonExecRoots(options.node ?? process.execPath),
+      ...(options.allowExec ?? []),
+    ],
+    realpath,
+  );
+
   const wrap = (spec: WrapSpec): Wrapped => {
     checkCwd(spec.cwd);
     const state = spec.state?.({ home: userHome, env, platform, daemonHome: options.daemonHome }) ?? {};
     const dirs = [spec.cwd, ...temp, ...extraWrite];
     const prefixes: string[] = [];
     for (const w of state.writable ?? []) {
+      // Runner state passes the same checks as allowWrite (review H-B): a state dir that resolves to $HOME, a
+      // protected tree or a parent of one is refused, whatever the runner meant.
+      const p = typeof w === "string" ? w : w.prefix;
+      const why = refusal(p, false);
+      if (why) {
+        throw new DaemonError("daemon.runner_unavailable", `The runner's state path ${p} is refused: ${why}.`, {
+          details: { path: p },
+        });
+      }
       if (typeof w === "string") dirs.push(w);
       else prefixes.push(w.prefix);
     }
@@ -331,6 +447,10 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         readOnly,
         protect: unique([...protectedReal, ...protectLexical]),
         ancestors,
+        unixSockets: socketAllow,
+        machServices: machServiceAllowlist(options.allowMachServices).map((e) => e.name),
+        // What the child writes itself (build outputs, `go run` binaries in temp) runs in this same sandbox.
+        exec: outermost(unique([...execBase, ...write, ...uniqueReal(prefixes, realpath)])),
       });
       return { command: SANDBOX_EXEC, args: sandboxExecArgv(profile, spec.command, spec.args), env: childEnv };
     }
@@ -384,6 +504,24 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         }),
       }));
     const exists = (p: string) => isDirectory(p) !== undefined;
+    // Unix sockets of servers outside the sandbox (review H-A): bwrap cannot filter connect(2), so their
+    // locations are hidden. Allowlisted sockets stay, and are bound back when they sit in a hidden directory.
+    const allowed = new Set(socketAllow.map((a) => a.path));
+    const isAllowed = (p: string) => allowed.has(p) || socketAllow.some((a) => a.directory && within(p, a.path));
+    const hides = socketHides;
+    const rebind: string[] = [];
+    const hidden = (p: string) => deny.some((d) => within(p, d.path));
+    for (const dir of uniqueReal(hides.dirs, realpath)) {
+      if (isDirectory(dir) !== true || hidden(dir) || write.some((w) => within(w, dir))) continue;
+      deny.push({ path: dir, directory: true });
+      rebind.push(...[...allowed].filter((a) => within(a, dir) && exists(a)));
+    }
+    for (const file of uniqueReal(hides.files, realpath)) {
+      if (exists(file) && !hidden(file) && !isAllowed(file)) deny.push({ path: file, directory: false });
+    }
+    for (const socket of socketsUnder(uniqueReal(temp, realpath), TEMP_SOCKET_SCAN_DEPTH)) {
+      if (!hidden(socket) && !isAllowed(socket)) deny.push({ path: socket, directory: false });
+    }
     const prefixFiles = uniqueReal(prefixes, realpath).filter(exists);
     const binds = outermost([...write, ...prefixFiles]).filter(exists);
     const realAncestors = unique([...denied, ...protectedReal].flatMap(ancestorsOf));
@@ -398,6 +536,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         pin,
         readOnly: unique([...readOnly.map(real), ...protectedReal.filter(writable)]).filter(exists),
         deny,
+        rebind,
       },
       real(spec.cwd),
       spec.command,

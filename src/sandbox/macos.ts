@@ -40,10 +40,25 @@ export interface SbplRules {
    * parent would move the root out from under its path rule (review C1); SBPL matches paths, not inodes.
    */
   ancestors?: readonly string[];
+  /**
+   * Unix-socket connects, deny-by-default: only these real paths (a directory allows the sockets inside it). Absent
+   * means the category stays allow-default. The deny roots still win.
+   */
+  unixSockets?: readonly { path: string; directory: boolean }[];
+  /** Mach service lookups, deny-by-default: only these exact global names. Absent means allow-default. */
+  machServices?: readonly string[];
+  /** Executables may run only from under these real directories (deny-by-default). Absent means allow-default. */
+  exec?: readonly string[];
 }
 
 const list = (paths: readonly string[], filter: string): string =>
   paths.map((p) => `(${filter} ${sbplString(p)})`).join("\n  ");
+
+/**
+ * Ways to have something started outside this sandbox on the child's behalf (review K1): LaunchServices
+ * (`open x.app` runs the app unsandboxed) and Apple Events to other apps (Finder, Terminal, System Events).
+ */
+export const LAUNCH_DENIES = ["(deny lsopen)", "(deny appleevent-send)"] as const;
 
 /**
  * The profile: everything allowed, then no writes, then writes to the allow roots and `/dev` (null, tty, pty), then
@@ -51,13 +66,29 @@ const list = (paths: readonly string[], filter: string): string =>
  * writes and unix-socket connects. SBPL applies the last matching rule, so a deny inside an allow stays denied.
  */
 export function sbplProfile(rules: SbplRules): string {
-  const lines = ["(version 1)", "(allow default)", "(deny file-write*)"];
+  const lines = ["(version 1)", "(allow default)", ...LAUNCH_DENIES, "(deny file-write*)"];
   const allow = [
     '(subpath "/dev")',
     ...rules.write.map((p) => `(subpath ${sbplString(p)})`),
     ...rules.writePrefix.map((p) => `(prefix ${sbplString(p)})`),
   ];
   lines.push(`(allow file-write*\n  ${allow.join("\n  ")})`);
+  if (rules.exec) {
+    lines.push("(deny process-exec*)");
+    if (rules.exec.length > 0) lines.push(`(allow process-exec*\n  ${list(rules.exec, "subpath")})`);
+  }
+  if (rules.machServices) {
+    lines.push("(deny mach-lookup)");
+    const names = rules.machServices.map((n) => `(global-name ${sbplString(n)})`);
+    if (names.length > 0) lines.push(`(allow mach-lookup\n  ${names.join("\n  ")})`);
+  }
+  if (rules.unixSockets) {
+    lines.push("(deny network-outbound (remote unix-socket))");
+    const allowed = rules.unixSockets.map(
+      (p) => `(remote unix-socket (${p.directory ? "subpath" : "path-literal"} ${sbplString(p.path)}))`,
+    );
+    if (allowed.length > 0) lines.push(`(allow network-outbound\n  ${allowed.join("\n  ")})`);
+  }
   const protect = rules.protect ?? [];
   const exact = [...rules.readOnly, ...(rules.ancestors ?? [])];
   if (protect.length + exact.length > 0) {

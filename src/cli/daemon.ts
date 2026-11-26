@@ -90,6 +90,24 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     value: "<path>",
     description: "Also let agents write this path, for example a package cache (repeatable)",
   },
+  "sandbox-allow-socket": {
+    type: "string",
+    multiple: true,
+    value: "<path>",
+    description: "Also let agents connect to this unix socket or socket dir (repeatable; others are refused)",
+  },
+  "sandbox-allow-exec": {
+    type: "string",
+    multiple: true,
+    value: "<dir>",
+    description: "macOS: also let agents run executables from this directory (repeatable)",
+  },
+  "sandbox-allow-mach": {
+    type: "string",
+    multiple: true,
+    value: "<name>",
+    description: "macOS: also let agents look up this Mach service, an exact name (repeatable)",
+  },
   "sandbox-deny-credentials": {
     type: "boolean",
     description: "Also hide ~/.ssh, cloud CLI configs and other tool credentials from agents",
@@ -113,7 +131,14 @@ export interface DaemonConfig {
   consoleUrl?: string;
   childIsolation?: "home" | "none";
   /** The child sandbox's extra rules (docs/security.mdx). Relay token files are added to `denyRead`. */
-  sandbox: { denyRead: string[]; allowWrite: string[]; denyCredentials: boolean };
+  sandbox: {
+    denyRead: string[];
+    allowWrite: string[];
+    allowUnixSockets: string[];
+    allowExec: string[];
+    allowMachServices: string[];
+    denyCredentials: boolean;
+  };
   logLevel: "debug" | "info" | "warn" | "error";
 }
 
@@ -170,6 +195,13 @@ export function daemonConfig(ctx: Context): DaemonConfig {
       allowWrite: ((ctx.flags["sandbox-allow-write"] as string[] | undefined) ?? []).map((p) =>
         path.resolve(ctx.io.cwd, p),
       ),
+      allowUnixSockets: ((ctx.flags["sandbox-allow-socket"] as string[] | undefined) ?? []).map((p) =>
+        path.resolve(ctx.io.cwd, p),
+      ),
+      allowExec: ((ctx.flags["sandbox-allow-exec"] as string[] | undefined) ?? []).map((p) =>
+        path.resolve(ctx.io.cwd, p),
+      ),
+      allowMachServices: (ctx.flags["sandbox-allow-mach"] as string[] | undefined) ?? [],
       denyCredentials: bool(ctx, "sandbox-deny-credentials"),
     },
     logLevel: level as DaemonConfig["logLevel"],

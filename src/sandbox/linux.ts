@@ -25,6 +25,8 @@ export interface BwrapRules {
   readOnly: readonly string[];
   /** Real paths that exist: directories get an empty tmpfs on top, files are replaced by `/dev/null`. */
   deny: readonly { path: string; directory: boolean }[];
+  /** Allowlisted sockets inside a hidden directory, bound back after the deny mounts. */
+  rebind?: readonly string[];
 }
 
 /** Signals the launcher ignores so bwrap's monitor survives them; the relay's child gets them by default again. */
@@ -209,9 +211,9 @@ export function inferSignal(
 }
 
 /**
- * `bwrap` arguments: the whole filesystem read-only, a fresh `/dev` and `/proc`, a new PID namespace (the daemon is
- * not in the child's `/proc`), shadowed parents, the allow roots bound writable, pinned ancestors, read-only files,
- * then the deny roots hidden. Later mounts win, so a deny root inside an allow root stays hidden.
+ * `bwrap` arguments: the whole filesystem read-only, a fresh `/dev` and `/proc`, new PID and IPC namespaces (the
+ * daemon is not in the child's `/proc`), shadowed parents, the allow roots bound writable, pinned ancestors, read-only files,
+ * then the deny roots hidden, then allowlisted sockets bound back. Later mounts win, so a deny root inside an allow root stays hidden.
  */
 export function bwrapArgv(
   rules: BwrapRules,
@@ -220,7 +222,18 @@ export function bwrapArgv(
   args: readonly string[],
   options: { relay?: { node: string; statusFile: string } } = {},
 ): string[] {
-  const argv = ["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"];
+  const argv = [
+    "--die-with-parent",
+    "--unshare-pid",
+    "--unshare-ipc", // no SysV IPC or POSIX message queues shared with processes outside
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+  ];
   for (const s of rules.shadow ?? []) {
     argv.push("--tmpfs", s.path);
     for (const e of s.entries) {
@@ -236,6 +249,7 @@ export function bwrapArgv(
     if (d.directory) argv.push("--tmpfs", d.path, "--remount-ro", d.path);
     else argv.push("--ro-bind", "/dev/null", d.path);
   }
+  for (const p of rules.rebind ?? []) argv.push("--bind", p, p);
   argv.push("--chdir", cwd, "--");
   if (options.relay) argv.push(options.relay.node, "-e", RELAY_SOURCE, options.relay.statusFile);
   argv.push(command, ...args);
@@ -330,6 +344,7 @@ export function probeBwrap(options: LinuxProbeOptions = {}): ProbeResult & { bwr
   const r = run(bwrap, [
     "--die-with-parent",
     "--unshare-pid",
+    "--unshare-ipc",
     "--ro-bind",
     "/",
     "/",

@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -288,9 +289,10 @@ describe("sandboxFor", () => {
     expect(command).toBe("/bin/sh");
     expect(args.slice(0, 3)).toEqual(["-c", `trap '' INT TERM HUP QUIT; exec "$0" "$@"`, "/opt/bwrap"]);
     const argv = args.slice(3);
-    expect(argv.slice(0, 9)).toEqual([
+    expect(argv.slice(0, 10)).toEqual([
       "--die-with-parent",
       "--unshare-pid",
+      "--unshare-ipc",
       "--ro-bind",
       "/",
       "/",
@@ -361,12 +363,71 @@ describe("sandboxFor", () => {
     expect(joined).toContain(`--tmpfs ${realConsole} --remount-ro ${realConsole}`);
   });
 
+  test("H-A: Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist", async () => {
+    const dir = tmp(process.cwd());
+    const home = tmp(process.cwd());
+    const cwd = path.join(dir, "proj");
+    const runtime = path.join(dir, "run-user");
+    for (const d of [cwd, runtime]) fs.mkdirSync(d, { recursive: true });
+    const sockets: net.Server[] = [];
+    const listen = async (p: string) => {
+      const server = net.createServer().listen(p);
+      sockets.push(server);
+      await new Promise((resolve) => server.once("listening", resolve));
+    };
+    const tmpSockDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpd-hs-"));
+    created.push(tmpSockDir);
+    const agent = path.join(runtime, "agent.sock");
+    const server = path.join(tmpSockDir, "s");
+    await listen(agent);
+    await listen(server);
+    try {
+      const env = { HOME: home, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: agent };
+      const linux = sandboxFor({
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+        homes: [home],
+        env,
+        install: [],
+      });
+      const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args;
+      const at = (flag: string, p: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === p);
+      const real = (p: string) => fs.realpathSync(p);
+      expect(at("--tmpfs", real(runtime))).toBeGreaterThan(0);
+      expect(at("--bind", real(agent))).toBeGreaterThan(at("--tmpfs", real(runtime))); // the ssh agent is bound back
+      expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${real(server)}`);
+      const mac = sandboxFor({
+        platform: "darwin",
+        probe: ok,
+        homes: [home],
+        env,
+        install: [],
+        allowUnixSockets: [server],
+      });
+      const profile = mac.wrap({ command: "c", args: [], env: {}, cwd }).args[1]!;
+      expect(profile).toContain("(deny network-outbound (remote unix-socket))");
+      expect(profile).toContain('(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))');
+      expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(agent))}))`);
+      expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(server))}))`);
+      expect(profile).toContain("(deny lsopen)");
+    } finally {
+      for (const s of sockets) await new Promise((resolve) => s.close(resolve));
+    }
+  });
+
   test("bwrapArgv order is fixed", () => {
     expect(
-      bwrapArgv({ write: ["/w"], readOnly: ["/w/r"], deny: [{ path: "/d", directory: true }] }, "/w", "c", ["a"]),
+      bwrapArgv(
+        { write: ["/w"], readOnly: ["/w/r"], deny: [{ path: "/d", directory: true }], rebind: ["/d/agent.sock"] },
+        "/w",
+        "c",
+        ["a"],
+      ),
     ).toEqual([
       "--die-with-parent",
       "--unshare-pid",
+      "--unshare-ipc",
       "--ro-bind",
       "/",
       "/",
@@ -384,6 +445,9 @@ describe("sandboxFor", () => {
       "/d",
       "--remount-ro",
       "/d",
+      "--bind",
+      "/d/agent.sock",
+      "/d/agent.sock",
       "--chdir",
       "/w",
       "--",

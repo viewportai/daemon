@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
+import { DaemonError } from "../../errors.js";
 import { type RunnerStateFn, realpathLoose } from "../../sandbox/index.js";
 import type { RunnerIO } from "../types.js";
 import { readClaudeToken } from "./auth.js";
@@ -34,15 +35,12 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome }) => {
       ? env.CLAUDE_CONFIG_DIR
       : path.join(home, ".claude");
   const config = claudeConfigDir(home, daemonHome);
-  fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+  privateTree(path.join(home, ".viewport"), config);
   const readOnly = SEEDED_CLAUDE_FILES.map((name) => {
     const dest = path.join(config, name);
-    fs.rmSync(dest, { force: true });
+    fs.rmSync(dest, { force: true }); // a symlink planted here is removed, never followed
     const from = path.join(source, name);
-    if (fs.existsSync(from) && fs.statSync(from).isFile()) {
-      fs.copyFileSync(from, dest);
-      fs.chmodSync(dest, 0o444);
-    }
+    if (fs.existsSync(from) && fs.statSync(from).isFile()) writeFresh(dest, fs.readFileSync(from));
     return dest;
   });
   // The stored token reaches this child only: it is a daemon secret, scrubbed from every other environment.
@@ -53,6 +51,52 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome }) => {
     env: { CLAUDE_CONFIG_DIR: config, ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) },
   };
 };
+
+const refuse = (dir: string, why: string): never => {
+  throw new DaemonError(
+    "daemon.runner_unavailable",
+    `Claude Code's config dir ${dir} is refused: ${why}. Remove it and start again.`,
+    { details: { path: dir } },
+  );
+};
+
+/**
+ * Create `leaf` and every directory from `top` down to it, and check each one (review H-B): a real directory, not a
+ * symlink, owned by this user; `leaf` itself is 0700. A child that could write one of them may have replaced it
+ * with a symlink to `$HOME`, which would make the whole target writable.
+ */
+function privateTree(top: string, leaf: string): void {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const chain = [leaf];
+  for (let dir = path.dirname(leaf); dir.length >= top.length && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    chain.unshift(dir);
+    if (dir === top) break;
+  }
+  for (const dir of chain) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink()) refuse(dir, "it is a symlink");
+    if (!st.isDirectory()) refuse(dir, "it is not a directory");
+    if (uid !== undefined && st.uid !== uid) refuse(dir, "another user owns it");
+    if (dir === leaf && (st.mode & 0o777) !== 0o700)
+      refuse(dir, `its mode is ${(st.mode & 0o777).toString(8)}, not 0700`);
+  }
+}
+
+/** Create `file` read-only with `data`: never through a symlink, never over an existing entry. */
+function writeFresh(file: string, data: Buffer): void {
+  const { O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW } = fs.constants;
+  const fd = fs.openSync(file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o444);
+  try {
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /**
  * The SDK's `spawnClaudeCodeProcess`: the same spawn the SDK does, through the sandbox, in a new session (no

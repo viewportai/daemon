@@ -11,7 +11,7 @@ const ctxFor = (argv: string[]): Context => {
 };
 
 describe("daemon sandbox config (CLI)", () => {
-  test("deny-read, allow-write and deny-credentials flags reach the config; relay token files are denied too", () => {
+  test("deny-read, allow-write, allow-socket and deny-credentials flags reach the config; relay token files are denied too", () => {
     const config = daemonConfig(
       ctxFor([
         "--sandbox-deny-read",
@@ -20,6 +20,8 @@ describe("daemon sandbox config (CLI)", () => {
         "/abs/b",
         "--sandbox-allow-write",
         "cache",
+        "--sandbox-allow-socket",
+        "/run/me/ide.sock",
         "--sandbox-deny-credentials",
         "--relay",
         "wss://relay.example",
@@ -32,11 +34,21 @@ describe("daemon sandbox config (CLI)", () => {
     expect(config.sandbox).toEqual({
       denyRead: [path.resolve("/work", "secrets/a"), "/abs/b", path.resolve("/work", "tok"), "/etc/vtok"],
       allowWrite: [path.resolve("/work", "cache")],
+      allowUnixSockets: ["/run/me/ide.sock"],
+      allowExec: [],
+      allowMachServices: [],
       denyCredentials: true,
     });
   });
 
   test("defaults: nothing extra, credentials readable", () => {
-    expect(daemonConfig(ctxFor([])).sandbox).toEqual({ denyRead: [], allowWrite: [], denyCredentials: false });
+    expect(daemonConfig(ctxFor([])).sandbox).toEqual({
+      denyRead: [],
+      allowWrite: [],
+      allowUnixSockets: [],
+      allowExec: [],
+      allowMachServices: [],
+      denyCredentials: false,
+    });
   });
 });

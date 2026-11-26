@@ -155,8 +155,10 @@ because none can run at all.
 read the token and viewer keys.
 
 To widen the policy instead of dropping it, use `sandbox.allowWrite` (for example a package cache such as `~/.npm`,
-`~/Library/Caches` or `~/.cargo`) and `sandbox.denyRead`. From the CLI these are `--sandbox-allow-write <path>`,
-`--sandbox-deny-read <path>` (both repeatable) and `--sandbox-deny-credentials` on `serve` and `up`. Files given
+`~/Library/Caches` or `~/.cargo`), `sandbox.allowUnixSockets` (a unix socket or socket directory agents may
+connect to) and `sandbox.denyRead`. From the CLI these are `--sandbox-allow-write <path>`,
+`--sandbox-allow-socket <path>`, `--sandbox-deny-read <path>` (all repeatable) and `--sandbox-deny-credentials` on
+`serve` and `up`. Files given
 with `--relay-token-file` and `--relay-viewer-token-file` are denied automatically, wherever they live. None of
 these can remove a built-in deny root, and an allow root that would contain one is refused.
 

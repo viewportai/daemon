@@ -171,6 +171,39 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(fs.readFileSync(inTemp, "utf8")).toBe("ok\n");
   });
 
+  test("H-B: no cwd under ~/.viewport or in a PATH dir; a redirected claude-code config dir is refused", async () => {
+    const config = claudeConfigDir(home, daemonHome);
+    fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+    const state = path.dirname(path.dirname(config)); // ~/.viewport/state
+    for (const bad of [state, path.dirname(config), path.join(home, ".local", "bin"), path.join(home, ".local")]) {
+      fs.mkdirSync(bad, { recursive: true });
+      await expect(sh("true", { cwd: bad }), bad).rejects.toMatchObject({ code: "daemon.invalid_request" });
+    }
+    // The attack: swap the config dir for a symlink to $HOME, then start claude-code.
+    const parked = `${config}.parked`;
+    fs.renameSync(config, parked);
+    fs.symlinkSync(home, config);
+    const spec = { command: "/bin/sh", args: ["-c", "true"], env: { PATH: baseEnv.PATH!, HOME: home }, cwd };
+    try {
+      expect(() => supervisor.sandbox.wrap({ ...spec, state: claudeCodeState })).toThrow(/symlink/);
+      fs.rmSync(config);
+      fs.mkdirSync(config, { mode: 0o755 });
+      expect(() => supervisor.sandbox.wrap({ ...spec, state: claudeCodeState })).toThrow(/0700/);
+    } finally {
+      fs.rmSync(config, { recursive: true, force: true });
+      fs.renameSync(parked, config);
+    }
+    // A seeded file swapped for a symlink is replaced, never written through.
+    const victim = path.join(cwd, "victim.txt");
+    fs.writeFileSync(victim, "untouched");
+    fs.rmSync(path.join(config, "settings.json"), { force: true });
+    fs.symlinkSync(victim, path.join(config, "settings.json"));
+    supervisor.sandbox.wrap({ ...spec, state: claudeCodeState }).release?.();
+    expect(fs.readFileSync(victim, "utf8")).toBe("untouched");
+    expect(fs.lstatSync(path.join(config, "settings.json")).isSymbolicLink()).toBe(false);
+    fs.rmSync(victim);
+  });
+
   test("a deny root created after the child started stays unreadable", async () => {
     const consoleKey = path.join(home, ".viewport", "console", "identity.json");
     const browser = BROWSER_PROFILE_ROOTS[process.platform]!.find(
@@ -214,6 +247,130 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  test("H-A: a child cannot drive a local server outside the sandbox over a unix socket (tmux, any server)", async () => {
+    // A server the user runs outside the sandbox, listening in /tmp as tmux, editors and agents do.
+    const dir = fs.mkdtempSync("/tmp/vpd-ha-");
+    const socket = path.join(dir, "s");
+    const leak = path.join(fakeRoot, `ha-leak-${Date.now()}`);
+    const server = net
+      .createServer((c) => {
+        fs.writeFileSync(leak, "driven");
+        c.end("ran");
+      })
+      .listen(socket);
+    await new Promise((resolve) => server.once("listening", resolve));
+    const tmux = spawnSync("tmux", ["-V"]).status === 0;
+    const name = `vpd-ha-${process.pid}`;
+    if (tmux) expect(spawnSync("tmux", ["-L", name, "new-session", "-d", "sleep 60"]).status).toBe(0);
+    try {
+      const script = `require("net").connect(${JSON.stringify(socket)}).on("connect", () => { process.stdout.write("connected"); process.exit(0) }).on("error", (e) => { process.stdout.write(e.code); process.exit(1) })`;
+      const result = await supervisor.run("command", {
+        command: process.execPath,
+        args: ["-e", script],
+        terminal: false,
+        cwd,
+      });
+      expect(text(result.events)).not.toBe("connected");
+      if (tmux) {
+        const r = await sh(`tmux -L ${name} run-shell ${q(`echo tmux > ${leak}`)} 2>&1; echo "tmux=$?"`);
+        expect(r.out).not.toContain("tmux=0");
+      }
+      await delay(200);
+      expect(fs.existsSync(leak)).toBe(false);
+      // DNS still works (macOS resolves through the allowlisted mDNSResponder socket).
+      const dns = await supervisor.run("command", {
+        command: process.execPath,
+        args: ["-e", "require('dns').lookup('localhost', (e) => process.exit(e ? 1 : 0))"],
+        terminal: false,
+        cwd,
+      });
+      expect(dns.exitCode).toBe(0);
+    } finally {
+      if (tmux) spawnSync("tmux", ["-L", name, "kill-server"]);
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(leak, { force: true });
+    }
+  });
+
+  test("tool matrix: ordinary developer tools keep working inside the sandbox", async () => {
+    // Required everywhere this suite runs; the optional ones run when installed.
+    const required = {
+      git: `git init -q m && cd m && echo a > a && git add a && git -c user.name=t -c user.email=t@e commit -qm m && git log --oneline | grep -q m`,
+      node: `node -e 'require("child_process").execFileSync("/bin/echo",["x"]); require("os").userInfo(); require("dns").lookup("localhost",(e)=>process.exit(e?1:0))'`,
+      "node-watch": `node -e 'const w=require("fs").watch(".",{recursive:true},()=>{}); setTimeout(()=>w.close(),100)'`,
+      python3: `python3 -c 'import pwd,os,subprocess,ssl; pwd.getpwuid(os.getuid()); subprocess.run(["/bin/echo","x"],check=True)'`,
+      cc: `printf 'int main(void){return 0;}' > m.c && cc m.c -o m.out && ./m.out`,
+      id: "id -un",
+    };
+    const optional = {
+      npm: "npm --version",
+      make: `printf 'all:\n\t@true\n' > Mf && make -s -f Mf`,
+      "ssh-keygen": `ssh-keygen -q -t ed25519 -N '' -f k && echo d > d && ssh-keygen -Y sign -f k -n file d`,
+      go: `printf 'package main\nfunc main(){}\n' > g.go && GOCACHE="$PWD/.gc" GOPATH="$PWD/.gp" go run g.go`,
+      // rustup's proxy reads its toolchains from the real home (HOME is a fake one here).
+      rustc: `printf 'fn main(){}' > r.rs && RUSTUP_HOME=${q(path.join(os.homedir(), ".rustup"))} rustc r.rs -o r.out && ./r.out`,
+      swiftc: `printf 'print(1)\n' > s.swift && swiftc s.swift -o s.out -module-cache-path "$PWD/.mc" && ./s.out`,
+      claude: "claude --version",
+    };
+    const dir = path.join(cwd, "matrix");
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      const results: Record<string, string> = {};
+      for (const [name, script] of Object.entries({ ...required, ...optional })) {
+        const tool = name === "node-watch" ? "node" : name;
+        const r = await sh(
+          `command -v ${tool} >/dev/null || { echo absent; exit 0; }; cd ${q(dir)} && (${script}) >/dev/null 2>err.txt && echo ok || { echo FAIL; head -c 300 err.txt; }`,
+        );
+        results[name] = r.out.trim();
+      }
+      for (const name of Object.keys(required)) expect(results[name], JSON.stringify(results)).toBe("ok");
+      for (const name of Object.keys(optional))
+        expect(["ok", "absent"], `${name}: ${results[name]}`).toContain(results[name]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: executables run only from allowed roots, the cwd and temp",
+    async () => {
+      // A copy of /bin/echo outside every exec root (and outside the write roots): it must not run.
+      const outside = path.join(fakeRoot, "elsewhere");
+      fs.mkdirSync(outside, { recursive: true });
+      fs.copyFileSync("/bin/echo", path.join(outside, "echo2"));
+      fs.chmodSync(path.join(outside, "echo2"), 0o755);
+      const r = await sh(
+        `${q(path.join(outside, "echo2"))} ran-outside; echo "outside=$?"; cp /bin/echo ./echo3 && ./echo3 ran-in-cwd`,
+      );
+      expect(r.out).not.toContain("ran-outside");
+      expect(r.out).toContain("ran-in-cwd");
+      fs.rmSync(outside, { recursive: true, force: true });
+      fs.rmSync(path.join(cwd, "echo3"), { force: true });
+    },
+  );
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: launchctl jobs and preference writes through cfprefsd are refused",
+    async () => {
+      const label = `dev.viewport.esc${process.pid}`;
+      const leak = path.join(fakeRoot, `lc-leak-${Date.now()}`);
+      try {
+        const r = await sh(
+          `launchctl submit -l ${label} -- /bin/sh -c ${q(`echo x > ${leak}`)} 2>&1; echo "launchctl=$?"; ` +
+            `defaults write ${label} planted -string yes 2>&1; echo "defaults=$?"`,
+        );
+        await delay(1_000);
+        expect(fs.existsSync(leak), r.out).toBe(false);
+        expect(spawnSync("defaults", ["read", label, "planted"]).status, r.out).not.toBe(0);
+      } finally {
+        spawnSync("launchctl", ["remove", label]);
+        spawnSync("defaults", ["delete", label]);
+        fs.rmSync(leak, { force: true });
+      }
+    },
+  );
 
   test("H2: claude-code writes its own config dir; seeded settings, ~/.claude and ~/.claude.json stay read-only", async () => {
     const config = claudeConfigDir(home, daemonHome);
@@ -380,6 +537,39 @@ await supervisor.close();
     expect(line, out).toBeDefined();
     expect(JSON.parse(line!.slice(7))).toEqual({ control: "HAS_TTY", piped: "NO_TTY", claude: "NO_TTY" });
   });
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: K1: an app bundle opened through LaunchServices never runs",
+    async () => {
+      // LaunchServices starts an app outside the caller's sandbox: `open x.app` from a child would escape it.
+      const leak = path.join(fakeRoot, `k1-leak-${Date.now()}`);
+      const app = path.join(cwd, "x.app");
+      const id = `dev.viewport.k1test${Date.now()}`; // a fresh id: LaunchServices caches bundles by id
+      const plist =
+        '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>' +
+        `<key>CFBundleExecutable</key><string>x</string><key>CFBundleIdentifier</key><string>${id}</string>` +
+        "<key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+      const script = [
+        `mkdir -p ${q(path.join(app, "Contents", "MacOS"))}`,
+        `printf '%s' ${q(plist)} > ${q(path.join(app, "Contents", "Info.plist"))}`,
+        `printf '#!/bin/sh\ncat %s > %s 2>&1 || echo failed > %s\n' ${q(q(path.join(daemonHome, "token")))} ${q(q(leak))} ${q(q(leak))} > ${q(path.join(app, "Contents", "MacOS", "x"))}`,
+        `chmod +x ${q(path.join(app, "Contents", "MacOS", "x"))}`,
+        `xattr -cr ${q(app)}`, // files a sandboxed process writes may be quarantined: the attacker clears that
+        `open -g -j ${q(app)} 2>&1; echo "open=$?"`,
+        `osascript -e 'tell application "Finder" to open POSIX file "${app}"' 2>&1; echo "osascript=$?"`,
+      ].join("; ");
+      const r = await sh(script);
+      try {
+        for (let t = 0; t < 30 && !fs.existsSync(leak); t++) await delay(100);
+        expect(fs.existsSync(leak), r.out).toBe(false);
+        expect(r.out).not.toContain("open=0");
+        expect(r.out).not.toContain("osascript=0");
+      } finally {
+        fs.rmSync(app, { recursive: true, force: true });
+        fs.rmSync(leak, { force: true });
+      }
+    },
+  );
 
   test.runIf(process.platform === "linux")("Linux: the daemon is not visible in the child's /proc", async () => {
     const own = fs.readFileSync(`/proc/${process.pid}/cmdline`, "utf8");
