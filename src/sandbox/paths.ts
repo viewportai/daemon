@@ -1,0 +1,156 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** A path children may write: a directory tree, or every path starting with `prefix` (files written atomically). */
+export type WritablePath = string | { prefix: string };
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/**
+ * Browser profile roots, per OS, relative to a home directory (wire 7). A browser viewer keeps its peer key in the
+ * browser's on-disk store, so a child that can read these could answer approvals as that viewer. This is the one
+ * list; add more with `sandbox.denyRead`.
+ */
+export const BROWSER_PROFILE_ROOTS: Readonly<Partial<Record<NodeJS.Platform, readonly string[]>>> = {
+  darwin: [
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google/Chrome Beta",
+    "Library/Application Support/Google/Chrome Canary",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox",
+    "Library/Safari",
+    "Library/Containers/com.apple.Safari",
+    "Library/WebKit/com.apple.Safari",
+  ],
+  linux: [
+    "{config}/google-chrome",
+    "{config}/google-chrome-beta",
+    "{config}/google-chrome-unstable",
+    "{config}/chromium",
+    "{config}/microsoft-edge",
+    "{config}/microsoft-edge-beta",
+    "{config}/BraveSoftware",
+    ".mozilla",
+    "snap/chromium",
+    "snap/firefox",
+    "snap/brave",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/com.microsoft.Edge",
+    ".var/app/com.brave.Browser",
+    ".var/app/org.mozilla.firefox",
+  ],
+};
+
+/**
+ * Credential stores of common developer tools. Readable by default (agents push over ssh and call cloud CLIs);
+ * `sandbox.denyCredentials: true` adds them to the deny list. See docs/security.mdx.
+ */
+export const CREDENTIAL_PATHS: readonly string[] = [
+  ".ssh",
+  ".aws",
+  "{config}/gcloud",
+  ".azure",
+  ".kube",
+  ".docker",
+  "{config}/gh",
+  ".npmrc",
+  ".netrc",
+  ".git-credentials",
+  ".pypirc",
+  "{config}/hub",
+  ".local/share/keyrings",
+  ".gnupg",
+];
+
+/** Resolve a path relative to `home`; a leading `{config}/` is `$XDG_CONFIG_HOME` when set, else `<home>/.config`. */
+export function expandUnderHome(relative: string, home: string, env: Env): string {
+  if (relative.startsWith("{config}/")) {
+    const config = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : ".config";
+    return path.resolve(home, config, relative.slice("{config}/".length));
+  }
+  return path.resolve(home, relative);
+}
+
+/**
+ * `fs.realpathSync` for paths that may not exist yet: the nearest existing ancestor is resolved and the rest is
+ * appended. The sandbox backends match on real paths (`/tmp` is `/private/tmp` on macOS), so every rule uses this.
+ */
+export function realpathLoose(p: string, realpath: (p: string) => string = fs.realpathSync.native): string {
+  const absolute = path.resolve(p);
+  const rest: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return path.join(realpath(current), ...rest.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      rest.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** The user's home directories: `$HOME` and the account's home (they differ when HOME is overridden). */
+export function homesOf(env: Env): string[] {
+  const homes = new Set<string>();
+  if (env.HOME && path.isAbsolute(env.HOME)) homes.add(env.HOME);
+  try {
+    homes.add(os.userInfo().homedir);
+  } catch {
+    // no passwd entry (containers): HOME alone
+  }
+  if (homes.size === 0) homes.add(os.homedir());
+  return [...homes];
+}
+
+export interface DenyRootInput {
+  platform: NodeJS.Platform;
+  homes: readonly string[];
+  env: Env;
+  /** The supervisor's home, if any. */
+  daemonHome?: string | undefined;
+  denyRead?: readonly string[] | undefined;
+  denyCredentials?: boolean | undefined;
+}
+
+/**
+ * What children may neither read nor write (wire 7): every daemon home (the configured one, `$VIEWPORT_HOME`, the
+ * default `~/.viewport/daemon`), Console's home, `~/.viewport/viewer`, the browser profile roots of this OS, and
+ * the configured extras. Literal paths, not yet resolved.
+ */
+export function denyRoots(input: DenyRootInput): string[] {
+  const { env, homes } = input;
+  const out: string[] = [];
+  if (input.daemonHome) out.push(path.resolve(input.daemonHome));
+  if (env.VIEWPORT_HOME) out.push(path.resolve(env.VIEWPORT_HOME));
+  if (env.VIEWPORT_CONSOLE_HOME) out.push(path.resolve(env.VIEWPORT_CONSOLE_HOME));
+  for (const home of homes) {
+    out.push(
+      path.join(home, ".viewport", "daemon"),
+      path.join(home, ".viewport", "console"),
+      path.join(home, ".viewport", "viewer"),
+    );
+    for (const root of BROWSER_PROFILE_ROOTS[input.platform] ?? []) out.push(expandUnderHome(root, home, env));
+    if (input.denyCredentials) for (const root of CREDENTIAL_PATHS) out.push(expandUnderHome(root, home, env));
+  }
+  for (const extra of input.denyRead ?? []) out.push(path.resolve(extra));
+  return out;
+}
+
+/** The OS temp directories: `os.tmpdir()` (macOS: the per-user `$TMPDIR`) and `/tmp` on POSIX. */
+export function tempRoots(platform: NodeJS.Platform, env: Env): string[] {
+  const roots = [os.tmpdir()];
+  if (env.TMPDIR && path.isAbsolute(env.TMPDIR)) roots.push(env.TMPDIR);
+  if (platform !== "win32") roots.push("/tmp");
+  return roots;
+}
+
+/** Resolve every path, drop duplicates, keep order. */
+export function uniqueReal(paths: readonly string[], realpath?: (p: string) => string): string[] {
+  return [...new Set(paths.map((p) => realpathLoose(p, realpath)))];
+}

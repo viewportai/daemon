@@ -26,6 +26,7 @@ import type {
   RunnerOptions,
   RunnerProcess,
 } from "./runners/types.js";
+import { type Sandbox, type SandboxConfig, type SandboxOptions, sandboxFor } from "./sandbox/index.js";
 import { Session, type SessionControl, type SessionResult, sessionEnded } from "./session.js";
 import { SessionCore } from "./session-core.js";
 import { attachStdio } from "./stdio.js";
@@ -56,6 +57,11 @@ export interface SupervisorOptions {
   logger?: Logger;
   /** Use this identity instead of loading or creating one. */
   identity?: Identity | Promise<Identity>;
+  /**
+   * The child sandbox (wire 7, W9). Default `childIsolation: "home"`: every child runs under `sandbox-exec` (macOS)
+   * or `bwrap` (Linux), and without one every runner is unavailable. `{ childIsolation: "none" }` opts out.
+   */
+  sandbox?: Omit<SandboxOptions, "daemonHome" | "env">;
 }
 
 export type StartOptions<R extends keyof RunnerOptions> = RunnerOptions[R] & CommonStartOptions;
@@ -97,6 +103,13 @@ export interface Supervisor {
    * whatever its name. `serve()` adds the local token and `connectRelay()` the relay tokens.
    */
   addSecret(value: string): void;
+  /** The child sandbox every runner spawns through (wire 7). */
+  readonly sandbox: Sandbox;
+  /**
+   * Change the sandbox settings (merged over the current ones), for example `serve({ childIsolation })`. Only
+   * before the first session starts: `daemon.invalid_request` after.
+   */
+  configureSandbox(config: SandboxConfig): void;
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
 }
@@ -157,8 +170,16 @@ class SupervisorImpl implements Supervisor, SessionControl {
   #reserved = 0;
   #closed = false;
   readonly #secrets = new Set<string>();
+  #sandboxOptions: SandboxOptions;
+  #sandbox: Sandbox | undefined;
+  #started = false;
 
   constructor(readonly options: SupervisorOptions) {
+    this.#sandboxOptions = {
+      ...options.sandbox,
+      daemonHome: options.home,
+      env: options.baseEnv ?? process.env,
+    };
     this.#clock = options.clock ?? systemClock;
     this.#ids = options.ids ?? ulidIds(this.#clock);
     this.#logger = options.logger ?? silentLogger;
@@ -191,6 +212,20 @@ class SupervisorImpl implements Supervisor, SessionControl {
 
   get home(): string | undefined {
     return this.options.home;
+  }
+
+  /** Built on first use: probing the backend spawns it once. */
+  get sandbox(): Sandbox {
+    this.#sandbox ??= sandboxFor(this.#sandboxOptions);
+    return this.#sandbox;
+  }
+
+  configureSandbox(config: SandboxConfig): void {
+    if (this.#started) {
+      throw new DaemonError("daemon.invalid_request", "The sandbox cannot change after a session has started.");
+    }
+    this.#sandboxOptions = { ...this.#sandboxOptions, ...config };
+    this.#sandbox = undefined;
   }
 
   identity(): Promise<Identity> {
@@ -239,7 +274,15 @@ class SupervisorImpl implements Supervisor, SessionControl {
 
   async runners(): Promise<RunnerInfo[]> {
     await this.#ready;
-    return this.#registry.probeAll();
+    const infos = await this.#registry.probeAll();
+    const sandbox = this.sandbox;
+    if (sandbox.available) return infos;
+    // Fail closed (wire 7): no runner is available without the sandbox, and the reason names the fix.
+    return infos.map((info) => ({
+      ...info,
+      available: false,
+      reason: `Child isolation is unavailable: ${sandbox.reason}`,
+    }));
   }
 
   async list(filter: ListFilter = {}): Promise<SessionInfo[]> {
@@ -297,6 +340,13 @@ class SupervisorImpl implements Supervisor, SessionControl {
     await this.#ready;
     if (this.#closed) throw new DaemonError("daemon.shutting_down", "The supervisor is closed.");
     const runner = this.#registry.get(runnerName);
+    const sandbox = this.sandbox;
+    if (!sandbox.available) {
+      throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${sandbox.reason}`, {
+        details: { runner: runner.name, child_isolation: sandbox.mode },
+      });
+    }
+    this.#started = true;
     const common = options as CommonStartOptions;
     const runnerOptions = Object.fromEntries(Object.entries(options).filter(([k]) => !COMMON_KEYS.has(k)));
     const parsed = runner.parseOptions ? runner.parseOptions(runnerOptions) : runnerOptions;
@@ -396,6 +446,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         { ...this.options.env, secrets: [...(this.options.env?.secrets ?? []), ...this.#secrets] },
         common.env,
       ),
+      sandbox: this.sandbox,
       clock: this.#clock,
       logger: this.#logger,
       messageId: () => this.#ids.next("msg"),

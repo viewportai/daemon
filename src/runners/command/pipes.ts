@@ -3,6 +3,7 @@ import { DaemonError } from "../../errors.js";
 import type { RunnerExit, RunnerIO, RunnerProcess } from "../types.js";
 import { OutputChunker } from "./output.js";
 import { signalProcessGroup, terminateGroup } from "./process-group.js";
+import { resolveCommand } from "./resolve.js";
 
 export interface PipeSpec {
   command: string;
@@ -13,9 +14,13 @@ export interface PipeSpec {
 /** Pipes instead of a terminal: `terminal: false`, no node-pty, or Windows. stdout and stderr stay separate. */
 export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
   const posix = process.platform !== "win32";
-  const child = spawn(spec.command, spec.args, {
+  // Under a sandbox the launcher, not the command, is what spawn() starts: resolve first so a missing command still
+  // fails the session clearly instead of exiting the launcher with 127.
+  const command = io.sandbox.mode === "none" ? spec.command : resolveCommand(spec.command, io.env, spec.cwd);
+  const wrapped = io.sandbox.wrap({ command, args: spec.args, env: io.env, cwd: spec.cwd });
+  const child = spawn(wrapped.command, wrapped.args, {
     cwd: spec.cwd,
-    env: io.env,
+    env: wrapped.env,
     stdio: ["pipe", "pipe", "pipe"],
     detached: posix, // its own process group, so stop() reaches grandchildren
     windowsHide: true,

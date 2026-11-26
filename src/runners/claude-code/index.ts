@@ -1,6 +1,16 @@
-import type { CanUseTool, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import type {
+  CanUseTool,
+  Options,
+  PermissionResult,
+  SDKMessage,
+  SpawnedProcess,
+  SpawnOptions,
+} from "@anthropic-ai/claude-agent-sdk";
 import type { ClockTimer } from "../../clock.js";
 import type { RunnerInfo } from "../../protocol/info.js";
+import type { RunnerStateFn } from "../../sandbox/index.js";
 import { startConversation } from "../agent/conversation.js";
 import { lazySdk, type SdkLoader } from "../agent/load.js";
 import type { Runner, RunnerIO, RunnerProcess, RunnerStartSpec } from "../types.js";
@@ -27,6 +37,59 @@ const PACKAGE = "@anthropic-ai/claude-agent-sdk";
 const CAPABILITIES = { terminal: false, approvals: true, structured_events: true, resume: true, updated_input: true };
 /** How long an interrupted turn may wind down after `interrupt()` before its query is aborted. */
 export const INTERRUPT_GRACE_MS = 5_000;
+
+/**
+ * Claude Code's own state, writable inside the sandbox: its config dir (`~/.claude` or `$CLAUDE_CONFIG_DIR`),
+ * `~/.claude.json` and its atomic-write siblings, and its cache. The user settings files stay read-only: they can
+ * define hooks, which would run unsandboxed the next time you start `claude` yourself.
+ */
+export const claudeCodeState: RunnerStateFn = ({ home, env, platform }) => {
+  const config =
+    env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)
+      ? env.CLAUDE_CONFIG_DIR
+      : path.join(home, ".claude");
+  const cache =
+    platform === "darwin"
+      ? path.join(home, "Library", "Caches", "claude-cli-nodejs")
+      : path.join(home, ".cache", "claude-cli-nodejs");
+  return {
+    writable: [config, { prefix: path.join(home, ".claude.json") }, cache],
+    readOnly: [path.join(config, "settings.json"), path.join(config, "settings.local.json")],
+  };
+};
+
+/**
+ * The SDK's `spawnClaudeCodeProcess`: the same spawn the SDK does, through the sandbox. `stderr` is forwarded to
+ * `onStderr` because the SDK's own `stderr` option only applies to its built-in spawn.
+ */
+export function sandboxedClaudeSpawn(
+  io: Pick<RunnerIO, "sandbox">,
+  cwd: string,
+  onStderr: (data: string) => void,
+): (options: SpawnOptions) => SpawnedProcess {
+  return (options) => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
+    const dir = options.cwd ?? cwd;
+    const wrapped = io.sandbox.wrap({
+      command: options.command,
+      args: options.args,
+      env,
+      cwd: dir,
+      state: claudeCodeState,
+    });
+    const child = spawn(wrapped.command, wrapped.args, {
+      cwd: dir,
+      env: wrapped.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      signal: options.signal,
+      windowsHide: true,
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", onStderr);
+    return child;
+  };
+}
 
 /**
  * `claude-code`: Claude Code through the Claude Agent SDK. Every tool call the SDK asks about goes through the
@@ -89,13 +152,16 @@ function startClaudeCode(query: ClaudeQuery, spec: RunnerStartSpec<ClaudeCodeOpt
     return { behavior: "deny", message: "The approved updated_input is not an object.", toolUseID };
   };
 
+  const stderr = (data: string): void => io.emit({ type: "output", stream: "stderr", data });
   const sdkOptions = (abortController: AbortController): Options => ({
     cwd: spec.cwd,
     env: io.env,
     abortController,
     canUseTool,
     includePartialMessages: true,
-    stderr: (data) => io.emit({ type: "output", stream: "stderr", data }),
+    stderr,
+    // Every Claude Code process runs in the child sandbox (wire 7); the SDK never spawns it directly.
+    spawnClaudeCodeProcess: sandboxedClaudeSpawn(io, spec.cwd, stderr),
     ...(spec.model ? { model: spec.model } : {}),
     ...(agentSessionId ? { resume: agentSessionId } : {}),
     ...(o.permissionMode ? { permissionMode: o.permissionMode } : {}),

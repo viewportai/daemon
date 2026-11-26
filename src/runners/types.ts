@@ -4,6 +4,7 @@ import type { Logger } from "../logger.js";
 import type { Action } from "../protocol/common.js";
 import type { SessionEventInit } from "../protocol/events.js";
 import type { RunnerInfo } from "../protocol/info.js";
+import type { Sandbox } from "../sandbox/index.js";
 import type { ClaudeCodeOptions } from "./claude-code/options.js";
 import type { CommandOptions } from "./command/options.js";
 
@@ -67,6 +68,11 @@ export interface RunnerIO {
   /** Report the agent's own session id (Claude session id, Codex thread id). */
   setAgentSessionId(id: string): void;
   readonly env: Record<string, string>;
+  /**
+   * The child sandbox (wire 7). Every process a runner starts goes through `sandbox.wrap()`: spawn the command,
+   * args and env it returns. It is the identity when `child_isolation` is `"none"`.
+   */
+  readonly sandbox: Sandbox;
   readonly clock: Clock;
   readonly logger: Logger;
   /** Fresh `msg_<ulid>` ids for message events. */

@@ -60,12 +60,18 @@ export interface PtySpec {
 
 /** A real terminal (ported from owner-wip/2026 33b9919 task-runner/terminal.ts), streaming into events. */
 export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerProcess {
-  const handle = pty.spawn(resolveCommand(spec.command, io.env, spec.cwd), spec.args, {
+  const wrapped = io.sandbox.wrap({
+    command: resolveCommand(spec.command, io.env, spec.cwd),
+    args: spec.args,
+    env: { TERM: "xterm-256color", ...io.env },
+    cwd: spec.cwd,
+  });
+  const handle = pty.spawn(wrapped.command, wrapped.args, {
     name: "xterm-256color",
     cols: spec.cols,
     rows: spec.rows,
     cwd: spec.cwd,
-    env: { TERM: "xterm-256color", ...io.env },
+    env: wrapped.env,
     encoding: null,
   });
   const chunker = new OutputChunker((piece) => io.emit({ type: "output", stream: "pty", ...piece }));
