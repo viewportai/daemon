@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 import { DEFAULT_STOP_GRACE_MS } from "../../src/protocol/constants.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
@@ -117,6 +122,53 @@ async function all(session: { events(o?: { signal?: AbortSignal }): AsyncIterabl
 
 const pty = await loadNodePty();
 
+/**
+ * Why a PTY command outlived its Ctrl-C: the relay timeline (bwrap only), this worker's process tree with each
+ * process's group, the terminal's foreground group and, on Linux, the signal masks and terminal modes, plus the
+ * worker's pending handles and timers.
+ */
+function ptyDiagnosis(timeline: string, interruptedAt: number, status: string, output: string): string {
+  const run = (cmd: string, args: string[]) => {
+    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 2_000 });
+    return r.error ? `(${cmd}: ${r.error.message})` : `${r.stdout}${r.stderr}`.trim();
+  };
+  const rows = run("ps", ["-axo", "pid=,ppid=,pgid=,tpgid=,stat=,wchan=,command="])
+    .split("\n")
+    .map((line) => ({ line: line.slice(0, 200), f: line.trim().split(/\s+/).map(Number) }));
+  const tree = new Set([process.pid]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const { f } of rows) {
+      if (tree.has(f[1]!) && !tree.has(f[0]!)) {
+        tree.add(f[0]!);
+        grew = true;
+      }
+    }
+  }
+  const mine = rows.filter(({ f, line }) => tree.has(f[0]!) && f[0] !== process.pid && !line.includes("ps -axo"));
+  const linux = mine.flatMap(({ f }) => {
+    try {
+      const st = fs.readFileSync(`/proc/${f[0]}/status`, "utf8");
+      return [`${f[0]} ${st.match(/^(SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):.*$/gm)?.join(" ") ?? ""}`];
+    } catch {
+      return [];
+    }
+  });
+  // The terminal's modes (ISIG, ICANON) through the session leader's stdin, which is the PTY slave.
+  const leader = mine.find(({ f }) => f[0] === f[2] && f[3] !== -1 && f[3] !== 0);
+  const stty =
+    leader && fs.existsSync(`/proc/${leader.f[0]}/fd/0`) ? run("stty", ["-a", "-F", `/proc/${leader.f[0]}/fd/0`]) : "";
+  return [
+    `Ctrl-C did not end the command within ${Date.now() - interruptedAt} ms; session status ${status}`,
+    `output: ${JSON.stringify(output)}`,
+    `relay timeline:\n${fs.existsSync(timeline) ? fs.readFileSync(timeline, "utf8").trim() : "(none: no bwrap relay)"}`,
+    `processes under this worker (pid ppid pgid tpgid stat wchan command):\n${mine.map((r) => r.line).join("\n")}`,
+    ...(linux.length ? [`signal masks:\n${linux.join("\n")}`] : []),
+    ...(stty ? [`terminal modes:\n${stty}`] : []),
+    `pending in the worker: ${process.getActiveResourcesInfo().join(", ")}`,
+  ].join("\n");
+}
+
 describe.runIf(pty !== undefined)("command runner in a PTY", () => {
   test("output is a terminal stream; resize and input work", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
@@ -143,12 +195,31 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
   });
 
   test("interrupt is Ctrl-C and stop ends it", async () => {
-    const supervisor = createTestSupervisor({ baseEnv: env });
+    // Under bwrap the relay appends its timeline here (handlers, spawn, each signal and how it was routed).
+    const timeline = path.join(os.tmpdir(), `vpd-pty-interrupt-${process.pid}-${Date.now()}.log`);
+    const supervisor = createTestSupervisor({ baseEnv: { ...env, VPD_RELAY_DEBUG: timeline } });
     const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "echo ready; sleep 30"] });
-    await waitFor(async () => text(await all(session)).includes("ready"));
-    await session.interrupt();
-    const result = await session.result();
-    expect(["exited", "stopped"]).toContain(result.status);
+    try {
+      await waitFor(async () => text(await all(session)).includes("ready"));
+      const interruptedAt = Date.now();
+      await session.interrupt();
+      // Bounded: Ctrl-C ends this command in milliseconds. If it does not (seen once on the Linux bwrap job, not
+      // reproduced), fail with what explains it instead of a bare test timeout, then stop ends it.
+      const timer = new AbortController();
+      const result = await Promise.race([
+        session.result(),
+        delay(8_000, undefined, { signal: timer.signal }).catch(() => undefined),
+      ]);
+      timer.abort();
+      if (!result) {
+        const why = ptyDiagnosis(timeline, interruptedAt, session.info.status, text(await all(session)));
+        await session.stop({ graceMs: 100 });
+        expect.fail(why);
+      }
+      expect(["exited", "stopped"]).toContain(result.status);
+    } finally {
+      fs.rmSync(timeline, { force: true });
+    }
   });
 
   test("stop terminates a PTY session", async () => {

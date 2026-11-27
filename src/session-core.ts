@@ -163,8 +163,20 @@ export class SessionCore {
     return () => this.#listeners.delete(listener);
   }
 
-  readEvents(afterSeq: number, limit: number, options: Pick<EventQuery, "maxBytes"> = {}): Promise<EventPage> {
-    return this.deps.store.readEvents(this.id, { afterSeq, limit, ...options });
+  /**
+   * Stored events, never ahead of the persisted record. A flush appends to the log, then writes the record, then fans
+   * out, so for a moment the log holds events (a terminal `status`, say) that `sessions.list` and `get` do not
+   * reflect yet. A reader handed those from the log could see a session end and then list it as `starting`. So
+   * while the session is live, events past the persisted `last_seq` are left out (and `latestSeq` is cut to it):
+   * they reach live readers through the fan-out, right after the record that covers them is written.
+   */
+  async readEvents(afterSeq: number, limit: number, options: Pick<EventQuery, "maxBytes"> = {}): Promise<EventPage> {
+    const page = await this.deps.store.readEvents(this.id, { afterSeq, limit, ...options });
+    const persisted = this.#persisted; // read after the page: anything at or below it is already fanned out
+    if (isTerminalStatus(persisted.status)) return page;
+    const cap = persisted.last_seq;
+    if (page.latestSeq <= cap && (page.events.at(-1)?.seq ?? 0) <= cap) return page;
+    return { ...page, events: page.events.filter((e) => e.seq <= cap), latestSeq: Math.min(page.latestSeq, cap) };
   }
 
   /** Resolves once everything emitted so far is persisted and fanned out. */

@@ -127,6 +127,19 @@ assert.equal(retried.id, resumed.id);
 assert.notEqual(resumed.id, old.id);
 assert.deepEqual(resumedWith, [undefined, CLAUDE_SESSION]);
 const after = (await client.list()).sessions.find((s) => s.id === resumed.id);
+if (after?.status !== "exited") {
+  // Diagnostics for a miss: what the viewer listed, the daemon's stored record, its live state, the last events.
+  const local = await second.supervisor.get(resumed.id);
+  const stored = (await second.supervisor.list()).find((s) => s.id === resumed.id);
+  const tail = local && (await local.page(Math.max(0, (stored?.last_seq ?? 0) - 6), 20));
+  console.error("crash-recovery: the resumed session did not list as exited", {
+    viewer_list: after,
+    store_record: stored,
+    live_info: local?.info,
+    latest_seq: tail?.latestSeq,
+    last_events: tail?.events.map((e) => `${e.seq} ${e.type}${e.type === "status" ? ` ${e.status}` : ""}`),
+  });
+}
 assert.equal(after?.status, "exited");
 assert.equal(after?.agent_session_id, CLAUDE_SESSION);
 

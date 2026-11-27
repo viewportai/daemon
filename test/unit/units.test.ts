@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, test, vi } from "vitest";
 import { systemClock } from "../../src/clock.js";
 import { childEnv, envSecret, MINIMAL_ENV_KEYS, takeEnvSecrets } from "../../src/env.js";
@@ -13,6 +14,7 @@ import { createSupervisor } from "../../src/index.js";
 import { silentLogger } from "../../src/logger.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { groupExists, terminateGroup } from "../../src/runners/command/process-group.js";
+import { type PtyHandle, startPty } from "../../src/runners/command/pty.js";
 import { ensurePtyHelperExecutable } from "../../src/runners/command/pty-preflight.js";
 import { resolveCommand } from "../../src/runners/command/resolve.js";
 import { RunnerRegistry } from "../../src/runners/registry.js";
@@ -30,6 +32,8 @@ import {
 import "../../src/testing/vitest.js";
 import { stableJson } from "../../src/util/digest.js";
 import { AsyncQueue } from "../../src/util/queue.js";
+import { setSignaller } from "../../src/util/signal.js";
+import { recordingIO } from "../runners/io.js";
 
 declare module "../../src/runners/types.js" {
   interface RunnerOptions {
@@ -400,6 +404,89 @@ describe.runIf(process.platform !== "win32")("process groups and preflight", () 
         },
       }),
     ).toBe(true);
+  });
+
+  test("terminateGroup on a leader that has not called setsid yet: the pid gets SIGTERM, then its group", async () => {
+    // node-pty's forkpty (Linux) returns before the child's setsid: for a moment pid 4242 exists, group 4242 not.
+    const run = async (leader: (() => boolean) | undefined, groupAfterProbes: number) => {
+      const sent: string[] = [];
+      let probes = 0;
+      let t = 0;
+      let gone = false;
+      const ok = await terminateGroup(4242, 1_000, {
+        ...(leader ? { leader } : {}),
+        now: () => t,
+        sleep: async (ms) => {
+          t += ms;
+        },
+        kill: (target, signal) => {
+          if (signal !== 0) {
+            sent.push(`${target} ${signal}`);
+            if (target === -4242) gone = true; // the group's SIGTERM ends it
+            return;
+          }
+          const esrch = Object.assign(new Error("gone"), { code: "ESRCH" });
+          if (gone) throw esrch;
+          if (target === -4242 && ++probes <= groupAfterProbes) throw esrch; // not its own group leader yet
+        },
+      });
+      return { ok, sent, t };
+    };
+    // The bug: without `leader`, a missing group was taken for the end, and the stop was dropped.
+    expect(await run(undefined, 3)).toEqual({ ok: true, sent: [], t: 0 });
+    // With it: SIGTERM to the pid at once, then (it ignored that one) to the group as soon as it exists; no SIGKILL.
+    expect(await run(() => true, 3)).toEqual({ ok: true, sent: ["4242 SIGTERM", "-4242 SIGTERM"], t: 60 });
+    // A group already there gets the one SIGTERM, as before.
+    expect(await run(() => true, 0)).toEqual({ ok: true, sent: ["-4242 SIGTERM"], t: 0 });
+    // A child the caller saw exit is never signalled by pid (the pid may belong to someone else by now).
+    expect(await run(() => false, 3)).toEqual({ ok: true, sent: [], t: 0 });
+  });
+
+  test("a PTY stopped before its child's setsid: the stop reaches the child and the session ends", async () => {
+    // A fake node-pty child: pid 4242 exists but has no group yet; SIGTERM (default action) ends it.
+    let onExit: ((e: { exitCode: number; signal?: number }) => void) | undefined;
+    const handle: PtyHandle = {
+      pid: 4242,
+      onData: () => {},
+      onExit: (listener) => {
+        onExit = listener;
+      },
+      write: () => {},
+      resize: () => {},
+      kill: () => {},
+    };
+    const sent: string[] = [];
+    let alive = true;
+    const restore = setSignaller((target, signal) => {
+      if (signal === 0) {
+        if (target === 4242 && alive) return;
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      }
+      sent.push(`${target} ${signal}`);
+      if (target === 4242 && alive) {
+        alive = false;
+        queueMicrotask(() => onExit?.({ exitCode: 0, signal: 15 }));
+      }
+    });
+    try {
+      const { io } = recordingIO({ env: { PATH: "/usr/bin:/bin" } });
+      const proc = startPty(
+        { spawn: () => handle },
+        { command: "/bin/sh", args: [], cwd: os.tmpdir(), cols: 80, rows: 24 },
+        io,
+      );
+      // Bounded: before the fix the stop sent nothing and waited for an exit that never came.
+      const timer = new AbortController();
+      const stopped = await Promise.race([
+        proc.stop(2_000).then(() => true),
+        delay(1_000, false, { signal: timer.signal }).catch(() => false),
+      ]);
+      timer.abort();
+      expect({ stopped, sent }).toEqual({ stopped: true, sent: ["4242 SIGTERM"] });
+      expect(await proc.exited).toEqual({ exitCode: null, signal: "SIGTERM" });
+    } finally {
+      restore();
+    }
   });
 
   test("the pty preflight is a no-op off macOS and leaves the helper executable on macOS", () => {

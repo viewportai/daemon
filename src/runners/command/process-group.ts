@@ -16,12 +16,23 @@ export interface GroupOptions {
    * (a sandbox relay before its handlers exist): a second SIGTERM can force-quit a program mid graceful shutdown.
    */
   resendTerm?: boolean;
+  /**
+   * The pid is our child and will lead its own group, but may not have called setsid yet: node-pty's forkpty
+   * (Linux) returns in the parent before the child's setsid. While this returns true (the caller has not seen the
+   * child exit, so the pid is still ours) and the group does not exist, the signal goes to the pid itself, and
+   * SIGTERM goes to the group as soon as it appears. Without it, a missing group means the work is done.
+   */
+  leader?: () => boolean;
 }
 
 export function groupExists(pid: number, kill: GroupOptions["kill"] = sendSignal): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) throw new RangeError("invalid process group");
+  return exists(-pid, kill!);
+}
+
+function exists(target: number, kill: NonNullable<GroupOptions["kill"]>): boolean {
   try {
-    kill!(-pid, 0);
+    kill(target, 0);
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -32,35 +43,54 @@ export function groupExists(pid: number, kill: GroupOptions["kill"] = sendSignal
   }
 }
 
-function signalGroup(pid: number, signal: NodeJS.Signals, kill: NonNullable<GroupOptions["kill"]>): void {
+function signal(target: number, sig: NodeJS.Signals, kill: NonNullable<GroupOptions["kill"]>): void {
   try {
-    kill(-pid, signal);
+    kill(target, sig);
   } catch (error) {
     if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
   }
 }
 
-/** SIGTERM the group, wait `graceMs`, then SIGKILL. Resolves `true` once the group is gone. */
+function signalGroup(pid: number, sig: NodeJS.Signals, kill: NonNullable<GroupOptions["kill"]>): void {
+  signal(-pid, sig, kill);
+}
+
+/**
+ * SIGTERM the group, wait `graceMs`, then SIGKILL. Resolves `true` once the group is gone. With
+ * {@link GroupOptions.leader}, a child that has not made its group yet is signalled by pid, so a stop right after
+ * the spawn is never dropped.
+ */
 export async function terminateGroup(pid: number, graceMs = 2_000, options: GroupOptions = {}): Promise<boolean> {
   const kill = options.kill ?? sendSignal;
   const sleep = options.sleep ?? delay;
   const now = options.now ?? Date.now;
-  if (!groupExists(pid, kill)) return true;
-  signalGroup(pid, "SIGTERM", kill);
+  // Where a signal goes now: the group, else (a leader before its setsid) the pid, else nowhere: it is over.
+  const target = (): number | undefined => {
+    if (groupExists(pid, kill)) return -pid;
+    return options.leader?.() && exists(pid, kill) ? pid : undefined;
+  };
+  const first = target();
+  if (first === undefined) return true;
+  signal(first, "SIGTERM", kill);
+  let groupTermed = first === -pid;
   const graceDeadline = now() + graceMs;
   const resendAt = now() + Math.min(250, graceMs / 2);
   let resent = !options.resendTerm;
-  while (now() < graceDeadline && groupExists(pid, kill)) {
-    if (!resent && now() >= resendAt) {
+  for (let t = target(); now() < graceDeadline && t !== undefined; t = target()) {
+    if (!groupTermed && t === -pid) {
+      groupTermed = true; // the group appeared after a SIGTERM to the pid: the stop reaches all of it
+      signal(t, "SIGTERM", kill);
+    } else if (!resent && now() >= resendAt) {
       resent = true;
-      signalGroup(pid, "SIGTERM", kill);
+      signal(t, "SIGTERM", kill);
     }
     await sleep(20);
   }
-  if (groupExists(pid, kill)) signalGroup(pid, "SIGKILL", kill);
+  const left = target();
+  if (left !== undefined) signal(left, "SIGKILL", kill);
   const killDeadline = now() + 1_500;
-  while (now() < killDeadline && groupExists(pid, kill)) await sleep(20);
-  return !groupExists(pid, kill);
+  while (now() < killDeadline && target() !== undefined) await sleep(20);
+  return target() === undefined;
 }
 
 /** Send a signal to the whole group (interrupt). */

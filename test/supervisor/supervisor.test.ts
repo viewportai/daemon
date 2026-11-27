@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { DEFAULT_STOP_GRACE_MS } from "../../src/protocol/constants.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import {
   callTool,
@@ -20,6 +21,7 @@ declare module "../../src/runners/types.js" {
     agent: object;
     other: object;
     broken: object;
+    slow: object;
   }
 }
 
@@ -188,6 +190,58 @@ describe("sessions", () => {
     expect(result.status).toBe("failed");
     expect(session.info.error).toEqual({ code: "daemon.runner_failed", message: "binary missing" });
     await expect(session.input("x")).rejects.toMatchObject({ code: "daemon.session_ended" });
+  });
+
+  test("a stop requested before the runner has a process is delivered once the process exists", async () => {
+    // The runner's start is still in flight (no pid yet) when the stop arrives: the session is stopped at once, and
+    // the process that start then returns is stopped too, with the default grace (its own SIGKILL escalation).
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const stops: number[] = [];
+    let stopRequest: Promise<unknown> | undefined;
+    const runner: Runner = {
+      name: "slow",
+      probe: async () => ({
+        name: "slow",
+        available: true,
+        capabilities: {
+          terminal: false,
+          approvals: false,
+          structured_events: false,
+          resume: false,
+          updated_input: false,
+        },
+      }),
+      start: async (spec) => {
+        stopRequest = supervisor.get(spec.sessionId).then((session) => session!.stop());
+        await held;
+        let exit!: (e: { exitCode: number | null; signal: string | null }) => void;
+        const exited = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
+          exit = r;
+        });
+        return {
+          exited,
+          input: async () => {},
+          interrupt: async () => {},
+          stop: async (graceMs) => {
+            stops.push(graceMs);
+            exit({ exitCode: null, signal: "SIGTERM" });
+          },
+        };
+      },
+    };
+    const supervisor = createTestSupervisor({ runners: [runner] });
+    const starting = supervisor.start("slow", {});
+    await waitFor(() => stopRequest !== undefined);
+    expect((await stopRequest) as { status: string }).toMatchObject({ status: "stopped" });
+    expect(stops).toEqual([]); // nothing to signal yet
+    release();
+    const session = await starting;
+    await waitFor(() => stops.length > 0);
+    expect(stops).toEqual([DEFAULT_STOP_GRACE_MS]);
+    expect(session.info.status).toBe("stopped");
   });
 
   test("stop() ends a running session as stopped", async () => {

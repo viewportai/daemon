@@ -128,7 +128,9 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
         stopping = true;
         sent.add("SIGTERM").add("SIGKILL");
         const resendTerm = wrapped.resolveExit !== undefined && Date.now() - startedAt < 1_000;
-        await terminateGroup(handle.pid, graceMs, { resendTerm });
+        // On Linux, node-pty returns before its child's setsid: a stop right after the spawn finds no group yet.
+        // `leader` signals the pid itself until the group exists, instead of taking the missing group for an end.
+        await terminateGroup(handle.pid, graceMs, { resendTerm, leader: () => !exited });
         await wrapped.sweep?.().catch(() => 0); // what left the group but not the sandbox (macOS)
         wrapped.dispose?.();
       }

@@ -896,24 +896,75 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       for (let i = 0; i < 3; i++) {
         // A unique argument marks every process of this spawn: the launcher, bwrap, its pid 1, the relay and sleep.
         const mark = `30.${process.pid}${Date.now() % 100_000}${i}`;
-        const session = await supervisor.start("command", { command: "/bin/sleep", args: [mark], terminal, cwd });
-        const started = Date.now();
-        const info = await session.stop({ graceMs: 2_000 });
-        expect({ terminal, i, status: info.status, signal: info.signal }).toEqual({
-          terminal,
-          i,
-          status: "stopped",
-          signal: "SIGTERM",
-        });
-        expect(Date.now() - started).toBeLessThan(1_900); // not escalated to SIGKILL
-        // Nothing of the session survives: not the command, not the sandbox (on Linux, the PID namespace).
-        const left = () =>
-          spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,command="], { encoding: "utf8" })
+        const timeline = path.join(os.tmpdir(), `vpd-stop-race-${mark}.log`);
+        const rows = () =>
+          spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,tpgid=,stat=,wchan=,command="], { encoding: "utf8" })
             .stdout.split("\n")
-            .filter((line) => line.includes(mark))
+            .filter((line) => line.includes(mark) && !line.includes("ps -axo"))
             .map((line) => line.slice(0, 200));
-        for (let t = 0; t < 25 && left().length > 0; t++) await delay(20);
-        expect(left(), `terminal ${terminal}, run ${i}`).toEqual([]);
+        // Every signal the stop sends (and whether it found its target), against the time since the stop began.
+        const signals: string[] = [];
+        let t0 = Date.now();
+        const restore = setSignaller((target, signal) => {
+          const at = `+${Date.now() - t0}ms ${target} ${signal}`;
+          try {
+            process.kill(target, signal);
+            if (signal !== 0) signals.push(`${at} delivered`);
+          } catch (error) {
+            if (signal !== 0) signals.push(`${at} ${(error as NodeJS.ErrnoException).code}`);
+            throw error;
+          }
+        });
+        try {
+          const session = await supervisor.start("command", {
+            command: "/bin/sleep",
+            args: [mark],
+            terminal,
+            cwd,
+            env: { VPD_RELAY_DEBUG: timeline },
+          });
+          t0 = Date.now();
+          const started = t0;
+          // Bounded: the stop takes at most its grace plus the SIGKILL wait (3.5 s). A stop that never ends fails
+          // here with what explains it, instead of a bare test timeout.
+          const timer = new AbortController();
+          const info = await Promise.race([
+            session.stop({ graceMs: 2_000 }),
+            delay(6_000, undefined, { signal: timer.signal }).catch(() => undefined),
+          ]);
+          timer.abort();
+          const why = () =>
+            [
+              `terminal ${terminal}, run ${i}: stop ${info ? `ended ${info.status}/${info.signal}` : "still waiting"} after ${Date.now() - started} ms`,
+              `signals sent (since the stop): ${signals.length ? `\n${signals.join("\n")}` : "none: the stop was dropped"}`,
+              `processes of the spawn (pid ppid pgid tpgid stat wchan command):\n${rows().join("\n") || "(none)"}`,
+              `relay timeline:\n${fs.existsSync(timeline) ? fs.readFileSync(timeline, "utf8").trim() : "(none: the relay never got its handlers)"}`,
+              `pending in the worker: ${process.getActiveResourcesInfo().join(", ")}`,
+            ].join("\n");
+          if (!info) {
+            const message = why();
+            for (const line of rows()) {
+              const pid = Number(line.trim().split(/\s+/)[0]);
+              try {
+                process.kill(pid, "SIGKILL"); // a descendant of this worker, marked by this run
+              } catch {}
+            }
+            expect.fail(message);
+          }
+          expect({ terminal, i, status: info.status, signal: info.signal }, why()).toEqual({
+            terminal,
+            i,
+            status: "stopped",
+            signal: "SIGTERM",
+          });
+          expect(Date.now() - started, why()).toBeLessThan(1_900); // not escalated to SIGKILL
+          // Nothing of the session survives: not the command, not the sandbox (on Linux, the PID namespace).
+          for (let t = 0; t < 25 && rows().length > 0; t++) await delay(20);
+          expect(rows(), why()).toEqual([]);
+        } finally {
+          restore();
+          fs.rmSync(timeline, { force: true });
+        }
       }
     }
   });
