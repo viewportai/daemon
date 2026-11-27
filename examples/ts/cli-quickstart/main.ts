@@ -20,7 +20,7 @@ const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-"));
 const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TSX_")));
 const env = { ...inherited, VIEWPORT_HOME: home, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
 
-/** One CLI invocation: `vpd <args>`. `onStdout` sees output as it arrives. */
+/** One CLI invocation: `vpd <args>`, echoed with its stdout as it arrives. `onStdout` sees the output so far. */
 function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code: number | null; out: string }> {
   console.log(
     `$ vpd ${args.map((a) => (a === process.execPath ? "node" : /\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`,
@@ -32,6 +32,7 @@ function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code:
     });
     let out = "";
     child.stdout.on("data", (chunk: Buffer) => {
+      process.stdout.write(chunk);
       out += chunk.toString();
       onStdout?.(out);
     });
@@ -40,20 +41,17 @@ function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code:
 }
 
 try {
-  const up = await vpd(["up", "--direct", "127.0.0.1:0", "--json"]);
+  const up = await vpd(["up", "--direct", "127.0.0.1:0"]);
   assert.equal(up.code, 0, up.out);
-  const status = JSON.parse(up.out) as { daemon_id: string; direct_url: string; child_isolation: string };
-  console.log(`daemon ${status.daemon_id} on ${status.direct_url} (isolation ${status.child_isolation})`);
+  assert.match(up.out, /^Isolation +home$/m);
 
   const ran = await vpd(["run", "--", process.execPath, "-e", "console.log('tests passed'); process.exit(3)"]);
-  process.stdout.write(ran.out);
   assert.equal(ran.code, 3, "run exits with the session's exit code");
 
   const started = await vpd(["start", "command", "--", process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
   const sessionId = started.out.trim();
   assert.match(sessionId, /^ses_/);
-  const listed = await vpd(["ls"]);
-  process.stdout.write(listed.out);
+  assert.match((await vpd(["ls"])).out, new RegExp(sessionId));
   assert.equal((await vpd(["stop", sessionId])).code, 0);
 
   // `pair` prints the link, then waits for a viewer and prints "Paired with <name> (<role>)".
@@ -70,16 +68,14 @@ try {
   const paired = await pairing;
   assert.equal(paired.code, 0);
   assert.match(paired.out, /Paired with phone \(viewer\)/);
-  console.log("Paired with phone (viewer)");
   viewer.close();
 
-  const peers = await vpd(["peers", "ls", "--json"]);
-  const [peer] = (JSON.parse(peers.out) as { peers: { peer_id: string }[] }).peers;
-  assert.ok(peer);
-  assert.equal((await vpd(["peers", "revoke", peer.peer_id])).code, 0);
+  const peers = await vpd(["peers", "ls"]);
+  const peerId = /\bvpp_\w+/.exec(peers.out)?.[0];
+  assert.ok(peerId, peers.out);
+  assert.equal((await vpd(["peers", "revoke", peerId])).code, 0);
 } finally {
   const down = await vpd(["down"]);
   assert.equal(down.code, 0);
-  process.stdout.write(down.out);
   await fs.rm(home, { recursive: true, force: true });
 }

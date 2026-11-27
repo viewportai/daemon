@@ -1,7 +1,7 @@
 # Viewport Daemon: design
 
 Status: v0.1 rebuild, unreleased; ships as `0.32.0` (breaking, from the earlier codebase's `0.31.0`); first release
-planned December 11, 2026. Branch `m5/refactor`.
+planned for December 2026.
 Wire contract: `docs/reference/wire-protocol.mdx` (normative). Relay: `viewportai/relay`, same contract.
 
 ## 0. What it is, in one sentence
@@ -431,7 +431,8 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Wire contract (`docs/reference/wire-protocol.mdx`)
 - [x] DESIGN.md draft
 - [x] api-designer review (accepted changes applied to this file and the wire doc; relay copy and relay DESIGN.md amended)
-- [x] Carve: hosted modules removed (c9006a9); replaced 0.31 modules deleted; porting inputs kept in `legacy/` (see `legacy/README.md`)
+- [x] Carve: hosted modules and the replaced 0.31 modules deleted. The 0.31 porting inputs (Codex and Gemini CLI
+  adapters, agent detection, `service` commands) were removed on Nov 27; git history keeps them (`git show c6c01a1 --stat`)
 - [x] Tooling: pnpm via corepack, biome, tsup (one entry per subpath), vitest + coverage-v8, Makefile; `make lint types test build` green
 - [x] Protocol: zod schemas for every L3 message and event, JSON Schema in `spec/schemas/daemon` (stale check in `make types` and a test)
 - [x] Channel: Noise IK / IKpsk1 on WebCrypto with official vectors, frames, identity, pair links, fingerprint confirmation, handshake driver
@@ -441,7 +442,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Tests (Nov 27): 544 passed, 4 skipped (opt-in real relay and platform-specific); lines 95.7%, statements 93.3%,
   functions 92.9%, branches 85.8%
 - [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
-- [ ] Runners: codex, gemini-cli (inputs in `legacy/src/adapters`)
+- [ ] Runners: codex, gemini-cli (the 0.31 adapters in git history are the reference)
 - [x] Wire contract v1 closed with Console requests W1-W12 (3.3): schemas, broker digest/actor/retry, tenant, list filters
 - [x] Server: `serve()` local socket on `<home>/daemon.sock` (`/v1/ws`, token 0600, Origin rejected, stale socket
   replaced, never a non-socket) + direct channel (`/v1/connect`, `acceptChannel`, `/v1/health`); offer store (single
@@ -483,7 +484,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   the digest), `pair` (D1 `--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
   codes 0/1/2/3 not running/4 isolation unavailable/130; only the local socket after start; relay tokens from env or
   a 0600 file; `test-script` runner only with the hidden `serve --test-runners` flag (status, doctor and the log warn); example `cli-quickstart`
-- [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd, `legacy/src/cli/service-commands.ts`), `logs`
+- [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd), `logs`
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
 - [x] CI: `ci.yml` runs `make check` on Node 22 and 24 with bubblewrap, plus `pnpm audit`; `sandbox.yml` runs the

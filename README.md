@@ -33,35 +33,45 @@ for await (const message of session.messages()) {
   console.log(`${message.role}: ${message.content}`);
 }
 const { status, exitCode, events } = await session.result();
+const asked = new Map<string, string>();
 for (const event of events) {
-  if (event.type === "tool_call" && event.status !== "started") {
-    console.log(`tool ${event.tool_name} ${JSON.stringify(event.args.command)}: ${event.status}`);
+  if (event.type === "approval_requested") {
+    asked.set(event.approval_id, `${event.action.tool_name} ${JSON.stringify(event.action.args.command)}`);
+  }
+  if (event.type === "approval_resolved") {
+    console.log(`approval ${asked.get(event.approval_id)}: ${event.decision} (by ${event.resolved_by})`);
   }
 }
 console.log(`session ${status}, exit code ${exitCode}`);
 ```
 
-Output, copied from `corepack pnpm exec tsx scripts/run-examples.ts quickstart`:
+Output of `corepack pnpm exec tsx scripts/run-examples.ts quickstart`, copied from a run. The runner adds the
+`== quickstart: ok` header, indents the example's output, and ends with the timing and a summary:
 
 ```text
-user: Make the failing test pass
-assistant: Running the tests.
-assistant: Fixed the parser. Tests pass.
-tool Bash "npm test": completed
-tool Bash "rm -rf node_modules": failed
-session exited, exit code 0
-command exited 0: 42 tests passed
+== quickstart: ok
+   user: Make the failing test pass
+   assistant: Running the tests.
+   assistant: Fixed the parser. Tests pass.
+   approval Bash "npm test": allow (by handler)
+   approval Bash "rm -rf node_modules": deny (by handler)
+   session exited, exit code 0
+   command exited 0: 42 tests passed
+      (683 ms)
+
+examples: 1/1 passed
 ```
 
-The last line comes from the same example running a plain command through the `command` runner. In real use you
+`by handler` means the approval policy decided before any human was asked. The `command exited` line comes from
+the same example running a plain command through the `command` runner. In real use you
 start `"claude-code"` (on the Claude Agent SDK) or `"command"` and drop the fake. Every child process runs in an OS
 sandbox by default (see [Security](#security)).
 
 ## Install
 
-Not yet on npm; this rebuild ships as `@viewportai/daemon` 0.32.0, and the first release lands December 11, 2026.
-Versions 0.31.x and earlier on npm are the earlier codebase with a different protocol; do not install them for this
-code. Until then, install from source:
+Not yet published; the first release is planned for December 2026. This rebuild ships as `@viewportai/daemon`
+0.32.0. Versions 0.31.x and earlier on npm are the earlier codebase with a different protocol; do not install them
+for this code. Until then, install from source:
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -87,37 +97,86 @@ change the scripted steps or the approval policy:
 corepack pnpm exec tsx scripts/run-examples.ts quickstart
 ```
 
+The examples double as tests, so each one asserts its own output with `node:assert` after the README regions. When
+you change the steps or the policy, update those `assert` lines too, or the run fails.
+
 **CLI.** The `cli-quickstart` example drives the real CLI on a throwaway home: `up`, `run`, `start`, `ls`, `stop`,
-`pair` (redeemed by a viewer), `peers` and `down`. Its transcript, copied from a run:
+`pair` (redeemed by a viewer client in the same script), `peers` and `down`. It echoes each command line, then
+prints that command's own stdout and stderr unchanged:
 
 ```bash
 corepack pnpm exec tsx scripts/run-examples.ts cli-quickstart
 ```
 
+Output, copied from a run (the home is a temp dir, so its path is long):
+
 ```text
-$ vpd up --direct 127.0.0.1:0 --json
-daemon vpd_vdiubdvx64bbnjwkayv4cwmjqf on ws://127.0.0.1:52801/v1/connect (isolation home)
-$ vpd run -- node -e "console.log('tests passed'); process.exit(3)"
-[viewport-daemon] ses_01M8F725JY0DZFBADD0MPR3J4M
-tests passed
-$ vpd start command -- node -e "setTimeout(() => {}, 60000)"
-$ vpd ls
-ID                              RUNNER   STATUS   CREATED              NAME
-ses_01M8F725YJ4401Z84TTW2XADSN  command  running  2026-11-27 14:17:37
-ses_01M8F725JY0DZFBADD0MPR3J4M  command  exited   2026-11-27 14:17:37
-$ vpd stop ses_01M8F725YJ4401Z84TTW2XADSN
-$ vpd pair --role viewer
-Single use, viewer, expires 2026-11-27 14:27:38. Treat it like a password.
-Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)
-Paired with phone (viewer)
-$ vpd peers ls --json
-$ vpd peers revoke vpp_zdahw36gb242n46otv6ayaa4xe
-$ vpd down
-Stopped the daemon (pid 26033).
+
+== cli-quickstart: ok
+   $ vpd up --direct 127.0.0.1:0
+   Started the daemon (pid 91130); log /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw/daemon.log.
+   Daemon     running (pid 91130)
+   ID         vpd_xvz6cbjscnovcfnmdsfxi3eiuf
+   Name       Mac
+   Version    0.32.0
+   Home       /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw
+   Socket     /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw/daemon.sock
+   Direct     ws://127.0.0.1:49264/v1/connect
+   Relay      off
+   Isolation  home
+   Stop sweep kernel
+   Approvals  paired controllers only
+   Pairing    pair over the local socket
+   Runners    command, claude-code (unavailable)
+   
+   Warning: claude-code: Sandboxed Claude Code runs with its own config dir, so your `claude` login does not carry over. Fix: run `claude setup-token`, then `vpd claude-token` and paste the token (read from stdin, stored 0600 in the daemon home), or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.
+   $ vpd run -- node -e "console.log('tests passed'); process.exit(3)"
+   [viewport-daemon] ses_01M8F88A1JTG1HHJBTED50PQWV
+   tests passed
+   $ vpd start command -- node -e "setTimeout(() => {}, 60000)"
+   ses_01M8F88ADK39S3D1V7TW9Q7X6F
+   $ vpd ls
+   ID                              RUNNER   STATUS   CREATED              NAME
+   ses_01M8F88ADK39S3D1V7TW9Q7X6F  command  running  2026-11-27 14:38:27
+   ses_01M8F88A1JTG1HHJBTED50PQWV  command  exited   2026-11-27 14:38:27
+   $ vpd stop ses_01M8F88ADK39S3D1V7TW9Q7X6F
+   ses_01M8F88ADK39S3D1V7TW9Q7X6F stopped
+   $ vpd pair --role viewer
+   http://127.0.0.1:7071/pair#v=1&k=cgJAThxLMJdRKOqzzZn8QKr2ashhK7RLq5_Ozs7VM2g&o=off_01M8F88B4GV2TJDVQ9CJP27Z7M&s=dP_rRj59uBOGKCIbErrw4K2n49HNftJmn5kDAL51aoE&d=ws%3A%2F%2F127.0.0.1%3A49264%2Fv1%2Fconnect&n=Mac
+   Single use, viewer, expires 2026-11-27 14:48:28. Treat it like a password.
+   Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)
+   Paired with phone (viewer)
+   $ vpd peers ls
+   PEER                            ROLE    NAME   PAIRED               LAST SEEN
+   vpp_m3snincnwwbzhbq4e5avmflqtc  viewer  phone  2026-11-27 14:38:28  2026-11-27 14:38:28
+   $ vpd peers revoke vpp_m3snincnwwbzhbq4e5avmflqtc
+   Revoked vpp_m3snincnwwbzhbq4e5avmflqtc.
+   $ vpd down
+   Stopped the daemon (pid 91130).
+      (3148 ms)
+
+examples: 1/1 passed
 ```
 
+The `claude-code` warning is expected without a token; the example uses only the `command` runner. `vpd pair` prints
+a single-use link for a viewer: the link points at a Viewport Console page (`127.0.0.1:7071` by default,
+`--console <url>` for another), and the part after `#` carries everything a viewer needs, so any viewer client can
+redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
+[`pair-direct`](examples/ts/pair-direct/main.ts) example does.
+
 To use the CLI yourself, alias the build (`alias vpd="node $PWD/dist/cli/bin.js"`) and run the same commands.
-Without `--home` or `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. Every example at once: `make examples`.
+Without `--home` or `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. The home must be short enough for
+its socket path (`<home>/daemon.sock`) to fit the kernel's limit, 103 bytes on macOS and 107 on Linux; `up`,
+`serve` and `doctor` say so when it does not. Every example at once: `make examples`.
+
+The commands, grouped as `vpd --help` lists them:
+
+| Group | Commands |
+| --- | --- |
+| Daemon | `up`, `down`, `serve`, `status`, `doctor` |
+| Sessions | `run`, `start`, `ls`, `attach`, `stop`, `approve`, `deny` |
+| Pairing | `pair`, `peers ls`, `peers revoke` |
+| Agents | `claude-token`: store a Claude Code token (from `claude setup-token`, read from stdin) in the daemon home, 0600, for the sandboxed `claude-code` runner |
 
 ## Use cases
 
@@ -128,8 +187,9 @@ Without `--home` or `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. E
   Pairing and every request stay end to end: [`pair-relay`](examples/ts/pair-relay/main.ts).
 - **Stream Claude Code live.** A viewer starts a `claude-code` session and streams partial and final messages, tool
   calls, usage and exit: [`claude-code-stream`](examples/ts/claude-code-stream/main.ts).
-- **Approve tool calls remotely.** A viewer allows one tool call and denies another. Each answer is bound to the
-  `action_digest` the human saw, so an answer for a different action is refused:
+- **Approve tool calls remotely.** A viewer allows one tool call and denies another. Every approval carries an
+  `action_digest` of the exact action. An answer that sends a digest must match it, or it is refused and the
+  approval stays open; the digest is required only when the action was too large to show inline:
   [`approval-round-trip`](examples/ts/approval-round-trip/main.ts).
 - **Survive a crash.** The daemon dies mid-session; a new one opens the same home, marks the session interrupted
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:
@@ -144,9 +204,14 @@ in every Noise handshake (IK and IKpsk1 on WebCrypto, tested against the officia
 Unix socket with a 0600 token; approvals fail closed.
 
 By default every process a runner starts runs in an OS sandbox: `sandbox-exec` with a generated profile on macOS,
-bubblewrap on Linux. Children cannot read or write the daemon's home (keys, token, socket), Console's and the
-viewer's homes, or browser profiles. They write only to the session's cwd, temp and the runner's own state. Shell
-startup files, `~/.ssh`, git config, launch agents, systemd units and PATH directories are write-protected.
+bubblewrap on Linux. This is child isolation mode `home`, the default, which `vpd status` reports as
+`Isolation home`: children cannot read or write the daemon's home (keys, token, socket), Console's and the viewer's
+homes, or browser profiles. They write only to the session's cwd, temp and the runner's own state. Shell startup
+files, `~/.ssh`, git config, launch agents, systemd units and PATH directories are write-protected. Mode `none`
+turns the sandbox off, and `vpd status` warns about it.
+
+A blocked child gets an ordinary error, with no mention of the sandbox: on macOS a plain `Operation not permitted`;
+on Linux a denied directory looks empty and a denied file reads as empty.
 
 | | macOS | Linux |
 | --- | --- | --- |
@@ -170,8 +235,11 @@ Known gaps, stated plainly:
 - **Debugger attach** with Developer Mode on has not been tested inside the macOS profile (task ports are denied).
 - **The real Claude Code inside the sandbox** is covered only by an opt-in pre-release check (`make live-claude`),
   which is not part of `make check` or CI. The test suite never calls a model.
-- Agents can read your cloud and tool credentials unless you set `sandbox.denyCredentials`, and can edit anything
-  under their cwd, including `.git/config`.
+- **Credentials are readable by default**, including your `~/.ssh` private keys and cloud and tool credentials
+  (write-protected, not hidden). Set `sandbox.denyCredentials: true` to deny reading them. Agents can also edit
+  anything under their cwd, including `.git/config`.
+- **macOS command lines are visible**: a child can read the argv of your other processes, the daemon's included
+  (no PID isolation; `KERN_PROCARGS2`), though not their environment. Never put a secret in a command line.
 
 The sandbox reduces risk; it is not a boundary for agents you do not trust. For those, run the daemon as a separate
 OS user, or in a VM or container. The full model, every rule and every gap: [docs/security.mdx](docs/security.mdx).
@@ -180,9 +248,9 @@ Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 ## How it fits with Viewport
 
 Viewport is a set of small open-source packages for building agents you can trust. The daemon is the piece that
-runs agents on real machines. Today it works with two siblings: Console builds on its viewer client
-(`@viewportai/daemon/client`), and the relay pairs with it under the shared wire contract
-([docs/reference/wire-protocol.mdx](docs/reference/wire-protocol.mdx)). In CI the relay path runs against
+runs agents on real machines. It is designed to work with two siblings: the Viewport Console uses its viewer client
+(`@viewportai/daemon/client`; those tests live in the console repo), and the relay pairs with it under the shared
+wire contract ([docs/reference/wire-protocol.mdx](docs/reference/wire-protocol.mdx)). In CI the relay path runs against
 `createTestRelay()`, an in-process relay speaking the real relay frames; an opt-in local test runs against a real
 relay build. The daemon depends on none of the other packages.
 
@@ -207,9 +275,8 @@ relay build. The daemon depends on none of the other packages.
 
 ## Background
 
-Viewport started in early 2026. The daemon (0.32.0) is part of the v0.1 rebuild: a set of small, composable primitives for
-building agents that act, distilled from patterns the author built while leading an agent platform. They are
-designed to work alone or together.
+I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
+shaped by what I learned leading an agent platform in production.
 
 ## Status
 
@@ -222,7 +289,7 @@ v0.1 rebuild, unreleased (daemon 0.32.0).
 | Server: local socket, direct channel, pairing, peers, backpressure | Built |
 | Viewer client (browser-safe) and relay client | Built |
 | CLI `viewport-daemon` / `vpd` | Built |
-| Child sandbox on macOS and Linux | In review |
+| Child sandbox on macOS and Linux | Built, under review |
 | Viewer auto-reconnect, CLI QR codes, `service install`, `logs` | Planned |
 | Runners: `codex`, `gemini-cli` | Planned |
 | Network isolation by default, brokered egress (v0.2) | Planned |

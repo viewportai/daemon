@@ -43,9 +43,13 @@ for await (const message of session.messages()) {
   console.log(`${message.role}: ${message.content}`);
 }
 const { status, exitCode, events } = await session.result();
+const asked = new Map<string, string>();
 for (const event of events) {
-  if (event.type === "tool_call" && event.status !== "started") {
-    console.log(`tool ${event.tool_name} ${JSON.stringify(event.args.command)}: ${event.status}`);
+  if (event.type === "approval_requested") {
+    asked.set(event.approval_id, `${event.action.tool_name} ${JSON.stringify(event.action.args.command)}`);
+  }
+  if (event.type === "approval_resolved") {
+    console.log(`approval ${asked.get(event.approval_id)}: ${event.decision} (by ${event.resolved_by})`);
   }
 }
 console.log(`session ${status}, exit code ${exitCode}`);
@@ -53,6 +57,8 @@ console.log(`session ${status}, exit code ${exitCode}`);
 
 assert.equal(status, "exited");
 assert.equal(exitCode, 0);
+const decisions = events.flatMap((e) => (e.type === "approval_resolved" ? [e.decision] : []));
+assert.deepEqual(decisions, ["allow", "deny"]);
 const tools = events.flatMap((e) => (e.type === "tool_call" && e.status !== "started" ? [e.status] : []));
 assert.deepEqual(tools, ["completed", "failed"]);
 

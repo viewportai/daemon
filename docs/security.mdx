@@ -21,7 +21,8 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
 - **Roles.** `viewer`, `controller` and `owner` (the local token) are fixed per connection; a request outside the
   role fails with `daemon.forbidden`.
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
-  `localApprovals: true`. `action_digest` binds an answer to what the human saw. See [Approvals](./approvals.mdx).
+  `localApprovals: true`. An answer that carries an `action_digest` must match the action, or it is refused; the
+  digest is required only for an action too large to send inline. See [Approvals](./approvals.mdx).
 - **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value contains a known secret is dropped, whatever its name
   and wherever the secret sits in the value (`Authorization=Bearer <token>`, a URL with `?t=<token>`, a JSON blob):
   `serve()` registers the local token and the relay token, `connectRelay()` registers its daemon and viewer

@@ -10,7 +10,6 @@
       "*.json",
       "!**/node_modules",
       "!**/dist",
-      "!legacy",
       "!spec/schemas",
       "!coverage"
     ]

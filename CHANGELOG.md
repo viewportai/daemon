@@ -18,18 +18,18 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   restart-interrupted sessions that are never re-run.
 - Runners: `command` (a real PTY through node-pty, pipes fallback) and `claude-code` (Claude Agent SDK, approvals
   through `canUseTool`, multi-turn resume).
-- Child sandbox, on by default (`child_isolation: "home"`): `sandbox-exec` on macOS and bubblewrap on Linux. Deny
-  roots for the daemon, Console and viewer homes and browser profiles; writes only to the cwd, temp and runner
-  state; persistence locations write-protected; deny-by-default executables, Mach services and unix sockets on
-  macOS; PID and IPC namespaces on Linux; stop sweeps detached children; fails closed with the one-command fix.
-  `sandbox.network: "none"` (`--sandbox-network none`) as an owner opt-in.
+- Child sandbox (built, under review), on by default (`child_isolation: "home"`): `sandbox-exec` on macOS and
+  bubblewrap on Linux. Deny roots for the daemon, Console and viewer homes and browser profiles; writes only to the
+  cwd, temp and runner state; persistence locations write-protected; deny-by-default executables, Mach services and
+  unix sockets on macOS; PID and IPC namespaces on Linux; stop sweeps detached children; fails closed with the
+  one-command fix. `sandbox.network: "none"` (`--sandbox-network none`) as an owner opt-in.
 - Channel: Noise IK and IKpsk1 on WebCrypto, tested against the official vectors; single-use pairing links,
   full fingerprint confirmation, revocation.
 - Server (`serve`): local API on a 0600 Unix socket with a 0600 token, a direct WebSocket endpoint, offers, peers,
   roles, byte budgets and backpressure.
 - Relay client (`connectRelay`): registers with an origin-bound proof, reconnects with backoff and jitter.
 - Viewer client (`@viewportai/daemon/client`, browser-safe): pair by link, reconnect by key, stream and drive
-  sessions, answer approvals bound to an `action_digest`.
+  sessions, answer approvals with the `action_digest` checked when sent.
 - CLI `viewport-daemon` (alias `vpd`): `up`, `down`, `serve`, `status`, `doctor`, `run`, `start`, `ls`, `attach`,
   `stop`, `approve`, `deny`, `pair`, `peers`, `claude-token`; `--json` and stable exit codes.
 - Testing helpers (`@viewportai/daemon/testing`): scripted fake runners, a test supervisor, a fake clock,

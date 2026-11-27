@@ -20,7 +20,6 @@ coverage/
 
 # Viewport runtime
 .viewport/
-legacy/node_modules/
 *.tsbuildinfo
 
 # Scratch homes from test/sandbox/real.test.ts, left behind only when a run is killed
