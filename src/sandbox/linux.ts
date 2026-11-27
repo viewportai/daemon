@@ -19,7 +19,7 @@ export interface BwrapRules {
   shadow?: readonly { path: string; entries: readonly ShadowEntry[] }[];
   /** Real paths that exist: bound read-write. */
   write: readonly string[];
-  /** Ancestors of deny roots inside a writable tree, bound onto themselves: a mount point cannot be renamed (C1). */
+  /** Ancestors of deny roots inside a writable tree, bound onto themselves: a mount point cannot be renamed. */
   pin?: readonly string[];
   /** Real paths inside a writable tree that stay read-only. */
   readOnly: readonly string[];
@@ -130,7 +130,7 @@ export function statusFileIn(root: string): string {
 }
 
 /**
- * Remove one status file (exact path) with unlink(2) only, ignoring errors (review L-a). The status dir is writable
+ * Remove one status file (exact path) with unlink(2) only, ignoring errors. The status dir is writable
  * by sandboxed commands: whatever one put at the path (a directory, a symlink) is never recursed into or followed.
  */
 export function releaseStatus(statusFile: string): void {

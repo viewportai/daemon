@@ -141,7 +141,7 @@ describe("up and down in process", () => {
     await fs.rm(path.join(dir, "writer.lock"));
   });
 
-  test("an inherited VIEWPORT_DAEMON_TEST_RUNNERS=1 does not reach up's daemon; only --test-runners does (round 3 M4)", async () => {
+  test("an inherited VIEWPORT_DAEMON_TEST_RUNNERS=1 does not reach up's daemon; only --test-runners does", async () => {
     const dir = await home();
     const inherited = terminal({ [LEGACY_TEST_RUNNERS_ENV]: "1" }, ENTRY);
     const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], inherited);
@@ -167,7 +167,7 @@ describe("up and down in process", () => {
     expect((await cli(["serve", "--help"])).out).not.toContain("--test-runners");
   });
 
-  test("down signals only a pid tied to the daemon: lock, daemon.json and process start time must agree (round 3 L5)", async () => {
+  test("down signals only a pid tied to the daemon: lock, daemon.json and process start time must agree", async () => {
     const dir = await home();
     const up = await cli(["up", "--json", "--home", dir, "--direct", "127.0.0.1:0"], terminal({}, ENTRY));
     expect(up.code).toBe(0);

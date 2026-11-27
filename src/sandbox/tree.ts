@@ -1,5 +1,5 @@
 /**
- * The process-tree half of the macOS stop sweep (review M-a), and all of it when the kernel-attributed half
+ * The process-tree half of the macOS stop sweep, and all of it when the kernel-attributed half
  * (`sandbox_check`) is unavailable. From the moment a spawn starts, a shared poller snapshots the process table
  * and remembers every descendant of the spawn's pid by parent ancestry, with its start time. A child that is later
  * reparented to launchd is still known. At sweep time, everything remembered that is still the same process and
@@ -78,7 +78,7 @@ export class TreeRecord {
 
   /**
    * The pids to kill now: remembered descendants that are still the same process (same start time) and owned by
-   * `uid`. Never this process or its group. Process-group membership alone selects nothing (review final H1): a
+   * `uid`. Never this process or its group. Process-group membership alone selects nothing: a
    * group id outlives its processes and is reused by unrelated leaders, so a member must be a recorded descendant
    * itself, or a kernel match (see planSweep).
    */

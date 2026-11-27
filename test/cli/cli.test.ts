@@ -21,7 +21,7 @@ import { sandboxFor } from "../../src/sandbox/index.js";
 import { NO_ISOLATION_WARNING } from "../../src/server/serve.js";
 import { cleanup, cli, type Ran, serving, tempHome, terminal, until } from "./helpers.js";
 
-/** Whether this machine has the W9 sandbox backend (sandbox-exec or a working bwrap). */
+/** Whether this machine has the child sandbox backend (sandbox-exec or a working bwrap). */
 const sandboxed = sandboxFor({ env: process.env }).available;
 
 let home: string;
@@ -95,7 +95,7 @@ describe("serve and status", () => {
       runners: expect.arrayContaining([expect.objectContaining({ name: "test-script", available: sandboxed })]),
     });
     expect(ran.json[0]!.warnings).not.toContain(NO_ISOLATION_WARNING);
-    // serving() passes --test-runners: status says so loudly (round 3 M4).
+    // serving() passes --test-runners: status says so loudly.
     expect(ran.json[0]!.warnings).toContain(TEST_RUNNERS_WARNING);
     expect(daemon.t.stderr()).toContain(TEST_RUNNERS_WARNING);
     const human = await run(["status"]);
@@ -405,7 +405,7 @@ describe("pairing", () => {
     return { pairing, leave: () => sockets[0]?.close() };
   };
 
-  test("pair --confirm: a viewer leaving mid-prompt releases the offer; the next viewer is asked instead (round 3 L6)", async () => {
+  test("pair --confirm: a viewer leaving mid-prompt releases the offer; the next viewer is asked instead", async () => {
     const t = terminal();
     const running = run(["pair", "--confirm"], t);
     await until(() => t.stdout().includes("#v=1"));
@@ -442,7 +442,7 @@ describe("pairing", () => {
     client.close();
   });
 
-  test("pair --confirm: a failed pair.confirm exits with an error at once, not at expiry (round 3 L6)", async () => {
+  test("pair --confirm: a failed pair.confirm exits with an error at once, not at expiry", async () => {
     const t = terminal();
     const running = run(["pair", "--confirm"], t);
     await until(() => t.stdout().includes("#v=1"));
@@ -470,7 +470,7 @@ describe("pairing", () => {
     const stopped = await pairing;
     expect(stopped.code).toBe(EXIT.interrupted);
     expect(stopped.err).toContain("The link stays valid until");
-    // With --confirm, Ctrl-C leaves nobody to confirm: the message says the link now refuses viewers (round 3 L6).
+    // With --confirm, Ctrl-C leaves nobody to confirm: the message says the link now refuses viewers.
     const ct = terminal();
     const confirming = run(["pair", "--confirm"], ct);
     await until(() => ct.stdout().includes("#v=1"));

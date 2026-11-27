@@ -107,7 +107,7 @@ describe("output helpers", () => {
     expect(when("2026-11-25T10:37:00.123Z")).toMatch(/^2026-11-2\d \d\d:37:00$/);
   });
 
-  test("--console moves the fragment to another Console (D1)", () => {
+  test("--console moves the fragment to another Console", () => {
     const link = "http://127.0.0.1:7071/pair#v=1&k=abc&o=off_1";
     expect(rebaseLink(link, "https://console.example.com/")).toBe("https://console.example.com/pair#v=1&k=abc&o=off_1");
     expect(rebaseLink(link, "https://c.example/base?x=1")).toBe("https://c.example/base/pair#v=1&k=abc&o=off_1");

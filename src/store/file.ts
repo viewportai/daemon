@@ -26,7 +26,7 @@ import {
  *   sessions/<id>.jsonl         events, append-only, one per line
  *   intents/<sha256(key)>.json  { key, digest, session_id }
  *
- * Durability rules ported from owner-wip/2026 33b9919 (receipts.ts, terminals.ts): the record and the intent are
+ * Durability rules: the record and the intent are
  * durable before any process starts, so an unknown outcome is never re-executed; sessions found running at open
  * become `failed` with `daemon.interrupted_by_restart`.
  */

@@ -13,7 +13,7 @@ import type { Store } from "../../src/store/types.js";
 import { waitFor } from "../helpers.js";
 import { budget } from "../timing.js";
 
-// The reviewer's case (round 3, H1): 3,000 events of 60 KB in one session, read through the real fileStore.
+// A large case: 3,000 events of 60 KB in one session, read through the real fileStore.
 const COUNT = 3_000;
 const SESSION = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const AT = "2026-11-25T00:00:00.000Z";
@@ -92,7 +92,7 @@ const pipeline = (connection: Connection, tag: string) => {
   }
 };
 
-describe("fileStore reads seek through a sparse index (round 3 H1)", () => {
+describe("fileStore reads seek through a sparse index", () => {
   test("pages are exact anywhere in the log, and a read parses about one index stride, not the log", async () => {
     const parse = vi.spyOn(JSON, "parse");
     try {

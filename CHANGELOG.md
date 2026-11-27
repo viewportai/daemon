@@ -3,7 +3,7 @@
 All notable changes to `@viewportai/daemon`. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 The 0.32.0 entry is the v0.1 rebuild. The entries after it are the previous codebase's releases (up to 0.31.0,
-published from the old monorepo), kept unchanged. The rebuild ships as 0.32.0, part of the Viewport v0.1 rebuild; 0.31.x and earlier were the earlier codebase.
+published from the old monorepo), kept unchanged.
 
 ## [0.32.0] - Unreleased
 

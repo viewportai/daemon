@@ -39,7 +39,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # Children run in the W9 sandbox by default, so the suite needs a working bwrap (docs/security.mdx). Ubuntu
+      # Children run in the child sandbox by default, so the suite needs a working bwrap (docs/security.mdx). Ubuntu
       # 24.04 blocks unprivileged user namespaces through AppArmor; this is the fix the daemon's probe reports.
       - name: Install bubblewrap and allow user namespaces
         run: |

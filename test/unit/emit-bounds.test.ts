@@ -35,7 +35,7 @@ const timed = <T>(f: () => T): [T, number] => {
   return [out, performance.now() - started];
 };
 
-describe("emit owns truncation and bounds every event (round 3 M2)", () => {
+describe("emit owns truncation and bounds every event", () => {
   test("a runner cannot supply truncated or truncated_digests: one huge key or 800 keys are stripped", async () => {
     const { session, stored } = await core();
     const message = { type: "message", message_id: "msg_1", role: "assistant", content: "hi" } as const;
@@ -118,7 +118,7 @@ describe("emit owns truncation and bounds every event (round 3 M2)", () => {
     expect(shapeMs).toBeLessThan(budget(100));
   });
 
-  // Round 4: a legitimate large result is not an error. The over-limit container is emptied like shaping step 3,
+  // A legitimate large result is not an error. The over-limit container is emptied like shaping step 3,
   // its digest kept under the top-level field; the rest of the event stays. Bytes and depth stay hard refusals.
   test("args with 100k keys are collapsed to {} with a digest: the walk stops at the cap, the digest reads it once", async () => {
     const { session, stored } = await core();
@@ -183,7 +183,7 @@ describe("emit owns truncation and bounds every event (round 3 M2)", () => {
     });
   });
 
-  // L4: the walk stops at the value cap. Only the digest of the collapsed container reads all of it, once.
+  // The walk stops at the value cap. Only the digest of the collapsed container reads all of it, once.
   test("an over-limit container is walked only up to the cap, then read once for its digest", () => {
     const n = 200_000;
     let reads = 0;
@@ -203,7 +203,7 @@ describe("emit owns truncation and bounds every event (round 3 M2)", () => {
     expect(reads).toBeLessThanOrEqual(n + MAX_EVENT_VALUES + 10);
   });
 
-  // Round 4 re-review (b): the digest of a collapsed container is streamed and stops at the 8 MiB cap, instead of
+  // The digest of a collapsed container is streamed and stops at the 8 MiB cap, instead of
   // serializing the whole container first.
   test("a collapsed container past 8 MiB is refused without serializing the rest of it", () => {
     const head = Array.from({ length: MAX_EVENT_VALUES }, (_, i) => i);

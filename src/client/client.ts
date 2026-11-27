@@ -17,10 +17,11 @@ import type { Push } from "../protocol/pushes.js";
 import type { RequestOf, RequestType } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
 import { AsyncQueue } from "../util/queue.js";
+import { VERSION } from "../version.js";
 import type { PairedDaemon, PairedDaemonStore } from "./store.js";
 import { defaultTransports, type TransportFactory, type ViewerTransport } from "./transport.js";
 
-/** C4: what a viewer shows about its link to a daemon. `refused` carries the advisory claimed code (wire 4.1). */
+/** What a viewer shows about its link to a daemon. `refused` carries the advisory claimed code (wire 4.1). */
 export type ConnectionState =
   | { status: "connecting" }
   | { status: "online"; via: "direct" | "relay" }
@@ -28,20 +29,20 @@ export type ConnectionState =
   | { status: "refused"; code: string; message: string };
 
 export interface ClientOptions {
-  /** The viewer's static key (C1). Required: the client never reads or writes a default location. */
+  /** The viewer's static key. Required: the client never reads or writes a default location. */
   identity: Identity;
-  /** Where paired daemons are kept (C1). */
+  /** Where paired daemons are kept. */
   store: PairedDaemonStore;
   /** This client's name and version, sent in handshake message 1. */
   client?: ClientInfo;
-  /** Aborts this attempt (C4). */
+  /** Aborts this attempt. */
   signal?: AbortSignal;
   onState?: (state: ConnectionState) => void;
   /** Which transports to try. Default: direct when the record has `direct_url`, then relay when it has `relay_url`. */
   transports?: TransportFactory;
 }
 
-const DEFAULT_CLIENT: ClientInfo = { name: "@viewportai/daemon/client", version: "0.32.0" };
+const DEFAULT_CLIENT: ClientInfo = { name: "@viewportai/daemon/client", version: VERSION };
 
 /** A request's fields, without `type` and `id`. */
 export type RequestFields<T extends RequestType> = Omit<RequestOf<T>, "type" | "id">;
@@ -60,7 +61,7 @@ const claimedCode = (error: unknown): ErrorShape | undefined => {
   return (error.details?.reject as ErrorShape | undefined) ?? undefined;
 };
 
-/** `parsePairLink` (C2): the public name of the link decoder. Accepts a full link or `location.hash`. */
+/** `parsePairLink`: the public name of the link decoder. Accepts a full link or `location.hash`. */
 export const parsePairLink = decodePairLink;
 
 /** A connected, authenticated daemon (L3 over L2). */

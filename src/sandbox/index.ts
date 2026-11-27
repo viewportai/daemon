@@ -47,7 +47,7 @@ import {
 } from "./paths.js";
 import { lstartMs, type ProcRow, readPs, type TreeRecord, unwatchTree, watchTree } from "./tree.js";
 
-/** A stop sweep that would signal more processes than this is aborted to known descendants (review a3). */
+/** A stop sweep that would signal more processes than this is aborted to known descendants. */
 export const SWEEP_CAP = 64;
 
 export interface SweepPlan {
@@ -62,7 +62,7 @@ export interface SweepPlan {
 }
 
 /**
- * The macOS stop sweep's decision, from one process table snapshot (review a3, final H1). Targets are known
+ * The macOS stop sweep's decision, from one process table snapshot. Targets are known
  * descendants (recorded by ancestry, still the same process, owned by `uid`) plus kernel matches (`kernel`: marker
  * denied, control allowed) owned by `uid` that are known descendants or started at or after `startedAt`. Group
  * membership never selects a process. A kernel match that started earlier and is not known, or more than
@@ -149,7 +149,7 @@ export interface SandboxConfig {
   denyCredentials?: boolean;
   /**
    * More unix sockets (or directories of them) children may connect to, beyond the built-in list in
-   * `src/sandbox/allowlist.ts` and `$SSH_AUTH_SOCK`. Every other socket is refused (review H-A).
+   * `src/sandbox/allowlist.ts` and `$SSH_AUTH_SOCK`. Every other socket is refused.
    */
   allowUnixSockets?: readonly string[];
   /**
@@ -240,7 +240,7 @@ export interface Wrapped {
   release?: () => void;
   /**
    * macOS: SIGKILL every process still running in this spawn's sandbox, wherever it went (double fork, setsid,
-   * reparented to launchd). Runners call it after stop's grace (review M-a). Resolves to how many were killed.
+   * reparented to launchd). Runners call it after stop's grace. Resolves to how many were killed.
    */
   sweep?: () => Promise<number>;
   /** macOS: drop the spawn's marker once the process ended and any sweep ran. Idempotent. */
@@ -268,7 +268,7 @@ export interface Sandbox {
   readonly stopSweep: StopSweep;
   /**
    * Throws `daemon.invalid_request` for a session cwd that would make the policy meaningless: `/`, a home
-   * directory, anything inside a denied or protected root, or an ancestor of one (review C2).
+   * directory, anything inside a denied or protected root, or an ancestor of one.
    */
   checkCwd(cwd: string): void;
   /** The spawn to run instead. Identity when the mode is `"none"`. */
@@ -289,7 +289,7 @@ const unique = <T>(items: Iterable<T>): T[] => [...new Set(items)];
 export const SOCKET_SCAN_BUDGET = 2_000;
 
 /**
- * Socket files at most `depth` levels under `root` (no symlinks followed). Fails closed (review final, medium): a
+ * Socket files at most `depth` levels under `root` (no symlinks followed). Fails closed: a
  * directory below the root with more than {@link SOCKET_SCAN_BUDGET} entries is not searched but returned in `hide`,
  * to be covered whole, and so is the root itself when `hideRoot` is set (never for temp, which children write).
  */
@@ -415,7 +415,7 @@ function defaultProbe(platform: NodeJS.Platform, linux: LinuxProbeOptions): Prob
 }
 
 /**
- * The child sandbox (wire 7, W9). With `"home"` every child runs under `sandbox-exec` (macOS) or `bwrap` (Linux):
+ * The child sandbox (wire 7). With `"home"` every child runs under `sandbox-exec` (macOS) or `bwrap` (Linux):
  * no reads or writes of the daemon home, Console's home, `~/.viewport/viewer` or browser profiles; writes only to
  * the session `cwd`, the temp directory and the runner's state, never to persistence locations or the parents of a
  * denied root; on Linux a new PID namespace. Without a working backend it is unavailable and {@link Sandbox.wrap}
@@ -460,7 +460,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
   const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical]);
   // `~/.viewport` holds the daemons' homes and the runners' state dirs. A session's cwd or an allowWrite entry there
-  // could replace a runner's state dir with a symlink (review H-B); runner state itself lives there.
+  // could replace a runner's state dir with a symlink; runner state itself lives there.
   const viewportRoots = unique(homes.flatMap((h) => [path.join(h, ".viewport"), path.join(real(h), ".viewport")]));
   const strictRoots = unique([...roots, ...viewportRoots]);
   // Toolchain and package-manager roots (CACHE_ROOTS, and homes the daemon's env points elsewhere): never a cwd, and
@@ -486,7 +486,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     }
     return undefined;
   };
-  // A session cwd must be an ordinary project location (review final H2): never the home itself, a home dot-dir or
+  // A session cwd must be an ordinary project location: never the home itself, a home dot-dir or
   // dot-file, ~/Library, a toolchain root or a system dir, unless the owner's config lists it in allowCwd. Writes go
   // to the cwd, and those places run code later; a denylist of them could never be complete.
   const tempAll = unique(tempRoots(platform, env).flatMap((t) => [path.resolve(t), real(t)]));
@@ -593,7 +593,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     realpath,
   );
 
-  // macOS (review M-a): each spawn's profile denies reading its own marker file, in a dir no child may write, so
+  // macOS: each spawn's profile denies reading its own marker file, in a dir no child may write, so
   // `sandbox_check` can tell which processes belong to that spawn. Without a usable python3 there is no sweep.
   const python =
     options.sweepHelper !== undefined
@@ -605,7 +605,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     platform === "linux" ? "namespace" : platform !== "darwin" ? "none" : python ? "kernel" : "process-tree";
   let markDir: string | undefined;
   /**
-   * macOS (review M-a, a3 C1): a per-spawn marker the profile denies and a per-spawn control file it allows, both
+   * macOS: a per-spawn marker the profile denies and a per-spawn control file it allows, both
    * with random names, in a dir no child may write. Only a process in this spawn's sandbox is denied the marker but
    * allowed the control: other app sandboxes deny both, other spawns allow both.
    */
@@ -718,7 +718,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const dirs = [spec.cwd, ...temp, ...extraWrite];
     const prefixes: string[] = [];
     for (const w of state.writable ?? []) {
-      // Runner state passes the same checks as allowWrite (review H-B): a state dir that resolves to $HOME, a
+      // Runner state passes the same checks as allowWrite: a state dir that resolves to $HOME, a
       // protected tree or a parent of one is refused, whatever the runner meant.
       const p = typeof w === "string" ? w : w.prefix;
       const why = refusal(p, false);
@@ -805,7 +805,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         }),
       }));
     const exists = (p: string) => isDirectory(p) !== undefined;
-    // Unix sockets of servers outside the sandbox (review H-A): bwrap cannot filter connect(2), so their
+    // Unix sockets of servers outside the sandbox: bwrap cannot filter connect(2), so their
     // locations are hidden. Allowlisted sockets stay, and are bound back when they sit in a hidden directory.
     const allowed = new Set(socketAllow.map((a) => a.path));
     const isAllowed = (p: string) => allowed.has(p) || socketAllow.some((a) => a.directory && within(p, a.path));

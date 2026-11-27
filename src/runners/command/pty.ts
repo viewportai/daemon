@@ -58,7 +58,7 @@ export interface PtySpec {
   rows: number;
 }
 
-/** A real terminal (ported from owner-wip/2026 33b9919 task-runner/terminal.ts), streaming into events. */
+/** A real terminal (ported from an earlier task runner by the author), streaming into events. */
 export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerProcess {
   const wrapped = io.sandbox.wrap({
     command: resolveCommand(spec.command, io.env, spec.cwd),
@@ -90,7 +90,7 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
   const done = new Promise<RunnerExit>((resolve) => {
     handle.onExit(({ exitCode, signal }) => {
       exited = true;
-      // Leftovers in the spawn's sandbox go when the command exits on its own (review a3 M1), then the marker.
+      // Leftovers in the spawn's sandbox go when the command exits on its own, then the marker.
       const cleanup = stopping
         ? Promise.resolve()
         : (wrapped.sweep?.() ?? Promise.resolve(0)).catch(() => 0).finally(() => wrapped.dispose?.());

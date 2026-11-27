@@ -23,7 +23,7 @@ export class SessionCore {
   #flushing: Promise<void> | undefined;
   /**
    * Seqs of events whose append failed (the store cut back any partial write). The next append first writes an error
-   * placeholder for each, so the log never has a gap and a restart never drops what comes after (round 4).
+   * placeholder for each, so the log never has a gap and a restart never drops what comes after.
    */
   #lost: { from: number; to: number } | undefined;
   readonly #listeners = new Set<EventListener>();
@@ -246,7 +246,7 @@ function lostPlaceholders(lost: { from: number; to: number }, at: string): Sessi
   return out;
 }
 
-/** One stored event encodes to at most this much JSON (round 3 M2). A bigger one is stored as an error event. */
+/** One stored event encodes to at most this much JSON. A bigger one is stored as an error event. */
 export const MAX_STORED_EVENT_BYTES = 8 * 1024 * 1024;
 /**
  * At most this many JSON values (object entries and array items) in one event, so shaping it stays cheap. Over it,

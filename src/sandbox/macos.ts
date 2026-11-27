@@ -37,7 +37,7 @@ export interface SbplRules {
   protect?: readonly string[];
   /**
    * Exact paths never written: every ancestor of a deny or protected root. Renaming, unlinking or replacing a
-   * parent would move the root out from under its path rule (review C1); SBPL matches paths, not inodes.
+   * parent would move the root out from under its path rule; SBPL matches paths, not inodes.
    */
   ancestors?: readonly string[];
   /**
@@ -60,13 +60,13 @@ const list = (paths: readonly string[], filter: string): string =>
   paths.map((p) => `(${filter} ${sbplString(p)})`).join("\n  ");
 
 /**
- * Ways to have something started outside this sandbox on the child's behalf (review K1): LaunchServices
+ * Ways to have something started outside this sandbox on the child's behalf: LaunchServices
  * (`open x.app` runs the app unsandboxed) and Apple Events to other apps (Finder, Terminal, System Events).
  */
 export const LAUNCH_DENIES = ["(deny lsopen)", "(deny appleevent-send)"] as const;
 
 /**
- * Reaching other processes (review a3 M3 and lows): no task ports (debugger-style control of another process), and
+ * Reaching other processes: no task ports (debugger-style control of another process), and
  * signals only to processes in this same sandbox (its own children; terminal job control is the kernel's, not a
  * signal the child sends). Debugger attach with Developer Mode on is untested.
  */
@@ -127,7 +127,7 @@ export function sandboxExecArgv(profile: string, command: string, args: readonly
 }
 
 /**
- * Lists the processes whose sandbox denies reading `marker` (review M-a). Each macOS spawn denies reading its own
+ * Lists the processes whose sandbox denies reading `marker`. Each macOS spawn denies reading its own
  * marker file, so the kernel itself says which processes belong to that spawn: this holds after a double fork,
  * setsid or reparenting to launchd, and the child cannot opt out. Uses libproc and libsandbox's `sandbox_check`
  * through the Command Line Tools' python3 (ctypes). Prints one pid per line.

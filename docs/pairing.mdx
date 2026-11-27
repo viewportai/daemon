@@ -122,6 +122,14 @@ The viewer code does not change. The default transports try the record's direct 
 The relay token is an operator credential that decides who may use the relay at all. It grants no access to any
 daemon: only a paired key does.
 
+The example uses the in-process stand-in by default. To run it against a real relay that admits daemons and viewers
+with one token, set both variables; the stand-in is skipped and pairing and streaming are checked the same way:
+
+```bash
+VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
+  corepack pnpm exec tsx examples/ts/pair-relay/main.ts
+```
+
 ## Revoking
 
 `server.revoke(peerId)` (the `peers.revoke` request) removes the peer and closes its channels. A peer can remove

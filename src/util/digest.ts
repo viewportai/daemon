@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-/** Deterministic JSON: object keys sorted, `undefined` members dropped (FOUNDATIONS 2.1 stableJson). */
+/** Deterministic JSON: object keys sorted, `undefined` members dropped. */
 export function stableJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) =>
     v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array)

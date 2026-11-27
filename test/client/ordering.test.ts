@@ -35,7 +35,7 @@ function fakeClient(answer: (type: string, fields: Record<string, unknown>) => u
 const record = (seq: number, event: Record<string, unknown>) => ({ session_id: SES, seq, at: AT, event });
 const out = (seq: number) => record(seq, { type: "output", stream: "stdout", data: `o${seq}` });
 
-describe("RemoteSession.events ordering (final review L4)", () => {
+describe("RemoteSession.events ordering", () => {
   test("a lagged fill is merged in seq order, never below a seq already yielded", async () => {
     const { client, push } = fakeClient((type, fields) => {
       if (type === "session.subscribe") return { session: {}, earliest_seq: 1, latest_seq: 0 };
@@ -80,7 +80,7 @@ describe("RemoteSession.events ordering (final review L4)", () => {
   });
 });
 
-describe("approval fetch checks (final review L4)", () => {
+describe("approval fetch checks", () => {
   const page = (over: Record<string, unknown>) => ({
     approval_id: "apr_01JDQ7ZZZZZZZZZZZZZZZZZZZZ",
     action_digest: `sha256:${"a".repeat(64)}`,

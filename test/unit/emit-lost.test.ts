@@ -9,7 +9,7 @@ import { SessionCore } from "../../src/session-core.js";
 import { fileStore } from "../../src/store/file.js";
 import type { Store } from "../../src/store/types.js";
 
-// Round 4 re-review: a failed append consumed its seqs, the next batch left a gap in the log, and the tail rule cut
+// Regression: a failed append consumed its seqs, the next batch left a gap in the log, and the tail rule cut
 // that next (successfully written) event on restart. Now the lost seqs are written as error placeholders first.
 const SES = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const noop = () => {};
@@ -37,7 +37,7 @@ async function failWrites(dir: string, count: number) {
   }
 }
 
-describe("a failed append never leaves a seq gap (round 4 re-review)", () => {
+describe("a failed append never leaves a seq gap", () => {
   for (const failures of [1, 2]) {
     test(`${failures} failed write(s), a successful append, a restart: every appended event survives`, async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-lost-"));

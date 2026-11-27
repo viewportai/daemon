@@ -13,7 +13,7 @@ import { createTestSupervisor, exit, fakeRunner, type TestSupervisor } from "../
 import { waitFor } from "../helpers.js";
 import { cleanup, LocalClient, tempHome } from "./helpers.js";
 
-// Round 4 M: claude-code emits stderr one pipe read at a time (up to 64 KiB), so one output event could encode to
+// Regression: claude-code emits stderr one pipe read at a time (up to 64 KiB), so one output event could encode to
 // 65,692 bytes. Its live push was skipped and session.events threw at that seq, wedging replay. emit now splits it.
 const closers: (() => unknown)[] = [];
 afterEach(async () => {
@@ -51,7 +51,7 @@ async function setup() {
   return { owner };
 }
 
-describe("emit splits oversized output events (round 4 M)", () => {
+describe("emit splits oversized output events", () => {
   test("a 200 KiB stderr chunk: every push fits 32 KiB, seqs are consecutive, replay pages through", async () => {
     const { owner } = await setup();
     const { session } = (await owner.ok("session.start", { runner: "raw", cwd: "/tmp" })) as {
@@ -95,7 +95,7 @@ describe("emit splits oversized output events (round 4 M)", () => {
   }, 30_000);
 });
 
-describe("session.events never wedges on an event that cannot fit (round 4 M)", () => {
+describe("session.events never wedges on an event that cannot fit", () => {
   test("an oversized event stored before the fix is skipped with a warning; paging continues past it", async () => {
     const dir = await tempHome();
     closers.push(() => cleanup(dir));

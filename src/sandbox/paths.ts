@@ -176,7 +176,7 @@ export function uniqueReal(paths: readonly string[], realpath?: (p: string) => s
 /**
  * Files and directories that run code later, outside the sandbox: login and shell startup files, launch agents and
  * user units, git config (hooks paths, fsmonitor), Claude Code's own config, the user's own bin dirs on PATH. Children never write them, whatever
- * the cwd (review C2). Relative to each home; `{config}` as in {@link expandUnderHome}.
+ * the cwd. Relative to each home; `{config}` as in {@link expandUnderHome}.
  */
 export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", readonly string[]>> = {
   common: [
@@ -196,7 +196,7 @@ export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", r
     ".ssh",
     ".claude",
     ".claude.json",
-    ".local/bin", // on PATH: a binary planted here runs as you later (review H-B)
+    ".local/bin", // on PATH: a binary planted here runs as you later
     "bin",
   ],
   darwin: ["Library/LaunchAgents", "Library/Application Support/com.apple.backgroundtaskmanagementagent"],
@@ -212,7 +212,7 @@ export const PERSISTENCE_PATHS: Readonly<Record<"common" | "darwin" | "linux", r
 };
 
 /**
- * Toolchain locations that run code later (review a3 H1): shims, installed versions, global bin dirs and the env
+ * Toolchain locations that run code later: shims, installed versions, global bin dirs and the env
  * files shells source. Writing one plants a binary ahead of the real one on PATH, or a line in a sourced file.
  * Relative to each home. Caches next to them (`~/.cargo/registry`, `~/.bun/install/cache`) stay allowable.
  */
@@ -271,7 +271,7 @@ export function persistencePaths(platform: NodeJS.Platform, homes: readonly stri
   ];
   const out = homes.flatMap((home) => [...relative, ...TOOLCHAIN_PATHS].map((r) => expandUnderHome(r, home, env)));
   out.push(...pathProtect(env.PATH, homes));
-  // A custom Claude Code config dir is Claude Code's own config, wherever it lives (review M-b).
+  // A custom Claude Code config dir is Claude Code's own config, wherever it lives.
   if (env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)) out.push(path.resolve(env.CLAUDE_CONFIG_DIR));
   return out;
 }

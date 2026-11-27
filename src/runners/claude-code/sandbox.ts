@@ -21,7 +21,7 @@ export function claudeConfigDir(home: string, daemonHome: string | undefined): s
 }
 
 /**
- * Claude Code under the sandbox runs with its own `CLAUDE_CONFIG_DIR` (review H2). Your `~/.claude` and
+ * Claude Code under the sandbox runs with its own `CLAUDE_CONFIG_DIR`. Your `~/.claude` and
  * `~/.claude.json` stay read-only, so an agent cannot plant hooks, MCP servers, plugins or instructions that run the
  * next time you start `claude` yourself. Your `settings.json` and `CLAUDE.md` are copied in read-only at every
  * spawn. Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
@@ -42,7 +42,7 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome, denied }
     fs.rmSync(dest, { force: true }); // a symlink planted here is removed, never followed
     const from = path.join(source, name);
     if (fs.existsSync(from) && fs.statSync(from).isFile()) {
-      // A source that links into a deny root (the daemon token, say) would hand it to Claude Code (review M-b).
+      // A source that links into a deny root (the daemon token, say) would hand it to Claude Code.
       const real = fs.realpathSync(from);
       const hidden = denied.find((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
       if (hidden) refuse(config, `${from} resolves into ${hidden}, which agents may not read`);
@@ -68,7 +68,7 @@ const refuse = (dir: string, why: string): never => {
 };
 
 /**
- * Create `leaf` and every directory from `top` down to it, and check each one (review H-B): a real directory, not a
+ * Create `leaf` and every directory from `top` down to it, and check each one: a real directory, not a
  * symlink, owned by this user; `leaf` itself is 0700. A child that could write one of them may have replaced it
  * with a symlink to `$HOME`, which would make the whole target writable.
  */

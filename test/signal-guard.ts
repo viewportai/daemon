@@ -1,5 +1,5 @@
 /**
- * Vitest setup (every test file): no test may signal a process it did not create (review a3, final review). The
+ * Vitest setup (every test file): no test may signal a process it did not create. The
  * guard (test/signal-guard-core.mjs) wraps `process.kill` and `child_process` in the worker, so it covers daemon
  * code (`sendSignal` calls `process.kill`) and tests alike. A real signal goes through only to this process, a
  * descendant of it (by parent ancestry, at the moment of the signal), a pid a test registered with

@@ -29,7 +29,7 @@ export async function createIdentity(options: { extractable?: boolean } = {}): P
   return withB64(await generateKeyPair(options));
 }
 
-/** The identity for a fixed raw private key. Public only through `./testing` (accepted review 20). */
+/** The identity for a fixed raw private key. Public only through `./testing`. */
 export async function identityFromPrivateKey(
   privateKey: Uint8Array,
   options: { extractable?: boolean } = {},

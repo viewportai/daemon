@@ -1,5 +1,5 @@
-// The signal guard's core, plain JavaScript so any node process can load it with `--import` (review a3 and final
-// review). No test, and no daemon a test spawns, may signal a process it did not create, or run a kill-type command.
+// The signal guard's core, plain JavaScript so any node process can load it with `--import`. No test, and no
+// daemon a test spawns, may signal a process it did not create, or run a kill-type command.
 // `install(report)` wraps process.kill and child_process; `report(message)` records each refusal, which is also
 // thrown. The command matching is a tripwire against accidental pattern kills, not a sandbox: a determined script
 // could still reach a signal some other way.
@@ -122,7 +122,7 @@ export function spawnRefusal(file, args = [], shell = false) {
 const guardFlag = () => process.env.VPD_SIGNAL_GUARD_IMPORT;
 
 /**
- * Keep the guard in a child whose env a caller replaced (review final, M3): an explicit `env` gets the guard's
+ * Keep the guard in a child whose env a caller replaced: an explicit `env` gets the guard's
  * --import prepended to its NODE_OPTIONS, and the refusal log path, so it can never be dropped by accident.
  */
 function withGuard(options) {

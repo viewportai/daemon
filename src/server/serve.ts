@@ -24,6 +24,7 @@ import type { ResultDataOf } from "../protocol/results.js";
 import type { Supervisor } from "../supervisor.js";
 import { deferred } from "../util/queue.js";
 import { socketPathTooLong } from "../util/socket-path.js";
+import { VERSION } from "../version.js";
 import { Connection, type Hub, type OfferHooks } from "./connection.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
@@ -32,7 +33,7 @@ import { bearerMatches, loadOrCreateToken } from "./token.js";
 import { EventRecordCache, shapeInfo } from "./wire.js";
 
 /** The daemon version reported in `hello` and handshake message 2. */
-export const DAEMON_VERSION = "0.32.0";
+export const DAEMON_VERSION = VERSION;
 
 /** What `pair --confirm` shows the operator (wire 5.3): both full fingerprints, compared in groups of 4. */
 export interface PairConfirmRequest {
@@ -76,7 +77,7 @@ export interface ServeOptions {
   /** wire 3.5 outbound thresholds. Defaults 4 MiB (stop output), 1 MiB (resume), 16 MiB (close). */
   backpressure?: Partial<BackpressureLimits>;
   /**
-   * Sets the supervisor's child sandbox mode (wire 7, W9; `supervisor.configureSandbox`). Default: the supervisor's,
+   * Sets the supervisor's child sandbox mode (wire 7; `supervisor.configureSandbox`). Default: the supervisor's,
    * which defaults to `"home"`. `hello` reports the mode; `"none"` also warns at startup. An explicit `"home"` without
    * a working backend fails with `daemon.runner_unavailable`; the default only makes every runner unavailable.
    */
@@ -393,7 +394,7 @@ class Server implements DaemonServer {
     const { peerId, remoteStatic, name } = viewer;
     const left = () => new DaemonError("channel.protocol_error", "The viewer left before the pairing was committed.");
     if (pipe.closed) throw left();
-    // Mid-redeem, nothing prunes this offer's waiter or hooks (round 3 L3): a rollback revives it with its
+    // Mid-redeem, nothing prunes this offer's waiter or hooks: a rollback revives it with its
     // --confirm hook, so the next redeemer is asked about too.
     this.#redeeming.add(offer.offerId);
     try {
@@ -446,7 +447,7 @@ class Server implements DaemonServer {
     pipe: FramePipe,
   ): Promise<void> {
     const controller = new AbortController();
-    // The viewer leaving mid-prompt cancels the question (round 3 L6): the offer was never redeemed, so it stays
+    // The viewer leaving mid-prompt cancels the question: the offer was never redeemed, so it stays
     // unused and the next viewer can be asked. FramePipe has no close event; its `closed` flag is polled.
     let watcher: ReturnType<Clock["setTimeout"]> | undefined;
     let viewerLeft = false;
@@ -605,8 +606,8 @@ class Server implements DaemonServer {
   }
 
   /**
-   * Forget waiters of offers that expired, were cancelled or were used elsewhere (final review L3). Never an offer
-   * mid-redeem: it is marked used until its commit either finishes or is rolled back (round 3 L3).
+   * Forget waiters of offers that expired, were cancelled or were used elsewhere. Never an offer
+   * mid-redeem: it is marked used until its commit either finishes or is rolled back.
    */
   #prunePending(): void {
     for (const offerId of [...this.#pending.keys()]) {
@@ -698,7 +699,7 @@ class Server implements DaemonServer {
       this.#track(connection);
       connection.receive(first);
       for (;;) {
-        await connection.ready(); // at 32 requests in flight, stop reading (final review M3)
+        await connection.ready(); // at 32 requests in flight, stop reading
         const text = await channel.receive();
         if (text === undefined) break;
         connection.receive(text);
@@ -725,7 +726,7 @@ class Server implements DaemonServer {
     });
     httpServer.on("upgrade", (req, socket, head) => {
       if (pathOf(req.url) !== "/v1/connect") return refuse(socket, 404);
-      // Unauthenticated handshakes are cheap to open and cost the daemon a slot each: cap them (final review L2).
+      // Unauthenticated handshakes are cheap to open and cost the daemon a slot each: cap them.
       const address = req.socket.remoteAddress ?? "";
       const total = this.#o.pendingHandshakes?.total ?? MAX_PENDING_HANDSHAKES;
       const perAddress = this.#o.pendingHandshakes?.perAddress ?? MAX_PENDING_HANDSHAKES_PER_ADDRESS;
@@ -951,7 +952,7 @@ export const NO_ISOLATION_WARNING =
   "reads them can approve its own tool calls. Run agents you do not trust under a separate OS user. See docs/security.mdx.";
 let warnedNoIsolation = false;
 
-/** Said once per process, on the logger and as a process warning, when the W9 sandbox is turned off (wire 7). */
+/** Said once per process, on the logger and as a process warning, when the child sandbox is turned off (wire 7). */
 function warnNoIsolation(logger: Logger, home: string | undefined): void {
   logger.warn(NO_ISOLATION_WARNING, { child_isolation: "none", ...(home ? { home } : {}) });
   if (warnedNoIsolation) return;

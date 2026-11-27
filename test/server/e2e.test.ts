@@ -253,7 +253,7 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     expect(server.peers().map((p) => p.peer_id)).not.toContain(asked.peer_id);
   });
 
-  test("confirm: a viewer flooding while message 1 is held is not buffered without bound (re-review M5)", async () => {
+  test("confirm: a viewer flooding while message 1 is held is not buffered without bound", async () => {
     const sockets: WsSocket[] = [];
     class Captured extends WsSocket {
       constructor(url: string) {
@@ -283,7 +283,7 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     socket.close();
   });
 
-  test("confirm: one prompt per offer; a second viewer racing the first is refused (re-review L6)", async () => {
+  test("confirm: one prompt per offer; a second viewer racing the first is refused", async () => {
     const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
     const first = pairNew(await viewer(), data.link as string);
     const asked = await owner.until((m) => m.type === "pair.pending" && m.offer_id === data.offer_id);
@@ -304,7 +304,7 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
   });
 
   for (const leaveAfter of ["redeem", "add"] as const) {
-    test(`a viewer that leaves during ${leaveAfter === "redeem" ? "the offer redeem" : "the peer write"} is rolled back (re-review L6)`, async () => {
+    test(`a viewer that leaves during ${leaveAfter === "redeem" ? "the offer redeem" : "the peer write"} is rolled back`, async () => {
       // A known key re-pairing with a new role: the rollback must restore its earlier record, not delete it.
       const v = await viewer();
       (await pairNew(v, await offer("viewer"))).close();
@@ -348,7 +348,7 @@ describe("pair.offer watch and confirm over the local socket (wire 3.3, 5.3)", (
     });
   }
 
-  test("confirm: an owner pair.offer between redeem and rollback keeps the offer's --confirm hook (round 3 L3)", async () => {
+  test("confirm: an owner pair.offer between redeem and rollback keeps the offer's --confirm hook", async () => {
     const data = await owner.ok("pair.offer", { direct_url: server.directUrl, confirm: true });
     const link = decodePairLink(data.link as string);
     const v = await viewer();

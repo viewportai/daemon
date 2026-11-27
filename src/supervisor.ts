@@ -59,7 +59,7 @@ export interface SupervisorOptions {
   /** Use this identity instead of loading or creating one. */
   identity?: Identity | Promise<Identity>;
   /**
-   * The child sandbox (wire 7, W9). Default `childIsolation: "home"`: every child runs under `sandbox-exec` (macOS)
+   * The child sandbox (wire 7). Default `childIsolation: "home"`: every child runs under `sandbox-exec` (macOS)
    * or `bwrap` (Linux), and without one every runner is unavailable. `{ childIsolation: "none" }` opts out.
    */
   sandbox?: Omit<SandboxOptions, "daemonHome" | "env">;
@@ -379,7 +379,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
     const runnerOptions = Object.fromEntries(Object.entries(options).filter(([k]) => !COMMON_KEYS.has(k)));
     const parsed = runner.parseOptions ? runner.parseOptions(runnerOptions) : runnerOptions;
     const cwd = path.resolve(common.cwd ?? process.cwd());
-    sandbox.checkCwd(cwd); // review C2: never $HOME, /, or a parent of a denied or protected root
+    sandbox.checkCwd(cwd); // never $HOME, /, or a parent of a denied or protected root
     // Secrets every runner holds are scrubbed from all children; the starting runner may refuse (unauthenticated).
     for (const r of this.#registry.all()) {
       const pre = r.preflight?.(this.#context(common.env));

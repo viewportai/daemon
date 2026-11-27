@@ -3,8 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 /**
- * Durable file primitives for a directory with one exclusive writer. Ported from the owner's task runner
- * receipts (owner-wip/2026 33b9919): temp file opened `wx` 0600, fsync, rename, then fsync the directory.
+ * Durable file primitives for a directory with one exclusive writer. Temp file opened `wx` 0600, fsync, rename, then fsync the directory.
  */
 
 /** Create `dir` (and parents) owner-only, and tighten it if it already existed. */

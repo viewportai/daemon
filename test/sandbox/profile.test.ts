@@ -212,13 +212,13 @@ describe("sandboxFor", () => {
     expect(profile).toContain(sub(config));
     expect(profile).toContain(lit(path.join(config, "settings.json")));
     expect(profile).toContain(sub(path.join(dir, "real-daemon")));
-    // C1: every parent of a denied root is write-denied as an exact path, up to /.
+    // Every parent of a denied root is write-denied as an exact path, up to /.
     for (const a of [dir, path.dirname(dir), home, "/", path.join(dir, "daemon-link")])
       expect(profile).toContain(lit(a));
     for (const a of [path.join(home, ".viewport"), path.join(home, "Library", "Application Support")]) {
       expect(profile).toContain(lit(a));
     }
-    // C2: persistence locations are write-denied trees whatever the allow roots say.
+    // Persistence locations are write-denied trees whatever the allow roots say.
     for (const p of [".zshrc", ".bashrc", ".gitconfig", ".claude", ".claude.json", "Library/LaunchAgents"]) {
       expect(profile).toContain(sub(path.join(home, p)));
     }
@@ -227,7 +227,7 @@ describe("sandboxFor", () => {
     expect(at(sub(path.join(home, ".zshrc")))).toBeGreaterThan(at(sub(cwd)));
   });
 
-  test("C2: cwd and allowWrite may not be /, a home, inside a protected root, or a parent of one", () => {
+  test("cwd and allowWrite may not be /, a home, inside a protected root, or a parent of one", () => {
     const dir = tmp();
     const home = path.join(dir, "home");
     fs.mkdirSync(path.join(home, "proj"), { recursive: true });
@@ -261,7 +261,7 @@ describe("sandboxFor", () => {
     expect(sandboxFor({ childIsolation: "none" }).checkCwd("/")).toBeUndefined();
   });
 
-  test("H1: toolchain dirs and the daemon's PATH are protected; caches beside them stay allowable", () => {
+  test("toolchain dirs and the daemon's PATH are protected; caches beside them stay allowable", () => {
     const dir = tmp();
     const home = path.join(dir, "home");
     for (const d of [".cargo/bin", ".cargo/registry", ".bun/bin", "proj", "tools/node/bin"]) {
@@ -295,7 +295,7 @@ describe("sandboxFor", () => {
     }
   });
 
-  test("final H2: a cwd must be an ordinary location; toolchain roots and their parents are never allowWrite", () => {
+  test("a cwd must be an ordinary location; toolchain roots and their parents are never allowWrite", () => {
     const home = path.join(tmp(), "home");
     fs.mkdirSync(home, { recursive: true });
     const warned: unknown[] = [];
@@ -315,7 +315,7 @@ describe("sandboxFor", () => {
         { path: path.join(home, ".cargo", "registry") },
       ],
     ]);
-    // The reviewer's plant locations, as a session cwd: all refused without sandbox.allowCwd.
+    // Locations that run planted code later, as a session cwd: all refused without sandbox.allowCwd.
     const sandbox = sandboxFor(base);
     const plants = [
       "Library/Python/3.12/lib/python/site-packages",
@@ -397,7 +397,7 @@ describe("sandboxFor", () => {
     expect(joined).toContain(`--bind ${config} ${config}`);
     expect(joined).toContain(`--ro-bind ${path.join(config, "settings.json")}`.slice(0, 10));
     expect(joined).toContain(`--bind ${tmpReal} ${tmpReal}`);
-    // C1: parents of a deny root inside a writable tree become mount points, which cannot be renamed.
+    // Parents of a deny root inside a writable tree become mount points, which cannot be renamed.
     expect(joined).toContain(`--bind ${realNested} ${realNested}`);
     expect(joined).toContain(`--bind ${path.join(realNested, "a")} ${path.join(realNested, "a")}`);
     expect(joined).toContain(`--tmpfs ${daemon} --remount-ro ${daemon}`);
@@ -451,7 +451,7 @@ describe("sandboxFor", () => {
     expect(joined).toContain(`--tmpfs ${realConsole} --remount-ro ${realConsole}`);
   });
 
-  test("H-A: Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist", async () => {
+  test("Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist", async () => {
     const dir = tmp(process.cwd());
     const home = tmp(process.cwd());
     const cwd = path.join(dir, "proj");
@@ -504,7 +504,7 @@ describe("sandboxFor", () => {
     }
   });
 
-  test("H2 (a3): Linux hides Docker Desktop, Colima, Lima and Podman machine sockets under the home", async () => {
+  test("Linux hides Docker Desktop, Colima, Lima and Podman machine sockets under the home", async () => {
     const dir = tmp(process.cwd());
     const home = tmp(process.cwd());
     const cwd = path.join(dir, "proj");
@@ -539,7 +539,7 @@ describe("sandboxFor", () => {
     }
   });
 
-  test("final medium: Linux hides Rancher Desktop, $DOCKER_HOST and dirs too large to search", async () => {
+  test("Linux hides Rancher Desktop, $DOCKER_HOST and dirs too large to search", async () => {
     const dir = tmp(process.cwd());
     const home = tmp(process.cwd());
     const cwd = path.join(dir, "proj");
@@ -577,7 +577,7 @@ describe("sandboxFor", () => {
     }
   });
 
-  test("final batch: ~/Applications and /Users/Shared are no cwd; an over-budget dir under temp is hidden", () => {
+  test("~/Applications and /Users/Shared are no cwd; an over-budget dir under temp is hidden", () => {
     const home = path.join(tmp(), "home");
     fs.mkdirSync(path.join(home, "proj"), { recursive: true });
     const mac = sandboxFor({ platform: "darwin", probe: ok, homes: [home], env: { HOME: home }, install: [] });
@@ -763,7 +763,7 @@ describe("helpers", () => {
       expect(fs.existsSync(released)).toBe(false);
     });
 
-    test("L-a: a status path a child replaced with a directory or symlink is only unlinked, never recursed", async () => {
+    test("a status path a child replaced with a directory or symlink is only unlinked, never recursed", async () => {
       const root = statusRoot(`la${process.pid}`, tmp());
       const asDir = statusFileIn(root);
       fs.mkdirSync(asDir);
@@ -1046,7 +1046,7 @@ describe("runner state", () => {
     });
   });
 
-  test("H1: a read-only entry protects both a symlink's own path and its target", () => {
+  test("a read-only entry protects both a symlink's own path and its target", () => {
     const dir = tmp();
     fs.writeFileSync(path.join(dir, "target.json"), "{}");
     fs.mkdirSync(path.join(dir, "w"));

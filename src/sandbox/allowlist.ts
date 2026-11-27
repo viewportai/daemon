@@ -16,7 +16,7 @@ export interface AllowEntry {
 }
 
 /**
- * Unix sockets a child may connect to (review H-A). Everything else is refused: a socket belongs to a server that
+ * Unix sockets a child may connect to. Everything else is refused: a socket belongs to a server that
  * runs outside the sandbox (tmux, Docker, editors, D-Bus), and driving it runs code there.
  */
 export const UNIX_SOCKET_ALLOW: Readonly<Partial<Record<NodeJS.Platform, readonly AllowEntry[]>>> = {
@@ -70,7 +70,7 @@ export function linuxSocketHides(
       ...(runtime ? [runtime] : []), // D-Bus session bus (systemd-run --user), editors' IPC, Wayland, PulseAudio
       "/tmp/.X11-unix", // X servers: a client can inject keystrokes into other windows
       "/tmp/.ICE-unix", // X session management
-      // Docker Desktop for Linux keeps its engine socket in the home (review a3 H2): root in the Desktop VM.
+      // Docker Desktop for Linux keeps its engine socket in the home: root in the Desktop VM.
       ...homes.flatMap((h) => [path.join(h, ".docker", "desktop"), path.join(h, ".docker", "run")]),
     ],
     files: [
@@ -229,7 +229,7 @@ export interface CacheRoot {
 }
 
 /**
- * Toolchain and package-manager roots (review a3 H1, final H2): never a session cwd, and an allowWrite at or above
+ * Toolchain and package-manager roots: never a session cwd, and an allowWrite at or above
  * one is refused. Nothing in them is "safe": caches are code (sources compiled by build scripts, packages imported
  * later, plugins loaded by tools), so writing any part of one is an owner tradeoff made with an explicit
  * `sandbox.allowWrite` entry below the root, which logs a warning at startup.

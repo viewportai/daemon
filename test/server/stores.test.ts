@@ -115,7 +115,7 @@ describe("PeerStore", () => {
     expect(reloaded.get(added.peer_id)).toBeUndefined();
   });
 
-  test("restore is a compare and set against the record add wrote (round 3 L3)", async () => {
+  test("restore is a compare and set against the record add wrote", async () => {
     const store = new PeerStore({ clock: new FakeClock(), dir: await home() });
     const key = await createIdentity();
     const previous = await store.add({ publicKey: key.publicKey, role: "viewer", name: "phone" });
@@ -225,7 +225,7 @@ describe("webSocketPipe", () => {
     expect(p4.closed).toBe(true);
   });
 
-  test("a reader that is not reading: the socket pauses at 1 MiB and the pipe closes past its 4 MiB cap (re-review M5)", async () => {
+  test("a reader that is not reading: the socket pauses at 1 MiB and the pipe closes past its 4 MiB cap", async () => {
     class PausableSocket extends FakeSocket {
       pauses = 0;
       resumes = 0;

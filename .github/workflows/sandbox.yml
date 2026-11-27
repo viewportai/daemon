@@ -1,6 +1,6 @@
 name: Sandbox
 
-# W9 child isolation against the real backend. macOS (sandbox-exec) runs locally and on macos-latest; this
+# Child isolation against the real backend. macOS (sandbox-exec) runs locally and on macos-latest; this
 # workflow's Linux job is the only place bwrap is exercised, so it fails when those tests are skipped.
 
 on:

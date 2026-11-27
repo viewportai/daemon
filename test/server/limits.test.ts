@@ -8,7 +8,7 @@ import { waitFor } from "../helpers.js";
 const SES = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const AT = "2026-11-25T10:37:00.123Z";
 
-describe("per-connection limits (final review M3)", () => {
+describe("per-connection limits", () => {
   test("at most 32 requests run at once; the rest wait and the transport is told to stop reading", async () => {
     let running = 0;
     let peak = 0;

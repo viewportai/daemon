@@ -32,7 +32,7 @@ const logger = () => {
   return { log, warned };
 };
 
-describe("send paths are size-safe (final review H2)", () => {
+describe("send paths are size-safe", () => {
   test("channelSink logs a failed send and closes the channel on message_too_large", async () => {
     const closed: unknown[] = [];
     const { log, warned } = logger();
@@ -91,7 +91,7 @@ describe("send paths are size-safe (final review H2)", () => {
     expect(pumped).toBe(false);
   });
 
-  test("the reviewer's large events page through session.events and fit as pushes", async () => {
+  test("large events of every kind page through session.events and fit as pushes", async () => {
     const home = await tempHome();
     homes.push(home);
     const steps = [

@@ -12,6 +12,7 @@ import type { Push } from "../protocol/pushes.js";
 import type { RequestOf, RequestType } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
 import { readToken } from "../server/token.js";
+import { VERSION } from "../version.js";
 import { CliError, EXIT } from "./exit.js";
 import type { HomePaths } from "./io.js";
 
@@ -123,7 +124,7 @@ export class LocalDaemon {
     const daemon = new LocalDaemon(ws);
     daemon.hello = await daemon.request("hello", {
       protocols: [PROTOCOL_ID],
-      client: { name: "viewport-daemon-cli", version: "0.32.0" },
+      client: { name: "viewport-daemon-cli", version: VERSION },
     });
     return daemon;
   }

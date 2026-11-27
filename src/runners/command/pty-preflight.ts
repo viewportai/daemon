@@ -5,7 +5,7 @@ import { DaemonError } from "../../errors.js";
 
 /**
  * node-pty 1.1.0 can ship its macOS `spawn-helper` without the executable bit, and every spawn then fails with
- * "posix_spawnp failed". Ported from owner-wip/2026 33b9919 (task-runner/pty-preflight.ts): restore the bit on the
+ * "posix_spawnp failed". The fix: restore the bit on the
  * package's own helper only, refusing symlinks or files outside the package.
  */
 export function ensurePtyHelperExecutable(

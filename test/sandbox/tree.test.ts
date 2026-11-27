@@ -42,14 +42,14 @@ describe("best-effort stop sweep (macOS fallback)", () => {
     expect(record.targets(later, 50, 501).sort()).toEqual([102, 103]);
   });
 
-  test("process-group membership alone never selects a process (review final H1)", () => {
+  test("process-group membership alone never selects a process", () => {
     const record = new TreeRecord(300);
     record.observe([{ pid: 300, ppid: 1, pgid: 300, uid: 501, start: S }]);
     expect(record.targets([{ pid: 301, ppid: 1, pgid: 300, uid: 501, start: T }], 1, 501)).toEqual([]);
   });
 });
 
-describe("planSweep: the macOS stop sweep's guards (review a3)", () => {
+describe("planSweep: the macOS stop sweep's guards", () => {
   const OLD = "Thu Nov 26 01:00:00 2026";
   const NEW = "Thu Nov 26 03:00:00 2026";
   const startedAt = Date.UTC(2026, 10, 26, 2, 0, 0);
@@ -91,7 +91,7 @@ describe("planSweep: the macOS stop sweep's guards (review a3)", () => {
     expect(plan.wouldSignal).toHaveLength(SWEEP_CAP + 1);
   });
 
-  test("the reviewer's crafted rows: a reused group id with unrelated and root-owned members selects nothing", () => {
+  test("crafted rows: a reused group id with unrelated and root-owned members selects nothing", () => {
     // The spawn's leader 500 led group 500 and exited. Later an unrelated process reused pid 500 as a new group
     // leader (another start time), with members 600 (this uid) and 601 (root), all started after the spawn.
     const record = new TreeRecord(500);

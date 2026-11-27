@@ -8,7 +8,7 @@ import type { SessionInfo } from "../../src/protocol/info.js";
 import { fileStore } from "../../src/store/file.js";
 import type { Store } from "../../src/store/types.js";
 
-// Round 4: one torn line mid-log must lose that event only, and a failed write must never glue the next batch to a
+// One torn line mid-log must lose that event only, and a failed write must never glue the next batch to a
 // torn line. Real fileStore, real files.
 const SESSION = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const AT = "2026-11-25T00:00:00.000Z";
@@ -64,7 +64,7 @@ async function tear(log: string, seq: number): Promise<void> {
 
 const seqs = (events: SessionEvent[]) => events.map((e) => e.seq);
 
-describe("fileStore: torn lines and failed writes (round 4)", () => {
+describe("fileStore: torn lines and failed writes", () => {
   // 1002 falls between index entries; 1025 is one (every 32 lines from seq 1), so the rebuilt index skips it too.
   for (const torn of [1002, 1025]) {
     test(`a torn line at seq ${torn} of 3000 loses that event only; latestSeq stays 3000`, async () => {
@@ -125,7 +125,7 @@ describe("fileStore: torn lines and failed writes (round 4)", () => {
   });
 });
 
-describe("fileStore: crash restart never reuses a seq (round 4 re-review)", () => {
+describe("fileStore: crash restart never reuses a seq", () => {
   // The log reaches seq 5, but line 5 is torn (still newline-terminated) and the record lags at last_seq 3. Before
   // the fix the torn tail made the store fall back to the record, and seq 4 was written twice.
   test("a torn final line ending with a newline is cut on open; recovery and appends continue after seq 4", async () => {
@@ -153,7 +153,7 @@ describe("fileStore: crash restart never reuses a seq (round 4 re-review)", () =
   });
 });
 
-describe("fileStore: the tail must be a valid, consecutive event (round 4 re-review b)", () => {
+describe("fileStore: the tail must be a valid, consecutive event", () => {
   // A last line that parses but is not an event, or jumps ahead, is corrupt: it must neither be served nor set the
   // next seq.
   for (const [label, tail] of [

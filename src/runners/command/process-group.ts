@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sendSignal } from "../../util/signal.js";
 
 /**
- * POSIX process group cleanup, ported from owner-wip/2026 33b9919 (task-runner/process-group.ts). This is cleanup,
+ * POSIX process group cleanup, ported from an earlier task runner by the author. This is cleanup,
  * not containment: a hostile process can leave its group with setsid.
  */
 

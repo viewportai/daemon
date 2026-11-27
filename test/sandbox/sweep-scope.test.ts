@@ -7,7 +7,7 @@ import { SWEEP_SOURCE, sweepPython } from "../../src/sandbox/macos.js";
 
 const python = process.platform === "darwin" ? sweepPython(fs.existsSync) : undefined;
 
-describe("macOS kernel sweep scope (review a3 C1)", () => {
+describe("macOS kernel sweep scope", () => {
   test.skipIf(!python)("macOS: a fresh marker matches no process outside a spawn", () => {
     // Other sandboxes (app sandbox, browser helpers, system daemons) deny the marker too. They also deny the
     // control file, so they must not match; before the fix about 200 unrelated processes matched here.

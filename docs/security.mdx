@@ -1,6 +1,6 @@
 ---
 title: Security
-description: The daemon's trust model in v0.1, what is enforced, including the W9 child sandbox, and what is not.
+description: The daemon's trust model in v0.1, what is enforced, including the child sandbox, and what is not.
 ---
 
 The daemon trusts its OS user. It does not trust its children, the network, or a relay. The normative statement is
@@ -30,7 +30,7 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
   `session.start.env` are refused.
 - **Store.** Records and logs are written atomically with 0600. One writer per home; the lock is never stolen.
 
-## Child isolation (W9)
+## Child isolation
 
 By default (`child_isolation: "home"`) every process a runner starts runs in an OS sandbox: the `command` runner
 over pipes and in a terminal, and every Claude Code process the Agent SDK starts (through the SDK's
@@ -278,7 +278,7 @@ is `CREDENTIAL_PATHS`). Git over ssh then still works through `ssh-agent` (`SSH_
 The agent socket is allowlisted, so an agent can have `ssh-agent` sign for **any host**, not only the ones your
 projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forwarding for trusted work only.
 
-### What W9 does not protect
+### What the sandbox does not protect
 
 - **The network, by default.** With `sandbox.network: "host"` (the default, and what claude-code needs for its
   API), children can reach any host, and anything they can read they can send. That includes **servers on

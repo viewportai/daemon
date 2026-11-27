@@ -5,7 +5,7 @@ description: For about 25 minutes on Nov 26 2026, the macOS stop sweep SIGKILLed
 
 ## Summary
 
-The macOS stop sweep (review M-a) is meant to kill only the processes a stopped session left running. For about
+The macOS stop sweep is meant to kill only the processes a stopped session left running. For about
 25 minutes it also SIGKILLed about 100 to 120 unrelated processes of the same user, every time it ran. These
 included desktop app helpers (Claude.app, Cursor) and Apple per-user daemons. It ran on every sandboxed stop, so the
 real-sandbox tests triggered it many times per `make check`. No data was written or read, but processes died
@@ -14,10 +14,11 @@ without warning. Most respawned through launchd or their parent app.
 ## Timeline (Nov 26 2026, US Eastern)
 
 - 01:42: the sweep runs for the first time, in its own regression test, a few minutes before the commit.
-- 01:43:53: commit `8cbd5af` lands it. Test and `make check` runs over the next 20 minutes each run it several
+- 01:43:53: the commit that introduced the kernel sweep lands it. Test and `make check` runs over the next 20 minutes each run it several
   times (every stop in `test/sandbox/real.test.ts`).
-- About 02:00: review round a3 finds that a dry run with a fresh marker matches about 200 processes.
-- 02:06:21: commit `d06fc64` adds a control file and a uid filter. A dry run then matches 0 processes.
+- About 02:00: a review of the change finds that a dry run with a fresh marker matches about 200 processes.
+- 02:06:21: the fix commit ("the macOS kernel sweep matched every other sandboxed process") adds a control file
+  and a uid filter. A dry run then matches 0 processes.
 - After that: the guards below.
 
 ## Cause
@@ -44,11 +45,11 @@ helper or lost unsaved state in that helper.
 - **Ancestry plus start time**: a kernel match counts only if it is a descendant the process-tree poller saw, or
   started after the spawn did. A reparented double fork is both new and matched. An unrelated process that started
   after the spawn is new but not matched, so it is never selected.
-- **No group-based selection** (final review H1): an earlier guard also killed members of process groups the
+- **No group-based selection**: an earlier guard also killed members of process groups the
   spawn's descendants had led. A group id outlives its processes and can be reused by an unrelated leader, whose
   members then looked like targets. Group membership now selects nothing. A target must be a recorded descendant
-  (same pid and start time) or a kernel match, and every target runs as the daemon's uid. A unit test replays the
-  reviewer's rows: a reused group id with unrelated and root-owned members selects nothing.
+  (same pid and start time) or a kernel match, and every target runs as the daemon's uid. A unit test replays
+  crafted process table rows: a reused group id with unrelated and root-owned members selects nothing.
 - **A cap with abort**: if a sweep would signal more than 64 processes, or any matched process started before the
   spawn, the whole sweep is refused. It logs an error with the would-be pids and commands and kills known
   descendants only (`planSweep` in `src/sandbox/index.ts`, unit-tested).

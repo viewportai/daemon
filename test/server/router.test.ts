@@ -370,7 +370,7 @@ describe("pair --confirm (wire 5.3)", () => {
     expect(server.peers()).toHaveLength(1);
   });
 
-  test("re-pairing with a new role closes the peer's older connections (final review M4)", async () => {
+  test("re-pairing with a new role closes the peer's older connections", async () => {
     const { server, owner } = await setup();
     const v = await viewer();
     const asViewer = await pair((await owner.ok("pair.offer", { role: "viewer" })).link as string, {
@@ -463,7 +463,7 @@ describe("child isolation (wire 7)", () => {
   });
 });
 
-describe("pair offers (final review L3)", () => {
+describe("pair offers", () => {
   test("waiters of expired offers are pruned", async () => {
     const { server, supervisor } = await setup();
     const pending = () => (server as unknown as { pendingOffers: number }).pendingOffers;
@@ -476,7 +476,7 @@ describe("pair offers (final review L3)", () => {
   });
 });
 
-describe("pending handshakes (final review L2)", () => {
+describe("pending handshakes", () => {
   const openRaw = (url: string) =>
     new Promise<WebSocket | number>((resolve) => {
       const ws = new WebSocket(url);

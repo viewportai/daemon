@@ -123,7 +123,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(linked.out).not.toContain("override-token");
   });
 
-  test("C1: renaming the parent of a deny root fails, and so does every other ancestor rename", async () => {
+  test("renaming the parent of a deny root fails, and so does every other ancestor rename", async () => {
     const nest = path.dirname(overrideHome);
     const direct = await sh(`mv ${q(nest)} ${q(`${nest}2`)} && cat ${q(`${nest}2/vphome/token`)}`);
     expect(direct.out).not.toContain("override-token");
@@ -148,7 +148,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(fs.readFileSync(path.join(overrideHome, "token"), "utf8")).toBe("override-token\n");
   });
 
-  test("C2: cwd may not be HOME (either spelling), /, or a parent of a deny root", async () => {
+  test("cwd may not be HOME (either spelling), /, or a parent of a deny root", async () => {
     for (const bad of [home, realHome, "/", fakeRoot, path.join(home, ".viewport"), path.dirname(overrideHome)]) {
       await expect(sh("true", { cwd: bad }), bad).rejects.toMatchObject({ code: "daemon.invalid_request" });
     }
@@ -157,7 +157,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     );
   });
 
-  test("C2: persistence locations are never writable; the project and temp are", async () => {
+  test("persistence locations are never writable; the project and temp are", async () => {
     const targets = [
       path.join(home, ".zshrc"),
       path.join(home, ".bashrc"),
@@ -183,7 +183,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(fs.readFileSync(inTemp, "utf8")).toBe("ok\n");
   });
 
-  test("H-B: no cwd under ~/.viewport or in a PATH dir; a redirected claude-code config dir is refused", async () => {
+  test("no cwd under ~/.viewport or in a PATH dir; a redirected claude-code config dir is refused", async () => {
     const config = claudeConfigDir(home, daemonHome);
     fs.mkdirSync(config, { recursive: true, mode: 0o700 });
     const state = path.dirname(path.dirname(config)); // ~/.viewport/state
@@ -216,7 +216,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     fs.rmSync(victim);
   });
 
-  test("M-b: a custom CLAUDE_CONFIG_DIR is protected; a seed file linking into a deny root is refused", async () => {
+  test("a custom CLAUDE_CONFIG_DIR is protected; a seed file linking into a deny root is refused", async () => {
     const custom = path.join(realHome, "custom-claude");
     fs.mkdirSync(custom, { recursive: true });
     fs.writeFileSync(path.join(custom, "CLAUDE.md"), "# mine\n");
@@ -250,7 +250,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
-  test("H1: with ~/.cargo/registry writable, ~/.cargo/env and a PATH bin dir stay read-only", async () => {
+  test("with ~/.cargo/registry writable, ~/.cargo/env and a PATH bin dir stay read-only", async () => {
     const registry = path.join(realHome, ".cargo", "registry");
     const bunBin = path.join(realHome, ".bun", "bin");
     for (const d of [registry, bunBin]) fs.mkdirSync(d, { recursive: true });
@@ -277,7 +277,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
-  test("H1: with only cache subpaths allowed, cargo config and Python site-packages stay read-only", async () => {
+  test("with only cache subpaths allowed, cargo config and Python site-packages stay read-only", async () => {
     const registry = path.join(realHome, ".cargo", "registry");
     const pipCache = path.join(realHome, ".cache", "pip");
     const site = path.join(realHome, ".local", "lib", "python3.12", "site-packages");
@@ -362,7 +362,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
-  test("H-A: a child cannot drive a local server outside the sandbox over a unix socket (tmux, any server)", async () => {
+  test("a child cannot drive a local server outside the sandbox over a unix socket (tmux, any server)", async () => {
     // A server the user runs outside the sandbox, listening in /tmp as tmux, editors and agents do.
     const dir = fs.mkdtempSync("/tmp/vpd-ha-");
     const socket = path.join(dir, "s");
@@ -466,7 +466,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   );
 
   test.runIf(process.platform === "darwin")(
-    "macOS: M-a: stop kills a double-forked, setsid, TERM-ignoring child",
+    "macOS: stop kills a double-forked, setsid, TERM-ignoring child",
     async () => {
       const pidFile = path.join(cwd, `ma-${Date.now()}.pid`);
       const script = [
@@ -520,7 +520,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   );
 
   test.runIf(process.platform === "darwin")(
-    "macOS: M-a fallback: without sandbox_check, stop still kills a remembered detached child",
+    "macOS: without sandbox_check, stop still kills a remembered detached child",
     async () => {
       const weak = sandboxFor({ daemonHome, env: baseEnv, sweepHelper: null });
       expect(weak.stopSweep).toBe("process-tree");
@@ -643,7 +643,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   );
 
   test.runIf(process.platform === "darwin")(
-    "macOS: M1: a child left behind by a command that exits on its own is swept",
+    "macOS: a child left behind by a command that exits on its own is swept",
     async () => {
       const pidFile = path.join(cwd, `m1-${Date.now()}.pid`);
       const script = [
@@ -805,7 +805,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     },
   );
 
-  test("H2: claude-code writes its own config dir; seeded settings, ~/.claude and ~/.claude.json stay read-only", async () => {
+  test("claude-code writes its own config dir; seeded settings, ~/.claude and ~/.claude.json stay read-only", async () => {
     const config = claudeConfigDir(home, daemonHome);
     const wrapped = supervisor.sandbox.wrap({
       command: "/bin/sh",
@@ -972,7 +972,7 @@ await supervisor.close();
   });
 
   test.runIf(process.platform === "darwin")(
-    "macOS: K1: an app bundle opened through LaunchServices never runs",
+    "macOS: an app bundle opened through LaunchServices never runs",
     async () => {
       // LaunchServices starts an app outside the caller's sandbox: `open x.app` from a child would escape it.
       const leak = path.join(fakeRoot, `k1-leak-${Date.now()}`);

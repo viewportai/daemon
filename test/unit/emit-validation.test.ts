@@ -23,7 +23,7 @@ async function core() {
   return { session, stored, warned };
 }
 
-describe("SessionCore.emit validates every event (re-review M3a)", () => {
+describe("SessionCore.emit validates every event", () => {
   test("fields the schema does not name are stripped, at every depth", async () => {
     const { session, stored } = await core();
     session.emit({

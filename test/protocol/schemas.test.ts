@@ -10,7 +10,7 @@ test("spec/schemas is generated from src/protocol (run `make schemas` if this fa
   }
 });
 
-test("schema ids follow FOUNDATIONS 2.4", () => {
+test("schema ids are https://getviewport.com/schemas/<path>", () => {
   for (const [path, value] of Object.entries(buildSchemas())) {
     expect((value as { $id: string }).$id).toBe(`https://getviewport.com/schemas/${path}`);
   }

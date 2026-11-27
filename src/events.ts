@@ -6,7 +6,7 @@ export type * from "./protocol/events.js";
 
 export const TRAJECTORY_SCHEMA = "https://getviewport.com/schemas/trajectory/v1.json";
 
-/** A trajectory/v1 document (FOUNDATIONS 2.3). Events are plain JSON. */
+/** A trajectory/v1 document, the shape Viewport packages share for agent runs. Events are plain JSON. */
 export interface Trajectory {
   $schema: typeof TRAJECTORY_SCHEMA;
   id: string;

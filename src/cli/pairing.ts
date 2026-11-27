@@ -11,7 +11,7 @@ import { groups, table, when } from "./output.js";
 const str = (ctx: Context, name: string): string | undefined => ctx.flags[name] as string | undefined;
 const usage = (message: string): CliError => new CliError(message, EXIT.usage, "cli.usage");
 
-/** Put a link's fragment on another Console (D1): `<console>/pair#...`. The fragment carries everything. */
+/** Put a link's fragment on another Console: `<console>/pair#...`. The fragment carries everything. */
 export function rebaseLink(link: string, consoleUrl: string): string {
   return `${consoleUrl.replace(/[#?].*$/, "").replace(/\/+$/, "")}/pair${link.slice(link.indexOf("#"))}`;
 }

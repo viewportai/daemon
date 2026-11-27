@@ -6,9 +6,9 @@ Wire contract: `docs/reference/wire-protocol.mdx` (normative). Relay: `viewporta
 
 ## 0. What it is, in one sentence
 
-Supervise agent processes (Claude Code, Codex, Gemini CLI, any command) on your own machines, and stream and
-control them locally or remotely, so remote control, mobile viewers, CI runners and Viewport Console are built on
-top.
+Supervise agent processes (Claude Code, any command; Codex and Gemini CLI planned) on your own machines, and
+stream and control them locally or remotely, so remote control, mobile viewers, CI runners and Viewport Console
+are built on top.
 
 ## 1. README quickstarts (write first)
 
@@ -41,7 +41,7 @@ returning `"allow" | "deny" | "ask" | { effect, reason?, updatedInput? }`, or an
 ### 1.2 CLI
 
 ```bash
-npx @viewportai/daemon up                       # background daemon, local API on ~/.viewport/daemon/daemon.sock
+viewport-daemon up                              # background daemon, local API on ~/.viewport/daemon/daemon.sock
 viewport-daemon run -- npm test                 # start and wait: streamed to your terminal and to viewers
 viewport-daemon start claude-code "fix the build"   # start a session detached, prints its id
 viewport-daemon ls                              # sessions
@@ -50,7 +50,8 @@ viewport-daemon pair --relay wss://relay.example.com   # link (QR later); prints
 viewport-daemon down                            # stop the background daemon
 ```
 
-`vpd` is an alias of `viewport-daemon`.
+`vpd` is an alias of `viewport-daemon`. Until the first release, run it from a source build:
+`node dist/cli/bin.js` (README, Install); after release, `npx @viewportai/daemon`.
 
 ### 1.3 Viewer client (browser and Node)
 
@@ -85,7 +86,7 @@ await expect(session).toHaveExited(0);
 | Concept | Meaning | Code |
 |---|---|---|
 | Supervisor | Owns sessions on one machine: starts, tracks, stops, persists, enforces limits | `createSupervisor(options)` |
-| Runner | How a kind of process is launched and its output normalized into events. Registry by name | `Runner` interface; built in `command`, `claude-code`, `codex`, `gemini-cli` |
+| Runner | How a kind of process is launched and its output normalized into events. Registry by name | `Runner` interface; built in `command`, `claude-code` (`codex`, `gemini-cli` planned) |
 | Session | One supervised run with an ordered, persisted event log. Async iterable over its events | `Session` (`info`, `events()`, `messages()`, `approvals()`, `trajectory()`, `input()`, `resize()`, `interrupt()`, `stop()`, `approve()`, `deny()`, `result()`) |
 | SessionEvent | `status`, `output`, `message`, `tool_call`, `model_call`, `approval_requested`, `approval_resolved`, `exit`, `error` (wire 3.7), each with `seq` and `at`. Runners emit `SessionEventInit` (no `seq`, no `at`) | discriminated union, zod schemas |
 | Approval | A runner's request for a decision on a tool call. Handler first, then humans, first answer wins, timeout denies | `ApprovalHandler`, `PendingApproval` |
@@ -115,8 +116,7 @@ type ApprovalDecision = "allow" | "deny" | "ask" | { effect: "allow" | "deny" | 
 interface RunnerOptions {                // declaration merging adds custom runners
   command: CommandOptions;               // { command: string; args?: string[]; terminal?: boolean; cols?; rows? }
   "claude-code": ClaudeCodeOptions;
-  codex: CodexOptions;
-  "gemini-cli": GeminiCliOptions;
+  // planned: codex, "gemini-cli"
 }
 interface CommonStartOptions {
   cwd?: string;                          // process.cwd()
@@ -211,13 +211,13 @@ interface RunnerProcess {
 ```
 
 Built-ins:
-- `command`: `command` plus `args`. Real PTY through the optional `node-pty` dependency (ported from the owner's Sep 2026
-  task runner `terminal.ts`), pipes when `node-pty` is missing or `terminal: false`. POSIX process-group
+- `command`: `command` plus `args`. Real PTY through the optional `node-pty` dependency (ported from an earlier
+  task runner by the author), pipes when `node-pty` is missing or `terminal: false`. POSIX process-group
   termination with grace then SIGKILL (`process-group.ts`).
 - `claude-code`: `@anthropic-ai/claude-agent-sdk` `query()` with `canUseTool` wired to `requestApproval`,
   multi-turn by resuming the SDK session on `input`. Optional peer dependency, loaded lazily.
-- `codex`: `@openai/codex-sdk` threads, `runStreamed`, items mapped to events. Optional peer.
-- `gemini-cli`: the `gemini` binary in a PTY (no structured events, no approvals today; capabilities say so).
+- Planned, not built: `codex` (`@openai/codex-sdk` threads, `runStreamed`, items mapped to events) and `gemini-cli`
+  (the `gemini` binary in a PTY, no structured events or approvals; capabilities would say so).
 
 ### 3.2 Decisions taken while building the foundation
 
@@ -253,7 +253,7 @@ Built-ins:
   transport message decrypts, so a replayed message 1 changes nothing. No failed-attempt lockout.
 
 - Server (Nov 25), strictest reading where wire v1 is silent: `hello.child_isolation` reports the supervisor's
-  sandbox mode (W9, `"home"` by default; `"home"` without a backend is enforced by refusing every runner); a relay target in `pair.offer` is unreachable (offer fails) until `connectRelay` can prove the hub
+  sandbox mode (`"home"` by default; `"home"` without a backend is enforced by refusing every runner); a relay target in `pair.offer` is unreachable (offer fails) until `connectRelay` can prove the hub
   is admitted; `peers.revoke` of an unknown peer returns `{}` (retries are at-least-once); pairing a known key again
   replaces its record; a live event too large for one L3 message (only unsplit runner payloads such as huge
   `tool_call` args or messages) is skipped with a warning and `session.events` fails it with
@@ -267,69 +267,70 @@ Built-ins:
   registration decides `connectRelay()`; later failures only reschedule. Viewers do not reuse a relay socket after
   `hub_offline`: the channel ends (`offline`, not `refused`) and the caller connects again.
 
-### 3.3 Console wire requests (Console DESIGN 15.1 and 15.2), decided Nov 25
+### 3.3 Wire contract decisions (Nov 25)
 
-| # | Decision | Notes |
-|---|---|---|
-| W1 | Accept | `approval.respond.actor` (`PeerName`, 1-128), echoed on `approval_resolved`. A claim, recorded and never authenticated; `resolved_by` is the authenticated identity |
-| W1b | Accept (correctness) | 3.5 now says "drop seqs already present" and resume from the lowest unfilled seq |
-| W2 | Accept | `pending_approvals[]` gains `reason?`, `requested_at`, plus `action_digest` and `args_truncated?` from W2b/W7 |
-| W2b | Adapt (correctness) | `more: boolean` on `sessions.list` and `session.events` (required, so a client never guesses). Instead of truncating whole entries, only `action.args` over 16 KiB of JCS is replaced by `{}` with `args_truncated: true`, so tool name and digest always show. `approval.get` returns the JCS action in 32 KiB chunks (`chunk_b64`), checked against the digest |
-| W3 | Accept | `capabilities.updated_input` (required) |
-| W4 | Accept | `peer.leave`, any peer role; the local token is not a peer and gets `daemon.forbidden` |
-| W5 | Accept, both | The invariant is stated, and `sessions.list` takes `pending_approvals: true` |
-| W6 | Accept | `--confirm` holds the first transport message (it is the `established` hook), 120 s or the offer expiry, refusal or timeout closes with `daemon.pair_not_confirmed` |
-| W7 | Accept | `action_digest` = `sha256:` hex of JCS (RFC 8785) of `{ tool_name, args, call_id? }`, required on `approval_requested` and `pending_approvals` (one digest serves W2b and W7); a mismatch is `daemon.approval_action_mismatch` and the approval stays open |
-| W8 | Accept | `last_seq` never decreases; keep the higher copy |
-| W9 | Accept, required (security) | `child_isolation: "home"` by default: children run under `sandbox-exec` (macOS) or `bwrap` (Linux) with the daemon home denied. Fail closed: no sandbox means runners are unavailable unless config says `child_isolation: "none"`, which `hello` reports. Not a token-file permission trick: a same-user process can read any 0600 file |
-| W10 | Accept, required (security) | The local token is `owner` minus `approval.respond`, unless `local_approvals: true` |
-| W11 | Accept | `pair.offer` probes every target from both entry points, 3 s budget, loopback included |
-| W12 | Accept | `tenant` on `session.start`, `SessionInfo` and the `sessions.list` filter. Events do not repeat it (they belong to a session). A label, not isolation; part of the idempotency intent |
-| D1 | Accept | `pair --console <url>` |
-| C1 | Accept | `pair()` and `connect()` take `identity` and a `PairedDaemonStore`; no default paths touched when given |
-| C2 | Adapt | `parsePairLink` is the public name of `decodePairLink`; it and `fingerprint` export from `./client` |
-| C3 | Accept | `toTrajectory` from a browser-safe `./trajectory` subpath |
-| C4 | Accept | Connection-state hook (`connecting`, `online(direct or relay)`, `offline`, `refused(code)`), where `refused` carries advisory reject codes, and an `AbortSignal` per pairing attempt |
+Changes made to the v1 contract before it closed, for Console's needs and after a security review of the contract:
 
-Security review of the contract (Nov 25, second reviewer) changed it before close:
-- H1: the sandbox also denies reads of viewer key stores, including browser profile roots, because a web
-  Console's non-extractable key sits on disk in the profile.
-- H2: the local socket is a Unix domain socket in the daemon home, not `127.0.0.1:7070`: a child could squat
-  the port across a restart and harvest the token, and the local auto-pair trusted that socket's `hello`.
-- H3: children write only to cwd, temp and the runner's state directory, so they cannot plant code that runs
-  unsandboxed later; the section 7 claim now says what isolation does not buy.
-- M2: an answer to a truncated action must carry `action_digest`. M3: a retry counts as the same answer only if
-  every field matches. M4: Linux PID namespace, loader env vars refused (schema), deny by realpath.
-- L1: reject frames and close reasons surface as `channel.rejected` with the claimed code in details. L2:
-  `PeerName` also refuses U+00AD, U+061C, U+180E, U+2028/9, U+2060-206F, U+FFF9-FFFB and tags, counts code
-  points, and its JSON Schema pattern uses literal characters (RE2-safe). L4: relay origin rules. L5: grouped
-  fingerprint comparison.
-- Code fixes outside the contract: receives on a `SecureChannel` are serialized and wait for the first
-  message's commit (M1), pair mode requires the `established` hook, JCS rejects lone surrogates and non-plain
-  objects (L3), and `identity.json` creation falls back to an exclusive create without hard links and checks
-  owner and file type (L6).
+- **Approvals.** `approval.respond.actor` (`PeerName`, 1-128) is echoed on `approval_resolved`: a claim, recorded and
+  never authenticated; `resolved_by` is the authenticated identity. `pending_approvals[]` carries `reason`,
+  `requested_at`, `action_digest` and `args_truncated`. `capabilities.updated_input` is required.
+- **Action digest.** `action_digest` is `sha256:` hex of the JCS (RFC 8785) of `{ tool_name, args, call_id? }`, on
+  every `approval_requested` and `pending_approvals` entry. An answer that carries a digest must match it, or it is
+  refused with `daemon.approval_action_mismatch` and the approval stays open. Only an answer to a truncated action
+  must carry one. A retry counts as the same answer only if every field matches.
+- **Byte budgets.** `more: boolean` (required) on `sessions.list` and `session.events`, so a client never guesses.
+  Only `action.args` over 16 KiB of JCS is replaced by `{}` with `args_truncated: true`, so the tool name and digest
+  always show; `approval.get` returns the JCS action in 32 KiB chunks (`chunk_b64`), checked against the digest.
+- **Resume.** Clients drop seqs already present and resume from the lowest unfilled seq; `last_seq` never
+  decreases (keep the higher copy).
+- **Peers and pairing.** `peer.leave` for any peer role (the local token is not a peer and gets
+  `daemon.forbidden`). `pair.offer` probes every target from both entry points, 3 s budget, loopback included.
+  `--confirm` holds the first transport message (the `established` hook) for 120 s or the offer expiry; refusal or
+  timeout closes with `daemon.pair_not_confirmed`. `pair --console <url>` moves the link to another Console.
+- **Sessions.** `tenant` on `session.start`, `SessionInfo` and the `sessions.list` filter (a label, not isolation;
+  part of the idempotency intent). `sessions.list` takes `pending_approvals: true`.
+- **Child isolation.** `child_isolation: "home"` by default: children run under `sandbox-exec` (macOS) or `bwrap`
+  (Linux) with the daemon home denied. Fail closed: with no sandbox, runners are unavailable unless config says
+  `child_isolation: "none"`, which `hello` reports. A token-file permission trick would not do: a same-user process
+  can read any 0600 file. The sandbox also denies reads of viewer key stores, including browser profile roots,
+  because a web Console's non-extractable key sits on disk in the profile. Children write only to cwd, temp and the
+  runner's state directory, so they cannot plant code that runs unsandboxed later. Linux adds a PID namespace;
+  loader env vars are refused by the schema; denies apply by real path.
+- **Local API.** The local token is `owner` minus `approval.respond`, unless `local_approvals: true`. The local
+  socket is a Unix domain socket in the daemon home, not `127.0.0.1:7070`: a child could squat the port across a
+  restart and harvest the token, and Console's local auto-pair trusts that socket's `hello`.
+- **Client.** `pair()` and `connect()` take `identity` and a `PairedDaemonStore` and touch no default path when
+  given. `parsePairLink` is the public name of `decodePairLink`; it and `fingerprint` export from `./client`. A
+  connection-state hook (`connecting`, `online(direct or relay)`, `offline`, `refused(code)`, where `refused` carries
+  advisory reject codes) and an `AbortSignal` per pairing attempt. Planned: `toTrajectory` from a browser-safe
+  `./trajectory` subpath.
+- **Hardening.** Reject frames and close reasons surface as `channel.rejected` with the claimed code in details.
+  `PeerName` also refuses U+00AD, U+061C, U+180E, U+2028/9, U+2060-206F, U+FFF9-FFFB and tags, counts code points,
+  and its JSON Schema pattern uses literal characters (RE2-safe). Relay origin rules are stated, and fingerprints
+  are compared in groups.
+- **Outside the contract.** Receives on a `SecureChannel` are serialized and wait for the first message's commit;
+  pair mode requires the `established` hook; JCS rejects lone surrogates and non-plain objects; `identity.json`
+  creation falls back to an exclusive create without hard links and checks owner and file type.
 
-Contract amendment (coordinator, Nov 25): large `message` and `tool_call` events are truncated to fit 48 KiB
-(wire 3.7 "Large events") instead of being dropped, because dropping events is worse than truncating them.
-Planned for v1.1: a chunked full fetch for truncated event fields, like `approval.get`.
+Large events: `message` and `tool_call` events are truncated to fit 48 KiB (wire 3.7 "Large events") instead of
+being dropped, because dropping events is worse than truncating them. The rule covers every non-output event with
+a final bounded step, and `SessionInfo` is shaped to at most 24 KiB (8 pending entries plus a count, 2 KiB inline
+args, cut strings, dropped attributes); otherwise one oversized field blocked paging, silently dropped
+`session.updated`, or broke `sessions.list`. Planned for v1.1: a chunked full fetch for truncated event fields, like
+`approval.get`.
 
-Second amendment (final review H2): the large-event rule covers every non-output event with a final bounded step,
-and `SessionInfo` is shaped to at most 24 KiB (8 pending entries plus a count, 2 KiB inline args, cut strings,
-dropped attributes), because otherwise one oversized field blocked paging, silently dropped `session.updated`, or
-broke `sessions.list`.
-
-CLI over the local socket (Nov 25, additive under wire 9): `pair.offer` takes `watch` and `confirm`; the offering
+CLI over the local socket (additive under wire 9): `pair.offer` takes `watch` and `confirm`; the offering
 connection gets `pair.paired`, and with `confirm` it gets `pair.pending` and answers `pair.confirm` (owner role, gated
 like `pair.offer` by `local_pairing`; a closed connection refuses). This is how `vpd pair --confirm` and "Paired with"
 work without the CLI holding the daemon. Consequence: `local_pairing: false` also refuses `vpd pair`, so such a
 daemon pairs nothing until restarted. `status` reads endpoints and relay state from `<home>/daemon.json`, written by
 `serve` (0600), since `hello` carries neither.
 
-Also from FOUNDATIONS 2.3 and the owner: retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by
-the same caller with the winning decision returns the original result; daemon restarts fail running sessions with
-`daemon.interrupted_by_restart` and agents continue through `session.start.resume` (added) with an idempotency
-key. Console's local auto-pair goes through `pair.offer` over the local socket, guarded by W9 and W10, with
-`local_pairing: false` as the daemon-side off switch.
+Retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by the same caller with the winning decision
+returns the original result; daemon restarts fail running sessions with `daemon.interrupted_by_restart` and agents
+continue through `session.start.resume` with an idempotency key. Console's local auto-pair goes through
+`pair.offer` over the local socket, guarded by the child sandbox and the local token's missing `approval.respond`,
+with `local_pairing: false` as the daemon-side off switch.
 
 ## 4. Module map
 
@@ -348,7 +349,7 @@ src/
   errors.ts            DaemonError (code daemon.*), structurally ViewportError
   clock.ts ids.ts      Clock, ulid ids, injectable
   env.ts               child env scrubbing
-  runners/             registry, command/ (pty, pipes, process-group), claude-code/, codex/, gemini-cli/
+  runners/             registry, command/ (pty, pipes, process-group), claude-code/, agent/ (shared turn loop)
   store/               memory.ts, file.ts (JSONL logs, atomic JSON, writer lock, restart => running becomes failed)
   protocol/            zod schemas for L3 + channel preamble, JSON Schema generated into spec/schemas
   channel/             noise.ts (WebCrypto, isomorphic), frames.ts, identity.ts, pairing.ts (offers, peers, links)
@@ -367,7 +368,7 @@ spec/
 ## 5. Storage and concurrency
 
 - One process owns a home dir (`~/.viewport/daemon`): exclusive writer lock file, never stolen by PID guessing
-  (ported semantics from `owner-wip/2026` `receipts.ts`/`terminals.ts`).
+  (semantics ported from an earlier task runner by the author).
 - Events: append-only JSONL per session, `seq` assigned under the session's single writer, persisted before
   fan-out. Session records: atomic JSON (write temp, fsync, rename, 0600).
 - On restart, sessions found `running` become `failed` with `error.code = daemon.interrupted_by_restart`. Never
@@ -385,7 +386,7 @@ spec/
   peer and (a) make `DaemonError extends ViewportError`, (b) emit session events into core's ambient sink when a
   `trace()` scope is active, so Viewport Evals can assert on a daemon run with zero config. No core request filed
   yet, because nothing is blocked.
-- **HITL.** `approvals` takes any function. A HITL adapter (`@viewportai/hitl/daemon`, owned by the HITL lead)
+- **HITL.** `approvals` takes any function. A HITL adapter (`@viewportai/hitl/daemon`)
   would map `Action` to a HITL `Action` and back. Proposed, not built here.
 - **Console.** Builds against the wire contract and `@viewportai/daemon/client`.
 
@@ -393,7 +394,7 @@ spec/
 
 | Removed | Lines | Why | Where it goes |
 |---|---|---|---|
-| `workflows/` YAML engine | 17k | Not the supervise primitive; approval nodes overlap HITL; run scheduling belongs to a CI runner | Owner decision: proposed future `viewportai/runner` on top of daemon + HITL. History keeps it |
+| `workflows/` YAML engine | 17k | Not the supervise primitive; approval nodes overlap HITL; run scheduling belongs to a CI runner | Proposed future `viewportai/runner` on top of daemon + HITL. History keeps it |
 | `context/`, `context-providers/` (Context Vault) | 4.2k | Hosted feature, needs monorepo-only `@viewportai/context-engine` | Viewport Context owns context; history keeps it |
 | `security/` team epochs, grants, recovery | 3.1k | Hosted team features | Dropped |
 | Hosted pairing, setup, worker, org binding, platform plan sync, trusted edge | about 8k | Hosted control plane (`api.getviewport.com`) | Replaced by keyed pairing (wire 5) |
@@ -403,23 +404,22 @@ spec/
 | `tracking/` git worktree, `config-resolution/`, `profiles` | 2.2k | Policy about git and layered config, not supervision | Worktrees: proposed runner option later |
 | `@viewportai/protocol`, `@viewportai/context-engine`, `jsonata`, `@hpke/*`, `better-sqlite3` deps | | Only used by removed code | |
 
-## 8. Ported from the owner's Sep 2026 work (`owner-wip/2026`)
+## 8. Ported from an earlier task runner
 
-| Source commit | File | Lands as |
-|---|---|---|
-| 33b9919 | `task-runner/terminal.ts`, `pty-preflight.ts`, `process-group.ts` | `runners/command/pty.ts`, `process-group.ts` (byte-based capacity, sequenced `output` events, injectable clock) |
-| 33b9919 | `receipts.ts`, `terminals.ts` (durability rules) | `store/file.ts` (atomic 0600 writes, writer lock, idempotent start keys, restart-unknown) |
-| e2f6898 | `workspace-changes.ts` | `runners/command/changes.ts`, opt-in `track_changes` that emits a `changes` attribute on exit |
-| 339f32c | `local-console.ts` request hardening | `server/` Host, Origin and Fetch-Metadata checks |
-| 33b9919 | `agent-turn.ts`, `adapter-factory.ts`, `codex-gateway.ts`, codex sdk typing | `runners/codex` options (`baseUrl`, `codexPathOverride`, MCP config by env var name) |
+Parts of the author's earlier, unpublished task runner (Sep 2026) were ported with tests:
 
-Reference only, not ported: broker, gateway leases, supervisor/worker task flow, GitHub source V1/V2, patch
-capture, container proofs, local console UI.
+| From | Lands as |
+|---|---|
+| terminal, PTY preflight, process-group cleanup | `runners/command/pty.ts`, `pty-preflight.ts`, `process-group.ts` (byte-based capacity, sequenced `output` events, injectable clock) |
+| durability rules for receipts and terminals | `fs/atomic.ts`, `store/file.ts` (atomic 0600 writes, writer lock, idempotent start keys, restart-unknown) |
+
+Not ported yet: workspace change tracking (an opt-in `track_changes` that emits a `changes` attribute on exit),
+request hardening for a local web console (Host, Origin and Fetch-Metadata checks), and Codex gateway options.
 
 ## 9. Tooling
 
-pnpm via corepack, biome, tsup (one entry per subpath), vitest with coverage-v8, Node >= 22, `make` targets per
-FOUNDATIONS 10.2, release-please planned (tags `v*`; the starting version follows the open version decision). The
+pnpm via corepack, biome, tsup (one entry per subpath), vitest with coverage-v8, Node >= 22, one `make` task
+interface (`make check` runs lint, types, tests, build, examples and docs), release-please planned (tags `v*`). The
 monorepo semantic-release config and `release.yml` are removed so nothing can publish from a push.
 
 ## 10. Out of scope for v0.1
@@ -430,26 +430,26 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 
 - [x] Wire contract (`docs/reference/wire-protocol.mdx`)
 - [x] DESIGN.md draft
-- [x] api-designer review (accepted changes applied to this file and the wire doc; relay copy and relay DESIGN.md amended)
+- [x] API design review (accepted changes applied to this file and the wire doc, and to the relay's copy)
 - [x] Carve: hosted modules and the replaced 0.31 modules deleted. The 0.31 porting inputs (Codex and Gemini CLI
-  adapters, agent detection, `service` commands) were removed on Nov 27; git history keeps them (`git show c6c01a1 --stat`)
+  adapters, agent detection, `service` commands) were removed on Nov 27; git history keeps them (the commit before `chore: delete legacy/`)
 - [x] Tooling: pnpm via corepack, biome, tsup (one entry per subpath), vitest + coverage-v8, Makefile; `make lint types test build` green
 - [x] Protocol: zod schemas for every L3 message and event, JSON Schema in `spec/schemas/daemon` (stale check in `make types` and a test)
 - [x] Channel: Noise IK / IKpsk1 on WebCrypto with official vectors, frames, identity, pair links, fingerprint confirmation, handshake driver
 - [x] Supervisor core: supervisor, session, approvals, events + `toTrajectory`, errors, clock, ids, env, stores (memory, file)
 - [x] Runner: `command` (PTY via node-pty, pipes fallback)
 - [x] Testing: fakeRunner + steps, createTestSupervisor, FakeClock, SequentialIds, vitest matchers
-- [x] Tests (Nov 27): 544 passed, 4 skipped (opt-in real relay and platform-specific); lines 95.7%, statements 93.3%,
-  functions 92.9%, branches 85.8%
+- [x] Tests: unit, integration, real-sandbox and keyless end-to-end examples, all in `make check`; a few skip by
+  design (the opt-in real relay test and platform-specific cases). `make test` prints the counts and coverage
 - [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
 - [ ] Runners: codex, gemini-cli (the 0.31 adapters in git history are the reference)
-- [x] Wire contract v1 closed with Console requests W1-W12 (3.3): schemas, broker digest/actor/retry, tenant, list filters
+- [x] Wire contract v1 closed with Console's requests (3.3): schemas, broker digest/actor/retry, tenant, list filters
 - [x] Server: `serve()` local socket on `<home>/daemon.sock` (`/v1/ws`, token 0600, Origin rejected, stale socket
   replaced, never a non-socket) + direct channel (`/v1/connect`, `acceptChannel`, `/v1/health`); offer store (single
   use by compare and set in `established`, durable used record) and peer store (`peers.json` 0600); L3 router with the
   3.2 role table, `local_approvals`, `local_pairing`; byte budgets and `more`, `approval.get` chunks, args truncation,
   `peer.leave`, `peers.revoke`, `session.updated`, `pair.offer` probes (3 s), `pair --confirm` hook (120 s)
-- [x] Child isolation (W9, Nov 25): `src/sandbox`, `child_isolation: "home"` by default. `sandbox-exec` (macOS) and
+- [x] Child isolation (Nov 25): `src/sandbox`, `child_isolation: "home"` by default. `sandbox-exec` (macOS) and
   `bwrap` (Linux, `--unshare-pid`) wrap every spawn: `command` over pipes and node-pty, `claude-code` through
   `spawnClaudeCodeProcess`, custom runners through `io.sandbox`. Read and write deny on the daemon homes, Console,
   viewer and browser profile roots (real paths; unix-socket connects denied on macOS); writes only to cwd, temp and
@@ -458,7 +458,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   on macOS locally and on Linux in the `Sandbox` workflow, which fails when they skip. Env scrubbing matches secret
   substrings. On Linux a deny root created after spawn stays hidden (shadowed parent), and a Node relay reports the
   command's real exit and forwards stop and interrupt with no startup race (`test/sandbox/profile.test.ts`).
-  Re-review round (Nov 26): macOS exec, Mach lookups and unix sockets are deny-by-default with the allowlists in
+  Nov 26: macOS exec, Mach lookups and unix sockets are deny-by-default with the allowlists in
   `src/sandbox/allowlist.ts`, lsopen and Apple Events are denied, and stop sweeps the spawn's sandbox by
   `sandbox_check` attribution (process-tree fallback). Linux hides socket locations and adds an IPC namespace. Runner
   state is checked against symlink redirects. The sandbox reduces risk; a separate OS user is the boundary. Gaps:
@@ -467,7 +467,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Client: `parsePairLink`, `fingerprint` from `./client`, `pair()` / `connect()` over direct with explicit
   identity and `PairedDaemonStore`, connection-state hook, `AbortSignal` per attempt, `RemoteSession` (subscribe with
   seq dedup and lagged fill, input, resize, interrupt, stop, approve/deny with actor and digest, `approval()` chunks)
-- [ ] `./trajectory` subpath (C3)
+- [ ] `./trajectory` subpath
 - [ ] v0.2: child network isolation by default (`sandbox.network: "none"` semantics), with egress brokered by the
   daemon or relay through an allowlisted proxy (the model API for claude-code). v0.1 ships `--sandbox-network none`
   as an owner opt-in (Linux: --unshare-net, which also closes abstract sockets; macOS: deny network*).
@@ -481,15 +481,15 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] CLI `viewport-daemon` / `vpd` (Nov 25): `up` (detached `serve`, log 0600), `down` (pid file checked against the
   writer lock), `serve`, `status` / `doctor` (endpoints, relay state, isolation, stop sweep method, file-mode and
   stale-lock checks), `run`, `start`, `ls`, `attach`, `stop`, `approve` / `deny` (local approvals only, answers carry
-  the digest), `pair` (D1 `--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
+  the digest), `pair` (`--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
   codes 0/1/2/3 not running/4 isolation unavailable/130; only the local socket after start; relay tokens from env or
   a 0600 file; `test-script` runner only with the hidden `serve --test-runners` flag (status, doctor and the log warn); example `cli-quickstart`
 - [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd), `logs`
-- [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
+- [ ] Optional `track_changes` (workspace change tracking, section 8)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
 - [x] CI: `ci.yml` runs `make check` on Node 22 and 24 with bubblewrap, plus `pnpm audit`; `sandbox.yml` runs the
   real bwrap tests on Linux and fails when they skip; `semantic-pr.yml` checks PR titles
 - [ ] release-please; actions pinned by SHA
 - [x] Docs (`docs/*.mdx`, README with checked code), seven keyless examples, CONTRIBUTING, CODE_OF_CONDUCT,
-  issue and PR templates, full LICENSE, CHANGELOG `0.1.0 - Unreleased`
+  issue and PR templates, full LICENSE, CHANGELOG `0.32.0 - Unreleased`
 - [ ] Adversarial review clean

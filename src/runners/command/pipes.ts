@@ -47,7 +47,7 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
         }),
       );
     });
-    // When the command exits on its own, whatever it left running in its sandbox goes too (review a3 M1), before
+    // When the command exits on its own, whatever it left running in its sandbox goes too, before
     // the spawn's marker is dropped. Done on `exit`, not `close`: a leftover holding stdout open would delay `close`.
     let cleanup: Promise<unknown> = Promise.resolve();
     child.once("exit", () => {

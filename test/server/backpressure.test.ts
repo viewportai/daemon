@@ -142,7 +142,7 @@ describe("backpressure end to end", () => {
     expect(lagged).toMatchObject({ type: "session.lagged", session_id: remote.id });
     const liveOutputs = pushes.filter((p) => p.type === "event" && p.event.type === "output");
     expect(liveOutputs).toEqual([]);
-    expect(seqs).toEqual(seqs.map((_, i) => i + 1)); // in order, no hole (final review L4)
+    expect(seqs).toEqual(seqs.map((_, i) => i + 1)); // in order, no hole
     client.close();
   });
 

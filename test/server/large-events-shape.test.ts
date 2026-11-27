@@ -43,7 +43,7 @@ function fastest(run: () => void): number {
   return best;
 }
 
-describe("shapeLarge is linear (re-review M2)", () => {
+describe("shapeLarge is linear", () => {
   const ten = 10 * 1024 * 1024;
   const cases: [string, SessionEvent][] = [
     [
@@ -113,7 +113,7 @@ describe("shapeLarge is linear (re-review M2)", () => {
   }
 });
 
-describe("steps 2 and 4 reach every string (re-review M3b)", () => {
+describe("steps 2 and 4 reach every string", () => {
   test("a string under an array index is cut; its digest goes under the longest [a-z_] prefix", () => {
     const tags = ["ok", "t".repeat(100_000)];
     const event = ev({
@@ -150,7 +150,7 @@ describe("steps 2 and 4 reach every string (re-review M3b)", () => {
   });
 });
 
-describe("step 4 cuts to 128 code points (re-review M4)", () => {
+describe("step 4 cuts to 128 code points", () => {
   test("an unbounded call_id keeps 128 code points, digested under call_id", () => {
     const callId = "😀".repeat(30_000);
     const body = shaped(ev({ type: "tool_call", call_id: callId, tool_name: "t", args: {}, status: "started" }));

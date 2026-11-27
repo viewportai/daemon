@@ -11,7 +11,7 @@ const SESSION = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const noop = () => {};
 const logger: Logger = { debug: noop, info: noop, warn: noop, error: noop };
 
-describe("session.events shapes lazily and reads the store in bounded batches (re-review H1)", () => {
+describe("session.events shapes lazily and reads the store in bounded batches", () => {
   test("32 pipelined requests over 3,000 x 60 KB events: bounded reads, no long loop stalls, bounded heap", async () => {
     const content = "x".repeat(60_000);
     const log: SessionEvent[] = Array.from({ length: 3_000 }, (_, i) => ({

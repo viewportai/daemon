@@ -2,7 +2,7 @@ import childProcess, { exec, execFile, execFileSync, execSync, spawn, spawnSync 
 import { describe, expect, test } from "vitest";
 import { spawnRefusal, takeChildViolations, takeViolations } from "./signal-guard.js";
 
-describe("test signal guard (review a3): no kill-type commands from tests", () => {
+describe("test signal guard: no kill-type commands from tests", () => {
   test("each form throws before anything is spawned", () => {
     const forms: [string, () => unknown][] = [
       ['spawnSync("/bin/kill")', () => spawnSync("/bin/kill", ["-9", "1"])],

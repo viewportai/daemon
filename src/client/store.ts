@@ -14,7 +14,7 @@ export interface PairedDaemon {
 }
 
 /**
- * Where a viewer keeps its paired daemons (C1). Console passes its own (IndexedDB, a database); tests use
+ * Where a viewer keeps its paired daemons. Console passes its own (IndexedDB, a database); tests use
  * `memoryPairedDaemonStore()`. The client never deletes a record on its own: reject codes are advisory (wire 4.1).
  */
 export interface PairedDaemonStore {

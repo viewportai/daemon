@@ -47,7 +47,7 @@ function findLeftoversRaw(): Leftover[] {
  */
 export function killLeftovers(leftovers: readonly Leftover[]): void {
   const own = getpgid();
-  // Re-check each one right before signalling (the guard for the teardown's kill, review final): the same pid must
+  // Re-check each one right before signalling (the guard for the teardown's kill): the same pid must
   // still be this user's, carry the same command, and lead the same group; a pid reused since is left alone.
   const now = new Map(findLeftoversRaw().map((p) => [p.pid, p]));
   for (const p of leftovers) {

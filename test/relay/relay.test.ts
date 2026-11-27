@@ -204,7 +204,7 @@ describe("relay (wire 6)", () => {
   });
 });
 
-describe("relay link hardening (final review M1, L1)", () => {
+describe("relay link hardening", () => {
   test("links never carry the daemon's relay token unless told to", async () => {
     const relay = await createTestRelay({ daemonTokens: [TOKEN], viewerTokens: ["viewer-token-abcdefghijklmnop"] });
     closers.push(() => relay.close());

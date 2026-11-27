@@ -11,7 +11,7 @@ import type { Store } from "../../src/store/types.js";
 import { waitFor } from "../helpers.js";
 import { cleanup, tempHome } from "./helpers.js";
 
-// Round 4 re-review: the record says last_seq 5 but line 5 of the log is torn (newline-terminated). The store has
+// The record says last_seq 5 but line 5 of the log is torn (newline-terminated). The store has
 // nothing after seq 4, so session.events must not answer "no events, more: true": a client paging on `more` would
 // loop forever.
 const SESSION = "ses_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
@@ -23,7 +23,7 @@ afterEach(async () => {
   for (const close of closers.splice(0).reverse()) await close();
 });
 
-describe("session.events past a torn tail (round 4 re-review)", () => {
+describe("session.events past a torn tail", () => {
   test("an empty page never says more; a client paging on `more` terminates", async () => {
     const dir = await tempHome();
     closers.push(() => cleanup(dir));
