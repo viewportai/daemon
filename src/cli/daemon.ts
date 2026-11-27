@@ -21,7 +21,7 @@ import { type CommandSpec, type FlagSpec, parseHostPort } from "./args.js";
 import { CliError, EXIT } from "./exit.js";
 import { assertSocketPathFits, type CliIO, type HomePaths } from "./io.js";
 import { LocalDaemon } from "./local.js";
-import { type Output, table } from "./output.js";
+import { type Output, shortReason, table } from "./output.js";
 import { processStartTime } from "./proc.js";
 import { LEGACY_TEST_RUNNERS_ENV, TEST_RUNNER_NAME, TEST_RUNNERS_WARNING, testRunners } from "./test-runner.js";
 
@@ -866,7 +866,14 @@ function statusCommandFor(doctor: boolean): Command {
         ],
         ["Approvals", status.local_approvals ? "paired controllers and the local token" : "paired controllers only"],
         ["Pairing", status.local_pairing === false ? "refused on the local socket" : "pair over the local socket"],
-        ["Runners", status.runners.map((r) => (r.available ? r.name : `${r.name} (unavailable)`)).join(", ")],
+        [
+          "Runners",
+          status.runners
+            .map((r) =>
+              r.available ? r.name : `${r.name} (unavailable${r.reason ? `: ${shortReason(r.reason)}` : ""})`,
+            )
+            .join(", "),
+        ],
       ];
       const text = [
         ...rows.map(([k, v]) => `${k.padEnd(10)} ${v}`),

@@ -1,7 +1,7 @@
 /** Exit codes of `viewport-daemon` (documented in `--help` and docs/quickstart.mdx). */
 export const EXIT = {
   ok: 0,
-  /** Anything that failed: a daemon error, a refused request, a timeout. */
+  /** Anything that failed: a daemon error, a refused request, a timeout, a runner unavailable for another reason than isolation. */
   error: 1,
   /** Bad command line. */
   usage: 2,
@@ -15,7 +15,7 @@ export const EXIT = {
 
 export const EXIT_CODES_HELP = `Exit codes:
   0    ok
-  1    error (the daemon refused, a request failed, a timeout)
+  1    error (the daemon refused, a request failed, a timeout, the runner is unavailable)
   2    usage (bad flags or arguments)
   3    the daemon is not running
   4    child isolation unavailable

@@ -10,7 +10,7 @@ import { type FlagSpec, parseInteger } from "./args.js";
 import type { Command, Context } from "./daemon.js";
 import { CliError, EXIT } from "./exit.js";
 import { type Fields, type LocalDaemon, RequestError, withDaemon } from "./local.js";
-import { table, when } from "./output.js";
+import { shortReason, table, when } from "./output.js";
 
 const str = (ctx: Context, name: string): string | undefined => ctx.flags[name] as string | undefined;
 const usage = (message: string): CliError => new CliError(message, EXIT.usage, "cli.usage");
@@ -80,8 +80,19 @@ function runnerAndPrompt(ctx: Context): { runner: string; prompt: string | undef
 /** Refusals that need a better explanation than the wire message. */
 function explain(error: unknown): unknown {
   if (!(error instanceof RequestError)) return error;
-  if (error.code === "daemon.runner_unavailable" && /isolation|sandbox/i.test(error.message)) {
-    return new CliError(error.message, EXIT.isolationUnavailable, error.code, error.error.details);
+  if (error.code === "daemon.runner_unavailable") {
+    // Exit 4 only when child isolation is what is missing. Any other unavailable runner (claude-code without a
+    // login token, say) is a plain error: no session started, so never 0.
+    const details = error.error.details as { runner?: unknown; child_isolation?: unknown } | undefined;
+    if (details?.child_isolation !== undefined || /^Child isolation is unavailable/.test(error.message)) {
+      return new CliError(error.message, EXIT.isolationUnavailable, error.code, error.error.details);
+    }
+    const short = shortReason(error.message);
+    const message =
+      typeof details?.runner === "string" && short !== error.message
+        ? `${details.runner} is unavailable: ${short}. ${error.message}`
+        : error.message;
+    return new CliError(message, EXIT.error, error.code, error.error.details);
   }
   // Validation issues are in the details: put them in the message too, for the plain (non-JSON) output.
   const issues = (error.error.details as { issues?: { path?: string; message?: string }[] } | undefined)?.issues;

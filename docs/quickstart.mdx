@@ -75,7 +75,7 @@ on stdout.
 | Exit code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | Error: the daemon refused, a request failed, a timeout |
+| 1 | Error: the daemon refused, a request failed, a timeout, or `start`/`run` named a runner that is unavailable (for example claude-code without a login token) |
 | 2 | Usage: bad flags or arguments |
 | 3 | The daemon is not running |
 | 4 | Child isolation unavailable (`--child-isolation home` with no working sandbox backend) |

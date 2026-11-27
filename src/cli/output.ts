@@ -1,3 +1,4 @@
+import { CLAUDE_AUTH_FIX, CLAUDE_AUTH_SHORT } from "../runners/claude-code/auth.js";
 import type { CliIO } from "./io.js";
 
 /** Human or machine output for one command. Machine output goes to stdout only. */
@@ -53,4 +54,14 @@ export function when(iso: string | undefined): string {
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
+ * Why a runner is unavailable, in a few words for one line: the known claude-code login problem by name, otherwise
+ * the reason's first sentence, cut to 80 characters.
+ */
+export function shortReason(reason: string): string {
+  if (reason === CLAUDE_AUTH_FIX) return CLAUDE_AUTH_SHORT;
+  const first = reason.split(/(?<=\.)\s/)[0]!.replace(/\.$/, "");
+  return first.length <= 80 ? first : `${first.slice(0, 79)}\u2026`;
 }

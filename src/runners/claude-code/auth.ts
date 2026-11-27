@@ -50,6 +50,9 @@ export const CLAUDE_AUTH_FIX =
   "over): run `claude setup-token`, then `viewport-daemon claude-token` and paste the token (read from stdin, " +
   "stored 0600 in the daemon home). Or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.";
 
+/** {@link CLAUDE_AUTH_FIX} in a few words, for one-line listings (`status`, `doctor`) and the lead of `start`'s error. */
+export const CLAUDE_AUTH_SHORT = "needs a login token, run `viewport-daemon claude-token`";
+
 function settingsAuth(env: RunnerContext["env"], home: string | undefined): boolean {
   const dir =
     env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR)

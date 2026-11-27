@@ -134,7 +134,7 @@ the script to show `run`'s exit code; everything else is the CLI's own output:
    Stop sweep kernel
    Approvals  paired controllers only
    Pairing    pair over the local socket
-   Runners    command, claude-code (unavailable)
+   Runners    command, claude-code (unavailable: needs a login token, run `viewport-daemon claude-token`)
    
    Warning: claude-code: Claude Code is installed, but sandboxed sessions need their own login (your `claude` login does not carry over): run `claude setup-token`, then `viewport-daemon claude-token` and paste the token (read from stdin, stored 0600 in the daemon home). Or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.
    $ viewport-daemon run -- node -e "console.log('tests passed'); process.exit(7)"
@@ -190,9 +190,10 @@ viewport-daemon: The session cwd /Users/you is not allowed under child isolation
 ```
 
 `viewport-daemon run` waits for the session and exits with the session's own exit code (128 + n for signal n), so the
-example exits 7. Codes 1 to 4 also mean CLI conditions (1 error, 2 usage, 3 daemon not running, 4 child isolation
-unavailable; `viewport-daemon --help` lists them), so a script that needs to tell them apart should give its own
-command other codes, or read the last line of `viewport-daemon run --json` (`{"type":"result",...,"exit_code":7}`).
+example exits 7. Codes 1 to 4 also mean CLI conditions (1 error, including a runner that is unavailable, 2 usage,
+3 daemon not running, 4 child isolation unavailable; `viewport-daemon --help` lists them), so a script that needs to
+tell them apart should give its own command other codes, or read the last line of `viewport-daemon run --json`
+(`{"type":"result",...,"exit_code":7}`).
 
 The commands, grouped as `viewport-daemon --help` lists them:
 

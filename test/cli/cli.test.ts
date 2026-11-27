@@ -47,6 +47,10 @@ beforeAll(async () => {
   home = await tempHome();
   daemon = await serving(home, ["--name", "box"]);
   token = (await fs.readFile(path.join(home, "token"), "utf8")).trim();
+  // The scripted claude-code checks its login like the real one: give this home a (fake) token.
+  const t = terminal();
+  t.stdin.end("test-claude-token-not-real-0001\n");
+  expect((await cli(["claude-token", "--home", home], t)).code).toBe(0);
 });
 
 afterAll(async () => {
@@ -151,6 +155,50 @@ describe("sessions", () => {
     expect(refused.code).toBe(2);
     expect(refused.err).toContain("The claude-code runner has no terminal; drop --terminal.");
   });
+
+  test.runIf(sandboxed)(
+    "claude-code without a login: start exits 1 with the reason, status and doctor show it inline",
+    async () => {
+      const bare = await tempHome();
+      const other = await serving(bare);
+      try {
+        const lead = "claude-code is unavailable: needs a login token, run `viewport-daemon claude-token`.";
+        const started = await cli(["start", "claude-code", "fix the failing test", "--home", bare]);
+        expect({ code: started.code, out: started.out }).toEqual({ code: EXIT.error, out: "" });
+        expect(started.err).toContain(lead);
+        expect(started.err).toContain("claude setup-token");
+        const json = await cli(["start", "--json", "claude-code", "x", "--home", bare]);
+        expect(json.code).toBe(EXIT.error);
+        expect(json.json).toEqual([
+          {
+            error: {
+              code: "daemon.runner_unavailable",
+              message: expect.stringContaining(lead),
+              details: { runner: "claude-code" },
+            },
+            exit_code: EXIT.error,
+          },
+        ]);
+        expect((await cli(["ls", "--json", "--home", bare])).json[0]).toMatchObject({ sessions: [] });
+
+        const inline = "claude-code (unavailable: needs a login token, run `viewport-daemon claude-token`)";
+        for (const command of ["status", "doctor"]) {
+          const human = await cli([command, "--home", bare]);
+          expect(human.out).toMatch(/^Runners\s.*claude-code \(unavailable: needs a login token/m);
+          expect(human.out).toContain(inline);
+          const data = (await cli([command, "--json", "--home", bare])).json[0]!;
+          expect(data.runners).toContainEqual({
+            name: "claude-code",
+            available: false,
+            reason: expect.stringContaining("viewport-daemon claude-token"),
+          });
+        }
+      } finally {
+        expect(await other.stop()).toBe(0);
+        await cleanup(bare);
+      }
+    },
+  );
 
   test("an invalid runner option is explained in the plain error", async () => {
     const bad = await run(["start", "claude-code", "x", "--", "--unknown-flag"]);
