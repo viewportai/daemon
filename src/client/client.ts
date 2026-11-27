@@ -41,7 +41,7 @@ export interface ClientOptions {
   transports?: TransportFactory;
 }
 
-const DEFAULT_CLIENT: ClientInfo = { name: "@viewportai/daemon/client", version: "0.32.0-dev" };
+const DEFAULT_CLIENT: ClientInfo = { name: "@viewportai/daemon/client", version: "0.32.0" };
 
 /** A request's fields, without `type` and `id`. */
 export type RequestFields<T extends RequestType> = Omit<RequestOf<T>, "type" | "id">;

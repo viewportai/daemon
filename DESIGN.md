@@ -1,6 +1,7 @@
 # Viewport Daemon: design
 
-Status: In development. Target release `0.32.0` (breaking, from `0.31.0`). Branch `m5/refactor`.
+Status: v0.1 rebuild, unreleased; ships as `0.32.0` (breaking, from the earlier codebase's `0.31.0`); first release
+planned December 11, 2026. Branch `m5/refactor`.
 Wire contract: `docs/reference/wire-protocol.mdx` (normative). Relay: `viewportai/relay`, same contract.
 
 ## 0. What it is, in one sentence
@@ -418,10 +419,10 @@ capture, container proofs, local console UI.
 ## 9. Tooling
 
 pnpm via corepack, biome, tsup (one entry per subpath), vitest with coverage-v8, Node >= 22, `make` targets per
-FOUNDATIONS 10.2, release-please (tags `v*`, starting `v0.32.0`; old `v0.2.0` is lower so it is harmless). The
+FOUNDATIONS 10.2, release-please planned (tags `v*`; the starting version follows the open version decision). The
 monorepo semantic-release config and `release.yml` are removed so nothing can publish from a push.
 
-## 10. Out of scope for 0.32
+## 10. Out of scope for v0.1
 
 PAKE short codes, multi-relay routing, observe mode, git worktree isolation, workflows, Windows PTY (pipes work).
 
@@ -437,7 +438,8 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [x] Supervisor core: supervisor, session, approvals, events + `toTrajectory`, errors, clock, ids, env, stores (memory, file)
 - [x] Runner: `command` (PTY via node-pty, pipes fallback)
 - [x] Testing: fakeRunner + steps, createTestSupervisor, FakeClock, SequentialIds, vitest matchers
-- [x] Tests: 225, lines 97.0%, statements 95.1%, functions 94.4%, branches 88.1%
+- [x] Tests (Nov 27): 544 passed, 4 skipped (opt-in real relay and platform-specific); lines 95.7%, statements 93.3%,
+  functions 92.9%, branches 85.8%
 - [x] Runner: `claude-code` (Agent SDK, approvals, multi-turn resume) on the shared agent turn loop
 - [ ] Runners: codex, gemini-cli (inputs in `legacy/src/adapters`)
 - [x] Wire contract v1 closed with Console requests W1-W12 (3.3): schemas, broker digest/actor/retry, tenant, list filters
@@ -476,7 +478,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [ ] Client auto-reconnect (RemoteSession resume across channels), `pairedViewer()`
 - [x] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
 - [x] CLI `viewport-daemon` / `vpd` (Nov 25): `up` (detached `serve`, log 0600), `down` (pid file checked against the
-  writer lock), `serve`, `status` / `doctor` (endpoints, relay state, isolation, the interim warning, file-mode and
+  writer lock), `serve`, `status` / `doctor` (endpoints, relay state, isolation, stop sweep method, file-mode and
   stale-lock checks), `run`, `start`, `ls`, `attach`, `stop`, `approve` / `deny` (local approvals only, answers carry
   the digest), `pair` (D1 `--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit
   codes 0/1/2/3 not running/4 isolation unavailable/130; only the local socket after start; relay tokens from env or
@@ -484,6 +486,9 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
 - [ ] CLI later: QR codes (no QR dependency yet), `service install` (launchd/systemd, `legacy/src/cli/service-commands.ts`), `logs`
 - [ ] Optional `track_changes` port of `workspace-changes.ts` (owner-wip/2026 e2f6898)
 - [ ] Output compaction over 50 MB per session (store `earliestSeq` already reported)
-- [ ] release-please, CI (pnpm + make check on Node 22/24, actions pinned by SHA); `.github/workflows/ci.yml` is still the 0.31 npm workflow
-- [ ] Docs (README and the 0.31 `docs/*.md` are stale), examples, hygiene, CHANGELOG
+- [x] CI: `ci.yml` runs `make check` on Node 22 and 24 with bubblewrap, plus `pnpm audit`; `sandbox.yml` runs the
+  real bwrap tests on Linux and fails when they skip; `semantic-pr.yml` checks PR titles
+- [ ] release-please; actions pinned by SHA
+- [x] Docs (`docs/*.mdx`, README with checked code), seven keyless examples, CONTRIBUTING, CODE_OF_CONDUCT,
+  issue and PR templates, full LICENSE, CHANGELOG `0.1.0 - Unreleased`
 - [ ] Adversarial review clean

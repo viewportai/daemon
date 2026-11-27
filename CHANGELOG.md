@@ -1,3 +1,47 @@
+# Changelog
+
+All notable changes to `@viewportai/daemon`. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+The 0.32.0 entry is the v0.1 rebuild. The entries after it are the previous codebase's releases (up to 0.31.0,
+published from the old monorepo), kept unchanged. The rebuild ships as 0.32.0, part of the Viewport v0.1 rebuild; 0.31.x and earlier were the earlier codebase.
+
+## [0.32.0] - Unreleased
+
+A rewrite around one primitive: supervise agent processes on your own machines, and stream and control them
+locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new APIs, new on-disk layout.
+
+### Added
+
+- Supervisor (`createSupervisor`): sessions on runners, every event persisted before it is sent, approval policies
+  (`allow`, `deny`, `ask`) before humans, fail-closed approvals on timeout and session end, `toTrajectory`.
+- Stores: in memory, and a file store with atomic 0600 writes, a writer lock, idempotent start keys and
+  restart-interrupted sessions that are never re-run.
+- Runners: `command` (a real PTY through node-pty, pipes fallback) and `claude-code` (Claude Agent SDK, approvals
+  through `canUseTool`, multi-turn resume).
+- Child sandbox, on by default (`child_isolation: "home"`): `sandbox-exec` on macOS and bubblewrap on Linux. Deny
+  roots for the daemon, Console and viewer homes and browser profiles; writes only to the cwd, temp and runner
+  state; persistence locations write-protected; deny-by-default executables, Mach services and unix sockets on
+  macOS; PID and IPC namespaces on Linux; stop sweeps detached children; fails closed with the one-command fix.
+  `sandbox.network: "none"` (`--sandbox-network none`) as an owner opt-in.
+- Channel: Noise IK and IKpsk1 on WebCrypto, tested against the official vectors; single-use pairing links,
+  full fingerprint confirmation, revocation.
+- Server (`serve`): local API on a 0600 Unix socket with a 0600 token, a direct WebSocket endpoint, offers, peers,
+  roles, byte budgets and backpressure.
+- Relay client (`connectRelay`): registers with an origin-bound proof, reconnects with backoff and jitter.
+- Viewer client (`@viewportai/daemon/client`, browser-safe): pair by link, reconnect by key, stream and drive
+  sessions, answer approvals bound to an `action_digest`.
+- CLI `viewport-daemon` (alias `vpd`): `up`, `down`, `serve`, `status`, `doctor`, `run`, `start`, `ls`, `attach`,
+  `stop`, `approve`, `deny`, `pair`, `peers`, `claude-token`; `--json` and stable exit codes.
+- Testing helpers (`@viewportai/daemon/testing`): scripted fake runners, a test supervisor, a fake clock,
+  sequential ids, an in-process relay and vitest matchers.
+- JSON Schemas for every wire message in `spec/schemas`, seven keyless examples, docs and a security model with
+  its known gaps.
+
+### Removed
+
+- The YAML workflow engine, Context Vault, hosted pairing and team features, the old relay bridge and its
+  encryption, the old WebSocket protocol and session discovery. See DESIGN.md section 7.
+
 # [0.31.0](https://github.com/viewportai/viewport/compare/@viewportai/daemon@0.30.0...@viewportai/daemon@0.31.0) (2026-06-12)
 
 

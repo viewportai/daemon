@@ -123,7 +123,7 @@ export class LocalDaemon {
     const daemon = new LocalDaemon(ws);
     daemon.hello = await daemon.request("hello", {
       protocols: [PROTOCOL_ID],
-      client: { name: "viewport-daemon-cli", version: "0.32.0-dev" },
+      client: { name: "viewport-daemon-cli", version: "0.32.0" },
     });
     return daemon;
   }

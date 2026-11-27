@@ -1,32 +1,17 @@
-## Summary
-- What changed?
-- Why was this change needed?
+## What and why
 
-## Scope
-- Components touched:
-- Any out-of-scope items explicitly deferred:
+<!-- What changed, and why it was needed. Link the issue if there is one. -->
 
-## PR Title
-- Conventional Commit format: `type(scope): summary`
-- Max length: 70 chars
-- Chosen title:
+## How it is tested
 
-## Testing
-- [ ] `make check` (lint, types, tests with coverage, build, examples, docs)
-- Additional manual checks performed:
+<!-- Name the test that proves the change. For a bug fix, the test that failed before. -->
 
-## Release Impact
-- Semantic intent: `feat` / `fix` / `refactor` / `docs` / `test` / `chore`
-- Expected version impact: `major` / `minor` / `patch` / `none`
-- Any required env/secret/config changes:
-
-## Operational Notes
-- Migration or rollout steps:
-- Monitoring/rollback notes:
+- [ ] `make check` passes (lint, types, tests with coverage, build, examples, docs)
+- [ ] Sandbox changes: the real-sandbox tests ran on macOS, or the `Sandbox` workflow ran on Linux
 
 ## Checklist
-- [ ] PR title follows Conventional Commits
-- [ ] PR title is 70 chars or fewer
-- [ ] Tests added/updated for behavioral changes
-- [ ] Docs updated for user-facing or operational changes
-- [ ] No sensitive data or local-only artifacts included
+
+- [ ] PR title is a conventional commit (`type(scope): summary`), 70 characters or fewer
+- [ ] Docs and examples updated for user-facing changes
+- [ ] Wire contract changes are mirrored in the relay repo
+- [ ] No secrets, tokens or local-only files

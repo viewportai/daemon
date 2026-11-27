@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Security issues: do not file them here. See SECURITY.md to report privately."
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "Commit or version of @viewportai/daemon (`vpd --version`)"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: "OS and version, Node version, and on Linux the bubblewrap version"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: "The smallest code or CLI commands that show the problem"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: vpd doctor output
+      description: "Output of `vpd doctor`, if the daemon or the sandbox is involved. Remove anything private."
+      render: text

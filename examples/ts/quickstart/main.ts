@@ -6,8 +6,11 @@
  * "claude-code" (or any built-in runner) and drop the fake.
  */
 import assert from "node:assert/strict";
+// #region imports
 import { createSupervisor } from "@viewportai/daemon";
 import { callTool, exit, fakeRunner, say } from "@viewportai/daemon/testing";
+
+// #endregion
 
 // #region runner-types
 // A custom runner's name is typed by declaration merging. The built-ins ("command", "claude-code") need none.

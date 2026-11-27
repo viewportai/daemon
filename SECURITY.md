@@ -18,8 +18,8 @@ reporters in the release notes unless you prefer otherwise.
 
 ## Supported versions
 
-Security fixes land on the latest minor release. Versions before `0.32.0` (the pre-refactor protocol) are not
-supported.
+Security fixes land on the latest minor release. `0.31.0` and earlier on npm are the previous codebase, with the
+pre-rebuild protocol, and are not supported.
 
 ## Scope
 

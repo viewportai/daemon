@@ -32,7 +32,7 @@ examples:
 	$(PNPM) exec tsc -p examples
 	$(PNPM) exec tsx scripts/run-examples.ts
 
-# No ts/python fences in docs/; every <include> names an existing region under examples/.
+# No ts/python fences in docs/; every <include> names an existing region under examples/; README ts blocks match theirs.
 docs:
 	$(PNPM) exec tsx scripts/check-docs.ts
 

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { checkDocs } from "../../scripts/check-docs.js";
+import { checkDocs, checkReadme } from "../../scripts/check-docs.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -87,6 +87,53 @@ describe("check-docs", () => {
     });
     expect(messages(root)).toEqual([
       'docs/a.mdx:1: include ../examples/ts/demo/main.ts#start: region "start" is defined twice',
+    ]);
+  });
+
+  test("README ts blocks must follow an include marker and match its regions byte for byte", () => {
+    const two = `${EXAMPLE}// #region next\nconst b = 2;\n// #endregion\n`;
+    const ok = repo({
+      "examples/ts/demo/main.ts": two,
+      "README.md": [
+        "# Demo",
+        "<!-- include examples/ts/demo/main.ts#start,next -->",
+        "```ts",
+        "const a = 1;",
+        "",
+        "const b = 2;",
+        "```",
+        "```bash",
+        "make check",
+        "```",
+      ].join("\n"),
+    });
+    expect(checkReadme(ok)).toEqual([]);
+
+    const bad = repo({
+      "examples/ts/demo/main.ts": two,
+      "README.md": [
+        "```ts",
+        "const loose = 1;",
+        "```",
+        "<!-- include examples/ts/demo/main.ts#start -->",
+        "```ts",
+        "const a = 2;",
+        "```",
+        "<!-- include examples/ts/demo/main.ts#missing -->",
+        "```ts",
+        "x",
+        "```",
+        "<!-- include src/index.ts#x -->",
+        "```ts",
+        "x",
+        "```",
+      ].join("\n"),
+    });
+    expect(checkReadme(bad).map((p) => `${p.line}: ${p.message}`)).toEqual([
+      "1: fenced ts block without an include marker",
+      "5: block differs from examples/ts/demo/main.ts#start",
+      "8: include examples/ts/demo/main.ts#missing: a region is missing",
+      "12: include src/index.ts#x: not a region under examples/",
     ]);
   });
 });

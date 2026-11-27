@@ -7,6 +7,10 @@
  *
  * One exemption: the wire contract's TypeScript shape declarations (docs/reference/wire-protocol.mdx). That page is
  * normative and shared byte for byte with the relay repo; its `ts` block is a type listing, not example code.
+ *
+ * README.md is read on GitHub, which does not render `<include>`, so its code is copied, and checked instead: every
+ * ts block there must directly follow a `<!-- include examples/<file>#<region>[,<region>...] -->` marker and equal
+ * those regions (blank edge lines dropped) joined by one blank line, byte for byte.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -46,6 +50,20 @@ function regionProblem(source: string, region: string): string | undefined {
   if (end === -1) return `region "${region}" is never closed`;
   if (lines.slice(start + 1, start + 1 + end).every((l) => l.trim() === "")) return `region "${region}" is empty`;
   return undefined;
+}
+
+/** The lines between a region's markers, or undefined when the region is missing or broken. */
+function regionBody(source: string, region: string): string | undefined {
+  if (regionProblem(source, region)) return undefined;
+  const lines = source.split("\n");
+  const start = lines.findIndex((l) =>
+    new RegExp(`^\\s*(//\\s*#region|#\\s*region)\\s+${escapeRegExp(region)}\\s*$`).test(l),
+  );
+  const end = lines.slice(start + 1).findIndex((l) => /^\s*(\/\/\s*#endregion|#\s*endregion)\b/.test(l));
+  return lines
+    .slice(start + 1, start + 1 + end)
+    .join("\n")
+    .replace(/^\s*\n|\n\s*$/g, ""); // a formatter may leave a blank line inside a region's edges
 }
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -103,9 +121,52 @@ export function checkDocs(root: string): DocProblem[] {
   return problems;
 }
 
+const README_MARKER = /^<!--\s*include\s+(\S+)\s*-->\s*$/;
+
+/** README.md: each ts block follows an include marker and matches the regions it names (see the header). */
+export function checkReadme(root: string): DocProblem[] {
+  const file = path.join(root, "README.md");
+  if (!fs.existsSync(file)) return [];
+  const problems: DocProblem[] = [];
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  const examples = path.join(root, "examples") + path.sep;
+  for (let i = 0; i < lines.length; i++) {
+    const m = FENCE.exec(lines[i]!);
+    if (!m) continue;
+    const marker = m[1]!;
+    const close = lines.findIndex((l, j) => j > i && l.trim() === marker);
+    const end = close === -1 ? lines.length : close;
+    const lang = m[2]!.toLowerCase();
+    if (CODE_LANGS.has(lang)) {
+      const include = README_MARKER.exec(lines[i - 1] ?? "");
+      if (!include) {
+        problems.push({ file: "README.md", line: i + 1, message: `fenced ${lang} block without an include marker` });
+      } else {
+        const [ref = "", regions = ""] = include[1]!.split("#");
+        const resolved = path.resolve(root, ref);
+        const wanted = regions.split(",").filter((r) => r !== "");
+        if (!resolved.startsWith(examples) || !fs.existsSync(resolved) || wanted.length === 0) {
+          problems.push({ file: "README.md", line: i, message: `include ${include[1]}: not a region under examples/` });
+        } else {
+          const source = fs.readFileSync(resolved, "utf8");
+          const bodies = wanted.map((r) => regionBody(source, r));
+          const shown = lines.slice(i + 1, end).join("\n");
+          if (bodies.some((b) => b === undefined)) {
+            problems.push({ file: "README.md", line: i, message: `include ${include[1]}: a region is missing` });
+          } else if (bodies.join("\n\n") !== shown) {
+            problems.push({ file: "README.md", line: i + 1, message: `block differs from ${include[1]}` });
+          }
+        }
+      }
+    }
+    i = end;
+  }
+  return problems;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const problems = checkDocs(root);
+  const problems = [...checkDocs(root), ...checkReadme(root)];
   for (const p of problems) console.error(`${p.file}:${p.line}: ${p.message}`);
   const pages = docFiles(path.join(root, "docs")).length;
   console.log(`docs: ${pages} pages, ${problems.length} problem${problems.length === 1 ? "" : "s"}`);

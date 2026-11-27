@@ -31,7 +31,7 @@ import { bearerMatches, loadOrCreateToken } from "./token.js";
 import { EventRecordCache, shapeInfo } from "./wire.js";
 
 /** The daemon version reported in `hello` and handshake message 2. */
-export const DAEMON_VERSION = "0.32.0-dev";
+export const DAEMON_VERSION = "0.32.0";
 
 /** What `pair --confirm` shows the operator (wire 5.3): both full fingerprints, compared in groups of 4. */
 export interface PairConfirmRequest {
