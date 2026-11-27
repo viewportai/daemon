@@ -65,6 +65,15 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   };
 
   beforeAll(() => {
+    // The fake HOME must sit outside every sandbox write root, and the OS temp dir is one (macOS includes the whole
+    // per-user temp dir), so it lives under the checkout. A run killed before afterAll leaves one behind: remove
+    // those first (older than an hour, so a concurrent run keeps its own). .gitignore lists the prefix as a backstop.
+    for (const entry of fs.readdirSync(ROOT)) {
+      const stale = path.join(ROOT, entry);
+      if (entry.startsWith(".vpd-sbx-real-") && Date.now() - fs.statSync(stale).mtimeMs > 3_600_000) {
+        fs.rmSync(stale, { recursive: true, force: true });
+      }
+    }
     fakeRoot = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, ".vpd-sbx-real-")));
     tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-sbx-real-")));
     made.push(fakeRoot, tmpRoot);

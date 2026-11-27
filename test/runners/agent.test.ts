@@ -220,10 +220,10 @@ describe("lazySdk", () => {
   });
 
   test("any other load failure names the cause", async () => {
-    const get = lazySdk("codex", "@openai/codex-sdk", () => Promise.reject("bad export"));
+    const get = lazySdk("my-agent", "my-agent-sdk", () => Promise.reject("bad export"));
     await expect(get()).rejects.toMatchObject({
       code: "daemon.runner_unavailable",
-      message: "The codex runner could not load @openai/codex-sdk: bad export",
+      message: "The my-agent runner could not load my-agent-sdk: bad export",
     });
     const commonJs = lazySdk("x", "p", () =>
       Promise.reject(Object.assign(new Error("m"), { code: "MODULE_NOT_FOUND" })),

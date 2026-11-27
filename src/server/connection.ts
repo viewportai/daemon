@@ -16,8 +16,9 @@ import { parseRequest, utf8Length } from "../protocol/parse.js";
 import type { Push } from "../protocol/pushes.js";
 import type { Request, RequestOf, RequestType } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
+import type { RunnerOptions } from "../runners/types.js";
 import type { Session } from "../session.js";
-import type { Supervisor } from "../supervisor.js";
+import type { StartOptions, Supervisor } from "../supervisor.js";
 import { type BackpressureLimits, type EventMeta, type L3Sink, Outbound } from "./outbound.js";
 import type { PairConfirmRequest } from "./serve.js";
 import { type EventRecordCache, eventRecord, fitItems, jsonBytes, shapeInfo } from "./wire.js";
@@ -501,8 +502,8 @@ export class Connection {
     const options: Record<string, unknown> = Object.fromEntries(
       Object.entries({ ...rest, idempotencyKey: idempotency_key }).filter(([, v]) => v !== undefined),
     );
-    // biome-ignore lint/suspicious/noExplicitAny: the runner name is only known at runtime
-    return this.#hub.supervisor.start(runner as any, options as any);
+    // The wire names the runner at runtime; the supervisor refuses one it does not know.
+    return this.#hub.supervisor.start(runner as keyof RunnerOptions, options as StartOptions<keyof RunnerOptions>);
   }
 
   async #approval(request: RequestOf<"approval.get">): Promise<ResultDataOf<"approval.get">> {

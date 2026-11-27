@@ -17,5 +17,5 @@ export default defineConfig({
   splitting: true,
   target: "es2022",
   platform: "node",
-  external: ["node-pty", "ws", "zod", "vitest", "@anthropic-ai/claude-agent-sdk", "@openai/codex-sdk"],
+  external: ["node-pty", "ws", "zod", "vitest", "@anthropic-ai/claude-agent-sdk"],
 });

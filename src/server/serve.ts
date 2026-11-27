@@ -23,6 +23,7 @@ import type { RequestOf } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
 import type { Supervisor } from "../supervisor.js";
 import { deferred } from "../util/queue.js";
+import { socketPathTooLong } from "../util/socket-path.js";
 import { Connection, type Hub, type OfferHooks } from "./connection.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
@@ -760,6 +761,16 @@ class Server implements DaemonServer {
   }
 
   async #listenLocal(socketPath: string): Promise<void> {
+    const tooLong = socketPathTooLong(socketPath);
+    if (tooLong) {
+      throw new DaemonError(
+        "daemon.invalid_request",
+        `The local socket path is too long: ${tooLong}. Use a shorter home.`,
+        {
+          details: { socket: socketPath },
+        },
+      );
+    }
     await ensurePrivateDir(path.dirname(socketPath));
     await clearStaleSocket(socketPath);
     const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });

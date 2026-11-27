@@ -10,7 +10,7 @@ const link: PairLink = {
   relayUrl: "wss://relay.example.com",
   relayToken: "tok_abc.123",
   directUrl: "ws://192.168.1.5:7070/v1/connect",
-  name: "Mehr's laptop & co",
+  name: "Build laptop & co",
 };
 
 describe("pair links", () => {

@@ -16,9 +16,10 @@ import type { StopSweep } from "../sandbox/index.js";
 import { DAEMON_VERSION, type DaemonServer, NO_ISOLATION_WARNING, serve } from "../server/serve.js";
 import { createSupervisor } from "../supervisor.js";
 import { sendSignal } from "../util/signal.js";
+import { socketPathLimit, socketPathTooLong } from "../util/socket-path.js";
 import { type CommandSpec, type FlagSpec, parseHostPort } from "./args.js";
 import { CliError, EXIT } from "./exit.js";
-import type { CliIO, HomePaths } from "./io.js";
+import { assertSocketPathFits, type CliIO, type HomePaths } from "./io.js";
 import { LocalDaemon } from "./local.js";
 import { type Output, table } from "./output.js";
 import { processStartTime } from "./proc.js";
@@ -383,6 +384,7 @@ export const serveCommand: Command = {
   async run(ctx) {
     const { io, out, paths } = ctx;
     const config = daemonConfig(ctx);
+    assertSocketPathFits(paths);
     await ensurePrivateDir(paths.home);
     const envTokens = takeEnvSecrets(io.env); // read once, gone from the environment before any child starts
     const tokens = {
@@ -525,6 +527,7 @@ export const upCommand: Command = {
   async run(ctx) {
     const { io, out, paths } = ctx;
     daemonConfig(ctx); // usage errors before anything starts
+    assertSocketPathFits(paths);
     const timeoutS = Number(str(ctx, "timeout") ?? "20");
     if (!Number.isFinite(timeoutS) || timeoutS <= 0) throw usage("--timeout must be a positive number of seconds.");
     const running = await probe(paths);
@@ -720,6 +723,15 @@ async function doctorChecks(paths: HomePaths, running: boolean): Promise<Check[]
     name: "node",
     ok: major >= 22,
     detail: `Node ${process.versions.node}${major >= 22 ? "" : "; need 22 or later"}`,
+  });
+  const tooLong = socketPathTooLong(paths.socket);
+  const limit = socketPathLimit(paths.socket);
+  checks.push({
+    name: "socket",
+    ok: tooLong === undefined,
+    detail: tooLong
+      ? `path too long, use a shorter --home: ${tooLong}`
+      : `${paths.socket}${limit ? ` (${limit.bytes} of ${limit.max} bytes)` : ""}`,
   });
   const home = await modeCheck(paths.home, 0o700, "home");
   checks.push(home ?? { name: "home", ok: true, detail: `${paths.home} does not exist yet` });

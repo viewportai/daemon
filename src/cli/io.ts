@@ -1,5 +1,7 @@
 import os from "node:os";
 import path from "node:path";
+import { socketPathTooLong } from "../util/socket-path.js";
+import { CliError, EXIT } from "./exit.js";
 
 /** What the CLI touches of its process, injectable so tests run it in process. */
 export interface CliIO {
@@ -69,4 +71,19 @@ export function resolveHome(flag: string | undefined, io: Pick<CliIO, "env" | "c
     log: path.join(home, "daemon.log"),
     lock: path.join(home, "writer.lock"),
   };
+}
+
+/** `up` and `serve` refuse a home whose socket path the kernel cannot bind (Node would silently truncate it). */
+export function assertSocketPathFits(paths: HomePaths): void {
+  const tooLong = socketPathTooLong(paths.socket);
+  if (tooLong) {
+    throw new CliError(
+      `Socket path too long, use a shorter --home: ${tooLong}.`,
+      EXIT.error,
+      "cli.socket_path_too_long",
+      {
+        socket: paths.socket,
+      },
+    );
+  }
 }
