@@ -75,7 +75,9 @@ describe("claude-code auth under child isolation", () => {
     const { supervisor } = supervisorFor(tmp());
     const info = (await supervisor.runners()).find((r) => r.name === "claude-code")!;
     expect(info).toMatchObject({ available: false, reason: CLAUDE_AUTH_FIX });
-    expect(CLAUDE_AUTH_FIX).toMatch(/claude setup-token.*vpd claude-token.*ANTHROPIC_API_KEY/s);
+    expect(CLAUDE_AUTH_FIX).toMatch(
+      /installed, but sandboxed sessions need their own login.*claude setup-token.*viewport-daemon claude-token.*ANTHROPIC_API_KEY/s,
+    );
     await expect(supervisor.start("claude-code", { prompt: "x" })).rejects.toMatchObject({
       code: "daemon.runner_unavailable",
       message: CLAUDE_AUTH_FIX,

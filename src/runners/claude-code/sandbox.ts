@@ -27,7 +27,7 @@ export function claudeConfigDir(home: string, daemonHome: string | undefined): s
  * spawn. Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
  * sessions of one daemon. Your keychain or `.credentials.json` login does not carry over (Claude Code derives its
  * keychain entry from the config dir, and copying OAuth credentials would fork a rotating refresh token): a token
- * stored with `vpd claude-token` is injected as `CLAUDE_CODE_OAUTH_TOKEN`, or set `ANTHROPIC_API_KEY`, or use
+ * stored with `viewport-daemon claude-token` is injected as `CLAUDE_CODE_OAUTH_TOKEN`, or set `ANTHROPIC_API_KEY`, or use
  * `apiKeyHelper` in your settings.
  */
 export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome, denied }) => {

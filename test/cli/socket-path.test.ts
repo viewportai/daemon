@@ -46,6 +46,16 @@ describe.skipIf(process.platform === "win32")("a home with a socket path past th
     expect(fs.existsSync(longHome)).toBe(false);
   });
 
+  test("a retry fails the same way, before any chmod or listen: never ENOENT or EADDRINUSE", async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ran = await cli(["up", "--home", longHome]);
+      expect(ran.code).toBe(EXIT.error);
+      expect(ran.err).toContain("Socket path too long, use a shorter --home:");
+      expect(ran.err).not.toMatch(/ENOENT|EADDRINUSE|chmod/);
+      expect(fs.existsSync(longHome)).toBe(false);
+    }
+  });
+
   test("up --json reports the code and the socket path", async () => {
     const ran = await cli(["up", "--home", longHome, "--json"]);
     expect(ran.json[0]).toMatchObject({

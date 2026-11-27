@@ -9,10 +9,17 @@ A supervisor starts an agent session, an approval policy decides its tool calls 
 the caller reads the messages and the result. From [`examples/ts/quickstart`](examples/ts/quickstart/main.ts),
 which runs keyless with a scripted agent standing in for Claude Code:
 
-<!-- include examples/ts/quickstart/main.ts#imports,supervisor,session -->
+<!-- include examples/ts/quickstart/main.ts#imports,runner-types,supervisor,session -->
 ```ts
 import { createSupervisor } from "@viewportai/daemon";
 import { callTool, exit, fakeRunner, say } from "@viewportai/daemon/testing";
+
+// A custom runner's name is typed by declaration merging. The built-ins ("command", "claude-code") need none.
+declare module "@viewportai/daemon" {
+  interface RunnerOptions {
+    agent: object;
+  }
+}
 
 const supervisor = createSupervisor({
   runners: [
@@ -83,8 +90,8 @@ node dist/cli/bin.js --help
 
 Node 22 or later (on Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to ignore). macOS needs
 nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
-`vpd doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a token; the
-examples do not.
+`viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
+token; the examples do not.
 
 ## Getting started in 5 minutes
 
@@ -108,20 +115,20 @@ prints that command's own stdout and stderr unchanged:
 corepack pnpm exec tsx scripts/run-examples.ts cli-quickstart
 ```
 
-Output, copied from a run (the home is a temp dir, so its path is long):
+Output, copied from a run (the home is a temp dir, so its path is long). The one line starting with `#` is added by
+the script to show `run`'s exit code; everything else is the CLI's own output:
 
 ```text
-
 == cli-quickstart: ok
-   $ vpd up --direct 127.0.0.1:0
-   Started the daemon (pid 91130); log /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw/daemon.log.
-   Daemon     running (pid 91130)
-   ID         vpd_xvz6cbjscnovcfnmdsfxi3eiuf
+   $ viewport-daemon up --direct 127.0.0.1:0
+   Started the daemon (pid 73613); log /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi/daemon.log.
+   Daemon     running (pid 73613)
+   ID         vpd_6osiagoapf2woittw643jm4gut
    Name       Mac
    Version    0.32.0
-   Home       /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw
-   Socket     /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-8Vi0ZJ/vpd-2pqurw/daemon.sock
-   Direct     ws://127.0.0.1:49264/v1/connect
+   Home       /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi
+   Socket     /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi/daemon.sock
+   Direct     ws://127.0.0.1:57038/v1/connect
    Relay      off
    Isolation  home
    Stop sweep kernel
@@ -129,47 +136,65 @@ Output, copied from a run (the home is a temp dir, so its path is long):
    Pairing    pair over the local socket
    Runners    command, claude-code (unavailable)
    
-   Warning: claude-code: Sandboxed Claude Code runs with its own config dir, so your `claude` login does not carry over. Fix: run `claude setup-token`, then `vpd claude-token` and paste the token (read from stdin, stored 0600 in the daemon home), or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.
-   $ vpd run -- node -e "console.log('tests passed'); process.exit(3)"
-   [viewport-daemon] ses_01M8F88A1JTG1HHJBTED50PQWV
+   Warning: claude-code: Claude Code is installed, but sandboxed sessions need their own login (your `claude` login does not carry over): run `claude setup-token`, then `viewport-daemon claude-token` and paste the token (read from stdin, stored 0600 in the daemon home). Or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.
+   $ viewport-daemon run -- node -e "console.log('tests passed'); process.exit(7)"
+   [viewport-daemon] ses_01M8FA6R392WKGQMZT6QKN05XD
    tests passed
-   $ vpd start command -- node -e "setTimeout(() => {}, 60000)"
-   ses_01M8F88ADK39S3D1V7TW9Q7X6F
-   $ vpd ls
+   # exit code 7
+   $ viewport-daemon start command -- node -e "setTimeout(() => {}, 60000)"
+   ses_01M8FA6REV8B42G3MAC70GSHV9
+   $ viewport-daemon ls
    ID                              RUNNER   STATUS   CREATED              NAME
-   ses_01M8F88ADK39S3D1V7TW9Q7X6F  command  running  2026-11-27 14:38:27
-   ses_01M8F88A1JTG1HHJBTED50PQWV  command  exited   2026-11-27 14:38:27
-   $ vpd stop ses_01M8F88ADK39S3D1V7TW9Q7X6F
-   ses_01M8F88ADK39S3D1V7TW9Q7X6F stopped
-   $ vpd pair --role viewer
-   http://127.0.0.1:7071/pair#v=1&k=cgJAThxLMJdRKOqzzZn8QKr2ashhK7RLq5_Ozs7VM2g&o=off_01M8F88B4GV2TJDVQ9CJP27Z7M&s=dP_rRj59uBOGKCIbErrw4K2n49HNftJmn5kDAL51aoE&d=ws%3A%2F%2F127.0.0.1%3A49264%2Fv1%2Fconnect&n=Mac
-   Single use, viewer, expires 2026-11-27 14:48:28. Treat it like a password.
+   ses_01M8FA6REV8B42G3MAC70GSHV9  command  running  2026-11-27 15:12:33
+   ses_01M8FA6R392WKGQMZT6QKN05XD  command  exited   2026-11-27 15:12:33
+   $ viewport-daemon stop ses_01M8FA6REV8B42G3MAC70GSHV9
+   ses_01M8FA6REV8B42G3MAC70GSHV9 stopped
+   $ viewport-daemon pair --role viewer
+   http://127.0.0.1:7071/pair#v=1&k=T_cV97TXzGC15ML-FV7ujAByGM9eHjxHQW_jVSyJGig&o=off_01M8FA6S5T5YA1DA18NK9NASG2&s=tpDsBcSMl01878vm-J0zf51TghtLtfWEOsMY7wUi99Q&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=Mac
+   Single use, viewer, expires 2026-11-27 15:22:34. Treat it like a password.
    Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)
    Paired with phone (viewer)
-   $ vpd peers ls
+   $ viewport-daemon peers ls
    PEER                            ROLE    NAME   PAIRED               LAST SEEN
-   vpp_m3snincnwwbzhbq4e5avmflqtc  viewer  phone  2026-11-27 14:38:28  2026-11-27 14:38:28
-   $ vpd peers revoke vpp_m3snincnwwbzhbq4e5avmflqtc
-   Revoked vpp_m3snincnwwbzhbq4e5avmflqtc.
-   $ vpd down
-   Stopped the daemon (pid 91130).
-      (3148 ms)
+   vpp_rctiluse4wqy6z4syozzgdiy3t  viewer  phone  2026-11-27 15:12:34  2026-11-27 15:12:34
+   $ viewport-daemon peers revoke vpp_rctiluse4wqy6z4syozzgdiy3t
+   Revoked vpp_rctiluse4wqy6z4syozzgdiy3t.
+   $ viewport-daemon down
+   Stopped the daemon (pid 73613).
+      (3216 ms)
 
 examples: 1/1 passed
 ```
 
-The `claude-code` warning is expected without a token; the example uses only the `command` runner. `vpd pair` prints
-a single-use link for a viewer: the link points at a Viewport Console page (`127.0.0.1:7071` by default,
-`--console <url>` for another), and the part after `#` carries everything a viewer needs, so any viewer client can
-redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
+The `claude-code` warning is expected without a token; the example uses only the `command` runner.
+`viewport-daemon pair` prints a single-use link for a viewer: the link points at a Viewport Console page
+(`127.0.0.1:7071` by default, `--console <url>` for another), and the part after `#` carries everything a viewer
+needs, so any viewer client can redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
 [`pair-direct`](examples/ts/pair-direct/main.ts) example does.
 
-To use the CLI yourself, alias the build (`alias vpd="node $PWD/dist/cli/bin.js"`) and run the same commands.
-Without `--home` or `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. The home must be short enough for
-its socket path (`<home>/daemon.sock`) to fit the kernel's limit, 103 bytes on macOS and 107 on Linux; `up`,
-`serve` and `doctor` say so when it does not. Every example at once: `make examples`.
+To use the CLI yourself, alias the build (`alias viewport-daemon="node $PWD/dist/cli/bin.js"`) and run the same
+commands. Installed from npm, the CLI is `viewport-daemon`, with the short alias `vpd`. Without `--home` or
+`$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. The home must be short enough for its socket path
+(`<home>/daemon.sock`) to fit the kernel's limit, 103 bytes on macOS and 107 on Linux; `up`, `serve` and `doctor`
+say so when it does not. Every example at once: `make examples`.
 
-The commands, grouped as `vpd --help` lists them:
+Plain `viewport-daemon up` also opens the direct channel for viewers on `127.0.0.1:7070` (loopback only).
+`--direct 127.0.0.1:0` picks a free port, and `--no-direct` turns it off, which needs `--relay` so viewers can still
+reach the daemon.
+
+Run sessions from a project directory. Under child isolation the session's cwd is where the agent writes, so the
+daemon refuses your home directory, a dot-dir in it, a system location, or any folder containing the daemon's home:
+
+```text
+viewport-daemon: The session cwd /Users/you is not allowed under child isolation: it is your home directory. Use a project directory.
+```
+
+`viewport-daemon run` waits for the session and exits with the session's own exit code (128 + n for signal n), so the
+example exits 7. Codes 1 to 4 also mean CLI conditions (1 error, 2 usage, 3 daemon not running, 4 child isolation
+unavailable; `viewport-daemon --help` lists them), so a script that needs to tell them apart should give its own
+command other codes, or read the last line of `viewport-daemon run --json` (`{"type":"result",...,"exit_code":7}`).
+
+The commands, grouped as `viewport-daemon --help` lists them:
 
 | Group | Commands |
 | --- | --- |
@@ -204,11 +229,11 @@ in every Noise handshake (IK and IKpsk1 on WebCrypto, tested against the officia
 Unix socket with a 0600 token; approvals fail closed.
 
 By default every process a runner starts runs in an OS sandbox: `sandbox-exec` with a generated profile on macOS,
-bubblewrap on Linux. This is child isolation mode `home`, the default, which `vpd status` reports as
+bubblewrap on Linux. This is child isolation mode `home`, the default, which `viewport-daemon status` reports as
 `Isolation home`: children cannot read or write the daemon's home (keys, token, socket), Console's and the viewer's
 homes, or browser profiles. They write only to the session's cwd, temp and the runner's own state. Shell startup
 files, `~/.ssh`, git config, launch agents, systemd units and PATH directories are write-protected. Mode `none`
-turns the sandbox off, and `vpd status` warns about it.
+turns the sandbox off, and `viewport-daemon status` warns about it.
 
 A blocked child gets an ordinary error, with no mention of the sandbox: on macOS a plain `Operation not permitted`;
 on Linux a denied directory looks empty and a denied file reads as empty.

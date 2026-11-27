@@ -17,15 +17,15 @@ them.
 
 ## From the CLI
 
-`vpd pair` asks the running daemon for a single-use link over the local socket, prints it, and waits until a
+`viewport-daemon pair` asks the running daemon for a single-use link over the local socket, prints it, and waits until a
 viewer redeems it.
 
 ```bash
-vpd pair                                   # controller, 10 minutes, every reachable target
-vpd pair --role viewer --ttl 2m            # watch-only peer, short-lived link
-vpd pair --relay wss://relay.example.com   # offer this relay instead of the default
-vpd pair --console https://console.example.com   # the same link, opened by another Console
-vpd pair --confirm                         # compare fingerprints before the peer is stored
+viewport-daemon pair                                       # controller, 10 minutes, every reachable target
+viewport-daemon pair --role viewer --ttl 2m                 # watch-only peer, short-lived link
+viewport-daemon pair --relay wss://relay.example.com        # offer this relay instead of the default
+viewport-daemon pair --console https://console.example.com  # the same link, opened by another Console
+viewport-daemon pair --confirm                              # compare fingerprints before the peer is stored
 ```
 
 ```text
@@ -53,15 +53,15 @@ All groups match? [y/N] (118 s)
 Anything but `y`, or no answer in time, refuses the viewer with `daemon.pair_not_confirmed` and exits 1. If the
 viewer leaves while you decide, the daemon drops the question and the link stays unused: the next viewer gets a new
 prompt. An answer the daemon can no longer take exits 1 at once. Ctrl-C with `--confirm` leaves nobody to confirm,
-so the daemon refuses every viewer of that link until it expires; run `vpd pair` again for a new one.
+so the daemon refuses every viewer of that link until it expires; run `viewport-daemon pair` again for a new one.
 
 ```bash
-vpd peers ls                               # paired viewers, role, name, last seen
-vpd peers revoke vpp_b5wsku77bqhui6xcalw5qq4d4g   # removes it and closes its channels
+viewport-daemon peers ls                                     # paired viewers, role, name, last seen
+viewport-daemon peers revoke vpp_b5wsku77bqhui6xcalw5qq4d4g  # removes it and closes its channels
 ```
 
-A daemon started with `--no-local-pairing` refuses `pair.offer` on the local socket, and therefore `vpd pair` too:
-nothing can pair with it until it restarts without the flag.
+A daemon started with `--no-local-pairing` refuses `pair.offer` on the local socket, and therefore `viewport-daemon
+pair` too: nothing can pair with it until it restarts without the flag.
 
 ## Offers and links
 

@@ -132,7 +132,7 @@ describe("output helpers", () => {
 describe("test runner registration", () => {
   test("off unless serve gets --test-runners", () => {
     expect(testRunners(false)).toEqual([]);
-    expect(testRunners(true).map((r) => r.name)).toEqual(["test-script"]);
+    expect(testRunners(true).map((r) => r.name)).toEqual(["test-script", "claude-code"]);
   });
 
   test("scripts", () => {

@@ -4,7 +4,6 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { claudeCodeState, claudeConfigDir } from "../../src/runners/claude-code/index.js";
@@ -16,6 +15,7 @@ import { createTestSupervisor, type TestSupervisor } from "../../src/testing/ind
 import { setSignaller } from "../../src/util/signal.js";
 import { waitFor } from "../helpers.js";
 import { allowSignal } from "../signal-guard.js";
+import { checkoutProblem, ROOT } from "./layout.js";
 
 /**
  * The real backend (sandbox-exec on macOS, bwrap on Linux) against a hostile but realistic layout under a fake
@@ -25,11 +25,11 @@ import { allowSignal } from "../signal-guard.js";
  */
 const required = process.env.VIEWPORT_REQUIRE_SANDBOX === "1";
 const probe = sandboxFor({ env: process.env });
-const enabled = probe.available && probe.mode === "home";
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const enabled = probe.available && probe.mode === "home" && checkoutProblem === undefined;
 
 test.runIf(required)("the sandbox backend and node-pty are available (required in this job)", async () => {
   expect(probe.reason ?? "available").toBe("available");
+  expect(checkoutProblem ?? "the checkout can host them").toBe("the checkout can host them");
   expect(probe.backend).toBe(process.platform === "darwin" ? "sandbox-exec" : "bwrap");
   // The terminal tests below return early without node-pty; in the required job they must really run.
   expect(await loadNodePty()).toBeDefined();

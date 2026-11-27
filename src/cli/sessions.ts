@@ -83,7 +83,25 @@ function explain(error: unknown): unknown {
   if (error.code === "daemon.runner_unavailable" && /isolation|sandbox/i.test(error.message)) {
     return new CliError(error.message, EXIT.isolationUnavailable, error.code, error.error.details);
   }
-  return new CliError(error.message, EXIT.error, error.code, error.error.details);
+  // Validation issues are in the details: put them in the message too, for the plain (non-JSON) output.
+  const issues = (error.error.details as { issues?: { path?: string; message?: string }[] } | undefined)?.issues;
+  const said = Array.isArray(issues)
+    ? issues.map((i) => (i.path ? `${i.path}: ${i.message}` : String(i.message))).join("; ")
+    : "";
+  const message = said ? `${error.message} ${said}.` : error.message;
+  return new CliError(message, EXIT.error, error.code, error.error.details);
+}
+
+/**
+ * Terminal fields only for a runner that has a terminal (the daemon's `hello` says which). The structured agent
+ * runners take no `terminal` and refuse unknown keys; an explicit `--terminal` for one is a usage error.
+ */
+function forRunner(ctx: Context, daemon: LocalDaemon, fields: Fields<"session.start">): Fields<"session.start"> {
+  const info = daemon.hello?.runners.find((r) => r.name === fields.runner);
+  if (!info || info.capabilities.terminal) return fields;
+  if (ctx.flags.terminal) throw usage(`The ${fields.runner} runner has no terminal; drop --terminal.`);
+  const { terminal: _t, cols: _c, rows: _r, ...rest } = fields;
+  return rest;
 }
 
 // ---- streaming -------------------------------------------------------------------------------------------------
@@ -241,8 +259,9 @@ export const runCommand: Command = {
   },
   async run(ctx) {
     const { runner, prompt } = runnerAndPrompt(ctx);
-    const fields = startFields(ctx, runner, prompt);
+    let fields = startFields(ctx, runner, prompt);
     return withDaemon(ctx.paths, async (daemon) => {
+      fields = forRunner(ctx, daemon, fields);
       const { session } = await daemon.request("session.start", fields).catch((error) => {
         throw explain(error);
       });
@@ -283,9 +302,11 @@ export const startCommand: Command = {
   async run(ctx) {
     const { runner, prompt } = runnerAndPrompt(ctx);
     const fields = startFields(ctx, runner, prompt);
-    const { session } = await withDaemon(ctx.paths, (d) => d.request("session.start", fields)).catch((error) => {
-      throw explain(error);
-    });
+    const { session } = await withDaemon(ctx.paths, (d) => d.request("session.start", forRunner(ctx, d, fields))).catch(
+      (error) => {
+        throw explain(error);
+      },
+    );
     ctx.out.result({ session }, session.id);
     return EXIT.ok;
   },

@@ -134,8 +134,8 @@ safe. Widen them through config (`sandbox.allowExec`, `sandbox.allowMachServices
 ### Stop reaches what an agent detached
 
 `stop` signals the session's process group, then SIGKILLs it after the grace period. A process that leaves the group
-(a double fork with `setsid`) is handled per platform. `vpd status` and `vpd doctor` show which method is in use
-(`Stop sweep`), and `serve` logs it at startup.
+(a double fork with `setsid`) is handled per platform. `viewport-daemon status` and `viewport-daemon doctor` show
+which method is in use (`Stop sweep`), and `serve` logs it at startup.
 
 - Linux (`namespace`): bwrap is the daemon's direct child. Killing it kills the PID namespace's init, and the kernel
   kills every process in the namespace.
@@ -146,12 +146,12 @@ safe. Widen them through config (`sandbox.allowExec`, `sandbox.allowMachServices
   sweep that would signal more than 64 processes, or anything older than the spawn, is refused and logged as an
   error. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
   processes: see the [postmortem](./postmortems/2026-11-26-sweep.mdx).
-- macOS without the Command Line Tools (`process-tree`, shown as "best effort" by `vpd status` and `vpd doctor`):
-  a weaker sweep. A poller remembers every descendant of the spawn by parent
-  ancestry, every 250 ms, with start times (process groups are not used: their ids get reused). At stop, and when the command exits on its own, those still
-  running are SIGKILLed. **Any fast double fork beats it**: a child that forks, `setsid`s and has its parent exit
-  within one poll is never seen. Treat this mode as cleanup, not containment, and install the tools
-  (`xcode-select --install`) to get the kernel sweep.
+- macOS without the Command Line Tools (`process-tree`, shown as "best effort" by `viewport-daemon status` and
+  `viewport-daemon doctor`): a weaker sweep. A poller remembers every descendant of the spawn by parent ancestry,
+  every 250 ms, with start times (process groups are not used: their ids get reused). At stop, and when the command
+  exits on its own, those still running are SIGKILLed. **Any fast double fork beats it**: a child that forks,
+  `setsid`s and has its parent exit within one poll is never seen. Treat this mode as cleanup, not containment, and
+  install the tools (`xcode-select --install`) to get the kernel sweep.
 
 ### Claude Code in the sandbox
 
@@ -173,15 +173,15 @@ never copies OAuth credentials, because a copied refresh token would fork and co
 it up once:
 
 1. Run `claude setup-token` and copy the long-lived token it prints.
-2. Run `vpd claude-token` and paste it, or pipe it in (`vpd claude-token < token-file`, or
+2. Run `viewport-daemon claude-token` and paste it, or pipe it in (`viewport-daemon claude-token < token-file`, or
    `--from-file <0600 file>`). The token is read from stdin, never from the command line. It is stored 0600 in
    `<home>/secrets/claude-code-token`, which children cannot read. It is given to claude-code sessions only, as
-   `CLAUDE_CODE_OAUTH_TOKEN`, and scrubbed from every other child's environment. `vpd claude-token --clear` removes
-   it.
+   `CLAUDE_CODE_OAUTH_TOKEN`, and scrubbed from every other child's environment. `viewport-daemon claude-token
+   --clear` removes it.
 
 `ANTHROPIC_API_KEY` in the daemon's environment, Bedrock, Vertex and Foundry variables, and `apiKeyHelper` in your
-settings also work. Without any of them, `claude-code` reports `available: false` with this fix (`vpd status` and
-`vpd doctor` show it), and `session.start` fails with `daemon.runner_unavailable`.
+settings also work. Without any of them, `claude-code` reports `available: false` with this fix (`viewport-daemon
+status` and `viewport-daemon doctor` show it), and `session.start` fails with `daemon.runner_unavailable`.
 
 User-level MCP servers in `~/.claude.json` do not carry over either. Put the servers a project needs in its
 `.mcp.json`, at the root of the session's cwd, where Claude Code reads project-scoped servers.

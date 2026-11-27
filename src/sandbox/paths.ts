@@ -159,10 +159,15 @@ export function tempRoots(platform: NodeJS.Platform, env: Env): string[] {
 }
 
 let userTemp: string | null | undefined;
+/**
+ * The per-user temp dir (`/var/folders/.../T/`). Only an answer is cached: a getconf that timed out or failed (a
+ * loaded machine) is asked again next time, so one slow call cannot drop this write root for the whole process.
+ */
 function darwinUserTemp(): string | undefined {
   if (userTemp === undefined) {
-    const r = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8", timeout: 2_000 });
-    const out = r.status === 0 ? r.stdout.trim() : "";
+    const r = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8", timeout: 10_000 });
+    if (r.error || r.status !== 0) return undefined;
+    const out = r.stdout.trim();
     userTemp = out && path.isAbsolute(out) ? out : null;
   }
   return userTemp ?? undefined;

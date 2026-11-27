@@ -4,7 +4,7 @@
  * redeems over the direct channel, `peers` lists and revokes it, and `down` stops the daemon.
  *
  * Keyless: the `command` runner and loopback only. In this repo the CLI runs from source through tsx; installed, it
- * is `npx viewport-daemon` (or `vpd`).
+ * is `viewport-daemon` (alias `vpd`), or `pnpm exec viewport-daemon` from this checkout.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -20,10 +20,10 @@ const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-"));
 const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TSX_")));
 const env = { ...inherited, VIEWPORT_HOME: home, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
 
-/** One CLI invocation: `vpd <args>`, echoed with its stdout as it arrives. `onStdout` sees the output so far. */
+/** One CLI invocation: `viewport-daemon <args>`, echoed with its stdout as it arrives. `onStdout` sees the output so far. */
 function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code: number | null; out: string }> {
   console.log(
-    `$ vpd ${args.map((a) => (a === process.execPath ? "node" : /\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`,
+    `$ viewport-daemon ${args.map((a) => (a === process.execPath ? "node" : /\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`,
   );
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), BIN, ...args], {
@@ -45,8 +45,9 @@ try {
   assert.equal(up.code, 0, up.out);
   assert.match(up.out, /^Isolation +home$/m);
 
-  const ran = await vpd(["run", "--", process.execPath, "-e", "console.log('tests passed'); process.exit(3)"]);
-  assert.equal(ran.code, 3, "run exits with the session's exit code");
+  const ran = await vpd(["run", "--", process.execPath, "-e", "console.log('tests passed'); process.exit(7)"]);
+  console.log(`# exit code ${ran.code}`); // added by this script: `run` exits with the session's exit code
+  assert.equal(ran.code, 7, "run exits with the session's exit code");
 
   const started = await vpd(["start", "command", "--", process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
   const sessionId = started.out.trim();

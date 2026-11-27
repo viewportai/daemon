@@ -140,6 +140,24 @@ describe("sessions", () => {
     expect(ran.err).toContain("oops");
   });
 
+  test("claude-code from the CLI: no terminal keys sent, with or without --no-terminal; --terminal is refused", async () => {
+    const ran = await run(["run", "claude-code", "fix the failing test"]);
+    expect({ code: ran.code, err: ran.err }).toEqual({ code: 0, err: expect.any(String) });
+    expect(ran.out).toContain("Scripted reply to: fix the failing test");
+    const started = await run(["start", "--no-terminal", "claude-code", "fix the failing test"]);
+    expect({ code: started.code, err: started.err }).toEqual({ code: 0, err: "" });
+    expect(started.out).toMatch(/^ses_\w+\n$/);
+    const refused = await run(["start", "--terminal", "claude-code", "x"]);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain("The claude-code runner has no terminal; drop --terminal.");
+  });
+
+  test("an invalid runner option is explained in the plain error", async () => {
+    const bad = await run(["start", "claude-code", "x", "--", "--unknown-flag"]);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain('Invalid options for the claude-code runner. Unrecognized key: "args".');
+  });
+
   test("run --json prints event lines then a result", async () => {
     const ran = await run(["run", "--json", "test-script", script([{ say: "hello" }, { exit: 3 }])]);
     expect(ran.code).toBe(3);

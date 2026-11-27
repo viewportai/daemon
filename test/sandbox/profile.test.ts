@@ -39,6 +39,10 @@ import { sandboxExecArgv, sbplProfile } from "../../src/sandbox/macos.js";
 import { ancestorsOf, denyRoots, installRoots, realpathLoose, tempRoots } from "../../src/sandbox/paths.js";
 import { createTestSupervisor } from "../../src/testing/index.js";
 import { recordingIO } from "../runners/io.js";
+import { checkoutProblem } from "./layout.js";
+
+/** Needs directories under the checkout, outside every write root (see ./layout.ts). */
+const testOutsideTemp = test.skipIf(checkoutProblem !== undefined);
 
 const created: string[] = [];
 /** A fresh directory: under the OS temp dir by default, or under the checkout when it must lie outside temp. */
@@ -343,81 +347,84 @@ describe("sandboxFor", () => {
     expect(() => opened.checkCwd(path.join(home, ".vscode"))).toThrow(/sandbox\.allowCwd/);
   });
 
-  test("Linux: bwrap argv binds allow roots, pins ancestors, hides deny roots after them, new PID namespace", () => {
-    // Outside temp and apart, so their binds are not folded into the temp bind or the cwd bind.
-    const dir = tmp(process.cwd());
-    const home = tmp(process.cwd());
-    const cwd = path.join(dir, "proj");
-    const daemon = path.join(dir, "daemon");
-    const nested = path.join(os.tmpdir(), `vpd-sbx-pin-${process.pid}`);
-    created.push(nested);
-    const vphome = path.join(nested, "a", "vphome");
-    for (const d of [cwd, daemon, path.join(home, ".mozilla"), vphome]) fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(home, ".zshrc"), "");
-    fs.writeFileSync(path.join(dir, "secret-file"), "x");
-    const sandbox = sandboxFor({
-      platform: "linux",
-      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
-      node: "/opt/node",
-      homes: [home],
-      env: { HOME: home, VIEWPORT_HOME: vphome },
-      daemonHome: daemon,
-      denyRead: [path.join(dir, "secret-file")],
-      install: [],
-    });
-    expect(sandbox.backend).toBe("bwrap");
-    const { command, args } = sandbox.wrap({
-      command: "/bin/sh",
-      args: ["-c", "x"],
-      env: {},
-      cwd,
-      state: claudeCodeState,
-    });
-    // The launcher ignores INT/TERM/HUP/QUIT so bwrap's monitor survives them; the relay reports the real exit.
-    expect(command).toBe("/bin/sh");
-    expect(args.slice(0, 3)).toEqual(["-c", `trap '' INT TERM HUP QUIT; exec "$0" "$@"`, "/opt/bwrap"]);
-    const argv = args.slice(3);
-    expect(argv.slice(0, 10)).toEqual([
-      "--die-with-parent",
-      "--unshare-pid",
-      "--unshare-ipc",
-      "--ro-bind",
-      "/",
-      "/",
-      "--dev",
-      "/dev",
-      "--proc",
-      "/proc",
-    ]);
-    const joined = argv.join(" ");
-    const tmpReal = fs.realpathSync(os.tmpdir());
-    const realNested = fs.realpathSync(nested);
-    const config = claudeConfigDir(home, daemon);
-    expect(joined).toContain(`--bind ${cwd} ${cwd}`);
-    expect(joined).toContain(`--bind ${config} ${config}`);
-    expect(joined).toContain(`--ro-bind ${path.join(config, "settings.json")}`.slice(0, 10));
-    expect(joined).toContain(`--bind ${tmpReal} ${tmpReal}`);
-    // Parents of a deny root inside a writable tree become mount points, which cannot be renamed.
-    expect(joined).toContain(`--bind ${realNested} ${realNested}`);
-    expect(joined).toContain(`--bind ${path.join(realNested, "a")} ${path.join(realNested, "a")}`);
-    expect(joined).toContain(`--tmpfs ${daemon} --remount-ro ${daemon}`);
-    expect(joined).toContain(`--tmpfs ${path.join(realNested, "a", "vphome")} --remount-ro`);
-    expect(joined).toContain(`--tmpfs ${path.join(home, ".mozilla")}`);
-    expect(joined).toContain(`--ro-bind /dev/null ${path.join(dir, "secret-file")}`);
-    expect(joined.indexOf("--tmpfs " + daemon)).toBeGreaterThan(joined.lastIndexOf("--bind "));
-    const chdir = argv.indexOf("--chdir");
-    expect(argv.slice(chdir, chdir + 5)).toEqual(["--chdir", cwd, "--", "/opt/node", "-e"]);
-    expect(argv[chdir + 5]).toBe(RELAY_SOURCE);
-    expect(argv[chdir + 6]).toMatch(/vpd-exit-[^/]+\/[0-9a-f]{32}\.json$/);
-    created.push(path.dirname(argv[chdir + 6]!)); // the daemon's status dir for this test daemon
-    expect(argv.slice(chdir + 7)).toEqual(["/bin/sh", "-c", "x"]);
-    // The daemon's own roots exist (0700) before the child starts.
-    for (const own of [path.join(home, ".viewport", "viewer"), path.join(home, ".viewport", "daemon")]) {
-      expect(fs.statSync(own).mode & 0o777).toBe(0o700);
-    }
-  });
+  testOutsideTemp(
+    "Linux: bwrap argv binds allow roots, pins ancestors, hides deny roots after them, new PID namespace",
+    () => {
+      // Outside temp and apart, so their binds are not folded into the temp bind or the cwd bind.
+      const dir = tmp(process.cwd());
+      const home = tmp(process.cwd());
+      const cwd = path.join(dir, "proj");
+      const daemon = path.join(dir, "daemon");
+      const nested = path.join(os.tmpdir(), `vpd-sbx-pin-${process.pid}`);
+      created.push(nested);
+      const vphome = path.join(nested, "a", "vphome");
+      for (const d of [cwd, daemon, path.join(home, ".mozilla"), vphome]) fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(home, ".zshrc"), "");
+      fs.writeFileSync(path.join(dir, "secret-file"), "x");
+      const sandbox = sandboxFor({
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+        node: "/opt/node",
+        homes: [home],
+        env: { HOME: home, VIEWPORT_HOME: vphome },
+        daemonHome: daemon,
+        denyRead: [path.join(dir, "secret-file")],
+        install: [],
+      });
+      expect(sandbox.backend).toBe("bwrap");
+      const { command, args } = sandbox.wrap({
+        command: "/bin/sh",
+        args: ["-c", "x"],
+        env: {},
+        cwd,
+        state: claudeCodeState,
+      });
+      // The launcher ignores INT/TERM/HUP/QUIT so bwrap's monitor survives them; the relay reports the real exit.
+      expect(command).toBe("/bin/sh");
+      expect(args.slice(0, 3)).toEqual(["-c", `trap '' INT TERM HUP QUIT; exec "$0" "$@"`, "/opt/bwrap"]);
+      const argv = args.slice(3);
+      expect(argv.slice(0, 10)).toEqual([
+        "--die-with-parent",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+      ]);
+      const joined = argv.join(" ");
+      const tmpReal = fs.realpathSync(os.tmpdir());
+      const realNested = fs.realpathSync(nested);
+      const config = claudeConfigDir(home, daemon);
+      expect(joined).toContain(`--bind ${cwd} ${cwd}`);
+      expect(joined).toContain(`--bind ${config} ${config}`);
+      expect(joined).toContain(`--ro-bind ${path.join(config, "settings.json")}`.slice(0, 10));
+      expect(joined).toContain(`--bind ${tmpReal} ${tmpReal}`);
+      // Parents of a deny root inside a writable tree become mount points, which cannot be renamed.
+      expect(joined).toContain(`--bind ${realNested} ${realNested}`);
+      expect(joined).toContain(`--bind ${path.join(realNested, "a")} ${path.join(realNested, "a")}`);
+      expect(joined).toContain(`--tmpfs ${daemon} --remount-ro ${daemon}`);
+      expect(joined).toContain(`--tmpfs ${path.join(realNested, "a", "vphome")} --remount-ro`);
+      expect(joined).toContain(`--tmpfs ${path.join(home, ".mozilla")}`);
+      expect(joined).toContain(`--ro-bind /dev/null ${path.join(dir, "secret-file")}`);
+      expect(joined.indexOf("--tmpfs " + daemon)).toBeGreaterThan(joined.lastIndexOf("--bind "));
+      const chdir = argv.indexOf("--chdir");
+      expect(argv.slice(chdir, chdir + 5)).toEqual(["--chdir", cwd, "--", "/opt/node", "-e"]);
+      expect(argv[chdir + 5]).toBe(RELAY_SOURCE);
+      expect(argv[chdir + 6]).toMatch(/vpd-exit-[^/]+\/[0-9a-f]{32}\.json$/);
+      created.push(path.dirname(argv[chdir + 6]!)); // the daemon's status dir for this test daemon
+      expect(argv.slice(chdir + 7)).toEqual(["/bin/sh", "-c", "x"]);
+      // The daemon's own roots exist (0700) before the child starts.
+      for (const own of [path.join(home, ".viewport", "viewer"), path.join(home, ".viewport", "daemon")]) {
+        expect(fs.statSync(own).mode & 0o777).toBe(0o700);
+      }
+    },
+  );
 
-  test("Linux: a missing deny root is hidden even if created later (shadowed parent or placeholder)", () => {
+  testOutsideTemp("Linux: a missing deny root is hidden even if created later (shadowed parent or placeholder)", () => {
     const home = tmp(process.cwd());
     const cwd = tmp(process.cwd());
     fs.mkdirSync(path.join(home, ".config", "other"), { recursive: true });
@@ -451,60 +458,63 @@ describe("sandboxFor", () => {
     expect(joined).toContain(`--tmpfs ${realConsole} --remount-ro ${realConsole}`);
   });
 
-  test("Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist", async () => {
-    const dir = tmp(process.cwd());
-    const home = tmp(process.cwd());
-    const cwd = path.join(dir, "proj");
-    const runtime = path.join(dir, "run-user");
-    for (const d of [cwd, runtime]) fs.mkdirSync(d, { recursive: true });
-    const sockets: net.Server[] = [];
-    const listen = async (p: string) => {
-      const server = net.createServer().listen(p);
-      sockets.push(server);
-      await new Promise((resolve) => server.once("listening", resolve));
-    };
-    const tmpSockDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpd-hs-"));
-    created.push(tmpSockDir);
-    const agent = path.join(runtime, "agent.sock");
-    const server = path.join(tmpSockDir, "s");
-    await listen(agent);
-    await listen(server);
-    try {
-      const env = { HOME: home, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: agent };
-      const linux = sandboxFor({
-        platform: "linux",
-        probe: () => ({ ok: true, bwrap: "/b" }),
-        node: "/n",
-        homes: [home],
-        env,
-        install: [],
-      });
-      const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args;
-      const at = (flag: string, p: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === p);
-      const real = (p: string) => fs.realpathSync(p);
-      expect(at("--tmpfs", real(runtime))).toBeGreaterThan(0);
-      expect(at("--bind", real(agent))).toBeGreaterThan(at("--tmpfs", real(runtime))); // the ssh agent is bound back
-      expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${real(server)}`);
-      const mac = sandboxFor({
-        platform: "darwin",
-        probe: ok,
-        homes: [home],
-        env,
-        install: [],
-        allowUnixSockets: [server],
-      });
-      const profile = mac.wrap({ command: "c", args: [], env: {}, cwd }).args[1]!;
-      expect(profile).toContain("(deny network-outbound (remote unix-socket))");
-      expect(profile).toContain('(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))');
-      expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(agent))}))`);
-      expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(server))}))`);
-      expect(profile).toContain("(deny lsopen)");
-    } finally {
-      for (const s of sockets) await new Promise((resolve) => s.close(resolve));
-    }
-  });
+  testOutsideTemp(
+    "Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist",
+    async () => {
+      const dir = tmp(process.cwd());
+      const home = tmp(process.cwd());
+      const cwd = path.join(dir, "proj");
+      const runtime = path.join(dir, "run-user");
+      for (const d of [cwd, runtime]) fs.mkdirSync(d, { recursive: true });
+      const sockets: net.Server[] = [];
+      const listen = async (p: string) => {
+        const server = net.createServer().listen(p);
+        sockets.push(server);
+        await new Promise((resolve) => server.once("listening", resolve));
+      };
+      const tmpSockDir = fs.mkdtempSync(path.join(os.tmpdir(), "vpd-hs-"));
+      created.push(tmpSockDir);
+      const agent = path.join(runtime, "agent.sock");
+      const server = path.join(tmpSockDir, "s");
+      await listen(agent);
+      await listen(server);
+      try {
+        const env = { HOME: home, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: agent };
+        const linux = sandboxFor({
+          platform: "linux",
+          probe: () => ({ ok: true, bwrap: "/b" }),
+          node: "/n",
+          homes: [home],
+          env,
+          install: [],
+        });
+        const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args;
+        const at = (flag: string, p: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === p);
+        const real = (p: string) => fs.realpathSync(p);
+        expect(at("--tmpfs", real(runtime))).toBeGreaterThan(0);
+        expect(at("--bind", real(agent))).toBeGreaterThan(at("--tmpfs", real(runtime))); // the ssh agent is bound back
+        expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${real(server)}`);
+        const mac = sandboxFor({
+          platform: "darwin",
+          probe: ok,
+          homes: [home],
+          env,
+          install: [],
+          allowUnixSockets: [server],
+        });
+        const profile = mac.wrap({ command: "c", args: [], env: {}, cwd }).args[1]!;
+        expect(profile).toContain("(deny network-outbound (remote unix-socket))");
+        expect(profile).toContain('(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))');
+        expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(agent))}))`);
+        expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(server))}))`);
+        expect(profile).toContain("(deny lsopen)");
+      } finally {
+        for (const s of sockets) await new Promise((resolve) => s.close(resolve));
+      }
+    },
+  );
 
-  test("Linux hides Docker Desktop, Colima, Lima and Podman machine sockets under the home", async () => {
+  testOutsideTemp("Linux hides Docker Desktop, Colima, Lima and Podman machine sockets under the home", async () => {
     const dir = tmp(process.cwd());
     const home = tmp(process.cwd());
     const cwd = path.join(dir, "proj");
@@ -539,7 +549,7 @@ describe("sandboxFor", () => {
     }
   });
 
-  test("Linux hides Rancher Desktop, $DOCKER_HOST and dirs too large to search", async () => {
+  testOutsideTemp("Linux hides Rancher Desktop, $DOCKER_HOST and dirs too large to search", async () => {
     const dir = tmp(process.cwd());
     const home = tmp(process.cwd());
     const cwd = path.join(dir, "proj");

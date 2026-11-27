@@ -5,8 +5,13 @@
  * script: a JSON array of steps.
  *
  *   [{"say":"hi"},{"tool":"Bash","args":{"command":"ls"},"approval":true},{"wait":true},{"exit":3}]
+ *
+ * The same flag swaps the real SDK under `claude-code` for a scripted `query()` that answers each prompt with one
+ * message, so the CLI's claude-code path (options, start, stream) runs with no SDK login and no model.
  */
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { DaemonError } from "../errors.js";
+import { type ClaudeQuery, claudeCodeRunner } from "../runners/claude-code/index.js";
 import type { AnyRunner, Runner } from "../runners/types.js";
 import { callTool, exit, type FakeStep, fail, fakeRunner, output, say, waitForInput } from "../testing/fake-runner.js";
 
@@ -14,17 +19,39 @@ import { callTool, exit, type FakeStep, fail, fakeRunner, output, say, waitForIn
 export const LEGACY_TEST_RUNNERS_ENV = "VIEWPORT_DAEMON_TEST_RUNNERS";
 export const TEST_RUNNER_NAME = "test-script";
 export const TEST_RUNNERS_WARNING =
-  "Test runners are on (--test-runners): the test-script runner can fake any tool call or approval. Never use this outside tests.";
+  "Test runners are on (--test-runners): the test-script runner can fake any tool call or approval, and claude-code is a scripted stand-in. Never use this outside tests.";
 
 export function testRunners(enabled: boolean): AnyRunner[] {
-  return enabled ? [scriptRunner()] : [];
+  return enabled ? [scriptRunner(), claudeCodeRunner({ loadQuery: async () => scriptedClaude })] : [];
 }
+
+/** A `query()` that replies to each prompt with one assistant message, then a successful result. */
+const scriptedClaude: ClaudeQuery = ({ prompt }) => {
+  const messages = [
+    { type: "system", subtype: "init", session_id: "00000000-0000-4000-8000-000000000000", model: "scripted" },
+    {
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: { id: "msg_1", content: [{ type: "text", text: `Scripted reply to: ${prompt}` }] },
+    },
+    { type: "result", subtype: "success", is_error: false, result: "ok", modelUsage: {} },
+  ] as unknown as SDKMessage[];
+  async function* play(): AsyncGenerator<SDKMessage> {
+    yield* messages;
+  }
+  const generator = play();
+  return { [Symbol.asyncIterator]: () => generator, async interrupt() {}, close() {} };
+};
 
 function scriptRunner(): Runner {
   const probe = fakeRunner(TEST_RUNNER_NAME, []);
   return {
     name: TEST_RUNNER_NAME,
-    probe: () => probe.probe(),
+    // It takes input and resizes, so it stands in for a terminal session: the CLI forwards raw keys to it.
+    probe: async () => {
+      const info = await probe.probe();
+      return { ...info, capabilities: { ...info.capabilities, terminal: true } };
+    },
     start(spec, io) {
       const { prompt: _script, ...rest } = spec;
       return fakeRunner(TEST_RUNNER_NAME, parseScript(spec.prompt)).start(rest, io);

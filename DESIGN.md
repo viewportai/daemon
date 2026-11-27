@@ -41,17 +41,17 @@ returning `"allow" | "deny" | "ask" | { effect, reason?, updatedInput? }`, or an
 ### 1.2 CLI
 
 ```bash
-viewport-daemon up                              # background daemon, local API on ~/.viewport/daemon/daemon.sock
-viewport-daemon run -- npm test                 # start and wait: streamed to your terminal and to viewers
-viewport-daemon start claude-code "fix the build"   # start a session detached, prints its id
-viewport-daemon ls                              # sessions
-viewport-daemon attach ses_01JDQ...             # live stream, Ctrl-C detaches
-viewport-daemon pair --relay wss://relay.example.com   # link (QR later); prints "Paired with <name> (<role>)"
-viewport-daemon down                            # stop the background daemon
+viewport-daemon up                                    # background daemon, local API on ~/.viewport/daemon/daemon.sock
+viewport-daemon run -- npm test                       # start and wait: streamed to your terminal and to viewers
+viewport-daemon start claude-code "fix the build"     # start a session detached, prints its id
+viewport-daemon ls                                    # sessions
+viewport-daemon attach ses_01JDQ...                   # live stream, Ctrl-C detaches
+viewport-daemon pair --relay wss://relay.example.com  # link (QR later); prints "Paired with <name> (<role>)"
+viewport-daemon down                                  # stop the background daemon
 ```
 
 `vpd` is an alias of `viewport-daemon`. Until the first release, run it from a source build:
-`node dist/cli/bin.js` (README, Install); after release, `npx @viewportai/daemon`.
+`node dist/cli/bin.js` (README, Install); after release, `npx -p @viewportai/daemon viewport-daemon`.
 
 ### 1.3 Viewer client (browser and Node)
 
@@ -319,12 +319,12 @@ args, cut strings, dropped attributes); otherwise one oversized field blocked pa
 `session.updated`, or broke `sessions.list`. Planned for v1.1: a chunked full fetch for truncated event fields, like
 `approval.get`.
 
-CLI over the local socket (additive under wire 9): `pair.offer` takes `watch` and `confirm`; the offering
-connection gets `pair.paired`, and with `confirm` it gets `pair.pending` and answers `pair.confirm` (owner role, gated
-like `pair.offer` by `local_pairing`; a closed connection refuses). This is how `vpd pair --confirm` and "Paired with"
-work without the CLI holding the daemon. Consequence: `local_pairing: false` also refuses `vpd pair`, so such a
-daemon pairs nothing until restarted. `status` reads endpoints and relay state from `<home>/daemon.json`, written by
-`serve` (0600), since `hello` carries neither.
+CLI over the local socket (additive under wire 9): `pair.offer` takes `watch` and `confirm`; the offering connection
+gets `pair.paired`, and with `confirm` it gets `pair.pending` and answers `pair.confirm` (owner role, gated like
+`pair.offer` by `local_pairing`; a closed connection refuses). This is how `viewport-daemon pair --confirm` and
+"Paired with" work without the CLI holding the daemon. Consequence: `local_pairing: false` also refuses
+`viewport-daemon pair`, so such a daemon pairs nothing until restarted. `status` reads endpoints and relay state from
+`<home>/daemon.json`, written by `serve` (0600), since `hello` carries neither.
 
 Retries are at-least-once (3.3 "Retries"); `approval.respond` repeated by the same caller with the winning decision
 returns the original result; daemon restarts fail running sessions with `daemon.interrupted_by_restart` and agents
@@ -478,7 +478,7 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   against `../relay/dist`
 - [ ] Client auto-reconnect (RemoteSession resume across channels), `pairedViewer()`
 - [x] Backpressure per wire 3.5 (4 MiB stop output, 1 MiB resume with `session.lagged`, 16 MiB close) in the server's outbound queue
-- [x] CLI `viewport-daemon` / `vpd` (Nov 25): `up` (detached `serve`, log 0600), `down` (pid file checked against the
+- [x] CLI `viewport-daemon`, alias `vpd` (Nov 25): `up` (detached `serve`, log 0600), `down` (pid file checked against the
   writer lock), `serve`, `status` / `doctor` (endpoints, relay state, isolation, stop sweep method, file-mode and
   stale-lock checks), `run`, `start`, `ls`, `attach`, `stop`, `approve` / `deny` (local approvals only, answers carry
   the digest), `pair` (`--console`, `--confirm` with grouped fingerprints), `peers ls|revoke`; `--json` and exit

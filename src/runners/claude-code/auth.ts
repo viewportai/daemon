@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RunnerContext } from "../types.js";
 
-/** Where `vpd claude-token` stores a token from `claude setup-token`: inside the daemon home, so children never read it. */
+/** Where `viewport-daemon claude-token` stores a token from `claude setup-token`: inside the daemon home, so children never read it. */
 export function claudeTokenPath(daemonHome: string): string {
   return path.join(daemonHome, "secrets", "claude-code-token");
 }
@@ -46,9 +46,9 @@ export const CLAUDE_AUTH_ENV = [
 ] as const;
 
 export const CLAUDE_AUTH_FIX =
-  "Sandboxed Claude Code runs with its own config dir, so your `claude` login does not carry over. Fix: run " +
-  "`claude setup-token`, then `vpd claude-token` and paste the token (read from stdin, stored 0600 in the daemon " +
-  "home), or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.";
+  "Claude Code is installed, but sandboxed sessions need their own login (your `claude` login does not carry " +
+  "over): run `claude setup-token`, then `viewport-daemon claude-token` and paste the token (read from stdin, " +
+  "stored 0600 in the daemon home). Or set ANTHROPIC_API_KEY for the daemon, or apiKeyHelper in your Claude settings.";
 
 function settingsAuth(env: RunnerContext["env"], home: string | undefined): boolean {
   const dir =
