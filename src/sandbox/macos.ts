@@ -61,9 +61,12 @@ const list = (paths: readonly string[], filter: string): string =>
 
 /**
  * Ways to have something started outside this sandbox on the child's behalf: LaunchServices
- * (`open x.app` runs the app unsandboxed) and Apple Events to other apps (Finder, Terminal, System Events).
+ * (`open x.app` runs the app unsandboxed), Apple Events to other apps (Finder, Terminal, System Events), and launchd
+ * jobs (`launchctl submit`, `bootstrap`, `load`): launchd would start the job unsandboxed and unmarked, out of reach of
+ * stop and the sweep. launchd itself stays reachable (every process holds its bootstrap port, and `launchctl print`
+ * still answers), but it checks the caller's sandbox for `job-creation` before it creates a job.
  */
-export const LAUNCH_DENIES = ["(deny lsopen)", "(deny appleevent-send)"] as const;
+export const LAUNCH_DENIES = ["(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)"] as const;
 
 /**
  * Reaching other processes: no task ports (debugger-style control of another process), and

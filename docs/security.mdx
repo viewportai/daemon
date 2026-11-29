@@ -154,7 +154,10 @@ above. Every other category that has led to an escape is deny-by-default with an
 - **Unix sockets**: only `mDNSResponder` (DNS), `$SSH_AUTH_SOCK` and `sandbox.allowUnixSockets`. A socket belongs to a
   server outside the sandbox (tmux, Docker, editors) that would run code for the child.
 - **Launching**: `lsopen` and Apple Events to other apps are denied, so `open x.app`, Finder scripting and
-  `osascript` cannot start anything outside the sandbox. `launchctl submit` is refused.
+  `osascript` cannot start anything outside the sandbox. `job-creation` is denied too, so `launchctl submit`,
+  `launchctl bootstrap` and `launchctl load` cannot create a launchd job, which launchd would start unsandboxed and
+  out of reach of stop. launchd itself stays reachable: every process holds its bootstrap port, so read-only
+  commands such as `launchctl print` still answer. launchd checks the caller's sandbox before it creates a job.
 
 Linux runs every child under bwrap. The filesystem is read-only except the write roots, and the deny roots are
 hidden. The child gets new PID and IPC namespaces and `no_new_privs`, so setuid helpers such as `crontab` cannot
@@ -242,7 +245,7 @@ environment is passed through as is, since the daemon already loaded whatever it
 | Executables | deny-by-default, allowlisted roots | anything readable (setuid disabled by `no_new_privs`) |
 | Mach services | deny-by-default, nine allowlisted names | not applicable |
 | Unix sockets | deny-by-default, allowlisted paths | known locations hidden; abstract sockets and later sockets reachable |
-| Launching apps | `lsopen` and `appleevent-send` denied | not applicable |
+| Launching apps, launchd jobs | `lsopen`, `appleevent-send` and `job-creation` denied | not applicable |
 | Processes | no PID namespace; signals only within its own sandbox, no task ports | new PID and IPC namespaces: the daemon is not in the child's `/proc` |
 | Lifetime | `sandbox-exec` execs the command (same pid); stop sweeps the spawn's sandbox | `--die-with-parent`; a Node relay reports the command's real exit |
 

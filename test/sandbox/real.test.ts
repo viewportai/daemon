@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -459,6 +460,41 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 180_000);
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: launchctl submit, bootstrap and load cannot create a launchd job from the sandbox",
+    async () => {
+      // Inert on purpose: a unique label and /usr/bin/true. If a job is created anyway, the finally removes exactly it.
+      const label = `dev.viewport.test.${randomBytes(6).toString("hex")}`;
+      const uid = process.getuid!();
+      const exists = () => spawnSync("/bin/launchctl", ["list", label], { stdio: "ignore" }).status === 0;
+      const plist = path.join(cwd, `${label}.plist`);
+      fs.writeFileSync(
+        plist,
+        '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key>' +
+          `<string>${label}</string><key>ProgramArguments</key><array><string>/usr/bin/true</string></array>` +
+          "</dict></plist>\n",
+      );
+      try {
+        // launchd answers reads (every process holds its bootstrap port); only job creation is refused.
+        const submit = await sh(`/bin/launchctl submit -l ${label} -- /usr/bin/true; echo "submit=$?"`);
+        expect(submit.out).toMatch(/submit=[1-9]/);
+        expect(exists()).toBe(false);
+        const bootstrap = await sh(`/bin/launchctl bootstrap gui/${uid} ${q(plist)}; echo "bootstrap=$?"`);
+        expect(bootstrap.out).toMatch(/bootstrap=[1-9]/);
+        expect(exists()).toBe(false);
+        // `load` may exit 0 after printing its failure: whether the job exists is what counts.
+        await sh(`/bin/launchctl load ${q(plist)}`);
+        expect(exists()).toBe(false);
+      } finally {
+        if (exists()) {
+          spawnSync("/bin/launchctl", ["bootout", `gui/${uid}/${label}`], { stdio: "ignore" });
+          spawnSync("/bin/launchctl", ["remove", label], { stdio: "ignore" });
+        }
+        fs.rmSync(plist, { force: true });
+      }
+    },
+  );
 
   test.runIf(process.platform === "darwin")(
     "macOS: executables run only from allowed roots, the cwd and temp",

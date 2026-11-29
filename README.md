@@ -259,7 +259,7 @@ on Linux a denied directory looks empty and a denied file reads as empty.
 | Executables | deny by default, allowlisted roots | anything readable; `no_new_privs` disables setuid |
 | Mach services | deny by default, nine named services | not applicable |
 | Unix sockets | deny by default (DNS and ssh-agent allowed) | known socket locations hidden |
-| Launching apps, Apple Events | denied | not applicable |
+| Launching apps, Apple Events, launchd jobs | denied | not applicable |
 | Processes | no PID namespace | new PID and IPC namespaces |
 | Stop reaches detached children | kernel sweep by sandbox attribution | killing the PID namespace |
 

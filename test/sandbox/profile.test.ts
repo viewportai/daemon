@@ -581,6 +581,7 @@ describe("sandboxFor", () => {
         expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(agent))}))`);
         expect(profile).toContain(`(remote unix-socket (path-literal ${JSON.stringify(real(server))}))`);
         expect(profile).toContain("(deny lsopen)");
+        expect(profile).toContain("(deny job-creation)");
       } finally {
         for (const s of sockets) await new Promise((resolve) => s.close(resolve));
       }
