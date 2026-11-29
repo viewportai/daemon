@@ -83,7 +83,9 @@ Without a terminal (a script, a pipe) it refuses unless you pass `--yes` after r
 from `approval show`.
 
 Every command takes `--home <dir>` and `--json`, before or after the command name (`viewport-daemon --home
-/tmp/vp up` works). Commands print one JSON document; `run`, `attach` and `pair` print JSON lines
+~/.viewport/vpd-try up` works). Put a throwaway home under `~/.viewport/`: agents can never use or write a
+directory there, and every daemon registers its home so the others deny it to their agents (see
+[Security](./security.mdx)). Commands print one JSON document; `run`, `attach` and `pair` print JSON lines
 (the wire's event pushes, then a final `{"type":"result",...}`). Errors become `{"error":{code,message},"exit_code"}`
 on stdout.
 

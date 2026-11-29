@@ -177,6 +177,13 @@ export interface SandboxConfig {
 }
 
 export interface SandboxOptions extends SandboxConfig {
+  /**
+   * Every daemon home in the user's registry (`src/sandbox/daemon-homes.ts`), denied like the daemon's own. The
+   * supervisor re-reads the registry at each session start and rebuilds the sandbox when it changed.
+   */
+  daemonHomes?: readonly string[];
+  /** The registry those homes come from: denied to children too. */
+  daemonHomesDir?: string;
   /** The daemon's home (the supervisor's `home`). */
   daemonHome?: string | undefined;
   /** The daemon's environment: `HOME`, `VIEWPORT_HOME`, `VIEWPORT_CONSOLE_HOME`, `XDG_CONFIG_HOME`, `TMPDIR`, `PATH`. */
@@ -461,6 +468,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     env,
     daemonHome: options.daemonHome,
     denyRead: options.denyRead,
+    daemonHomes: options.daemonHomes,
+    daemonHomesDir: options.daemonHomesDir,
     denyCredentials: options.denyCredentials,
   });
   const denyLexical = denyLabeled.map((r) => r.path);

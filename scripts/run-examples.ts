@@ -7,6 +7,7 @@
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sendSignal } from "../src/util/signal.js";
@@ -19,12 +20,25 @@ const TIMEOUT_MS = 60_000;
 
 // Each example gets its own TMPDIR, so a daemon it leaves running (`up` detaches it into its own group, out of
 // reach of the timeout's group kill) carries that path in its argv: it is killed and the example fails.
-function run(name: string, tmp: string): Promise<{ code: number | null; output: string; timedOut: boolean }> {
+function run(
+  name: string,
+  tmp: string,
+  registry: string,
+): Promise<{ code: number | null; output: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const child = spawn(TSX, ["--tsconfig", TSCONFIG, path.join("examples", "ts", name, "main.ts")], {
       cwd: ROOT,
       detached: true, // its own process group, so a timeout kills tsx and the node child together
-      env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" },
+      // VIEWPORT_DAEMON_HOMES_DIR: the example daemons register their temp homes there, not in your real registry.
+      // Outside TMPDIR: examples use the temp dir as a session cwd, and a cwd may not contain a deny root.
+      env: {
+        ...process.env,
+        TMPDIR: tmp,
+        TMP: tmp,
+        TEMP: tmp,
+        VIEWPORT_DAEMON_HOMES_DIR: registry,
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -64,7 +78,8 @@ let failed = 0;
 for (const name of names) {
   const started = Date.now();
   const { dir, spellings } = runTempDir("vpde-");
-  const { code, output, timedOut } = await run(name, dir);
+  const registry = fs.mkdtempSync(path.join(os.tmpdir(), "vpde-reg-"));
+  const { code, output, timedOut } = await run(name, dir, path.join(registry, "daemon-homes"));
   let left = findLeftovers(spellings);
   for (let t = 0; t < 20 && left.length > 0; t++) {
     await new Promise((resolve) => setTimeout(resolve, 50)); // a daemon that is exiting right now
@@ -72,6 +87,7 @@ for (const name of names) {
   }
   killLeftovers(left);
   fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(registry, { recursive: true, force: true });
   const ok = code === 0 && !timedOut && left.length === 0;
   const why = timedOut ? `timed out after ${TIMEOUT_MS} ms` : code !== 0 ? `exit ${code}` : "left processes running";
   console.log(`\n== ${name}: ${ok ? "ok" : why}`);

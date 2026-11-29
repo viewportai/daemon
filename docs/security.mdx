@@ -89,12 +89,27 @@ Children can neither read nor write:
 
 - the daemon home, by real path: the configured home, `$VIEWPORT_HOME` and `~/.viewport/daemon`, including the
   token, the identity, offers, peers and the local socket (connecting to it is refused too);
+- every other daemon's home, from the registry of daemon homes (see below), and the registry itself;
 - Console's home (`$VIEWPORT_CONSOLE_HOME`, `~/.viewport/console`, and any home a Console names when it pairs over
   the local socket; see below) and `~/.viewport/viewer`;
 - the browser profile roots for Chrome (stable, beta, canary or unstable), Chromium, Edge, Brave and Firefox, plus
   Safari on macOS, under `$HOME` and the account's home. Linux also covers `$XDG_CONFIG_HOME`, snap and flatpak
   locations. The list is `BROWSER_PROFILE_ROOTS` in `src/sandbox/paths.ts`;
 - anything you add with `sandbox.denyRead`.
+
+Each daemon denies its own home, but an agent under daemon A could otherwise read daemon B's custom home (`--home
+~/vpd-try`): its token, identity and peers. So every daemon records the real path of its home in the registry of
+daemon homes before it serves anything, one 0600 file per home in `~/.viewport/daemon-homes/` (0700), and every
+daemon denies every home listed there, alive or not: denying a stale path is harmless. The daemon re-reads the
+registry at each session start, so a home registered later is denied to every session started after it; sessions
+already running when another daemon registers keep the policy they started with. Entries are never removed
+automatically; delete a home's file there to drop it. A registry the daemon cannot trust (a symlink, another owner,
+access for group or others, an entry that is not `{ "v": 1, "home" }` or does not match its file name) fails closed:
+the daemon does not start, and no session starts until it is fixed. `hello.isolation` lists the registered homes.
+`$VIEWPORT_DAEMON_HOMES_DIR` in the daemon's own environment moves the registry (the test suite and example runner
+use it). For a throwaway daemon, put its home under `~/.viewport/` (`--home ~/.viewport/vpd-try`): children can
+never use a directory there as their cwd or write to it, and the registry hides it from every other daemon's
+sessions.
 
 A Console started with its own home (`--home ~/vpc-try`) while the daemon's environment has no
 `$VIEWPORT_CONSOLE_HOME` would sit outside these roots, and an agent could read its CLI token. So the Console sends

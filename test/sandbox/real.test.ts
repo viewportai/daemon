@@ -10,6 +10,7 @@ import type { SessionEvent } from "../../src/protocol/events.js";
 import { claudeCodeState, claudeConfigDir } from "../../src/runners/claude-code/index.js";
 import { terminateGroup } from "../../src/runners/command/process-group.js";
 import { loadNodePty } from "../../src/runners/command/pty.js";
+import { daemonHomesDir, registerDaemonHome } from "../../src/sandbox/daemon-homes.js";
 import { BROWSER_PROFILE_ROOTS, sandboxFor } from "../../src/sandbox/index.js";
 import { ancestorsOf } from "../../src/sandbox/paths.js";
 import { createTestSupervisor, type TestSupervisor } from "../../src/testing/index.js";
@@ -128,6 +129,25 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(supervisor.sandbox.denied).toEqual(
       expect.arrayContaining([path.join(realHome, ".viewport", "daemon"), overrideHome]),
     );
+  });
+
+  test("another daemon's custom home, registered after this one started, is unreadable to its next session", async () => {
+    // Daemon B started with `--home ~/vpd-try`: outside ~/.viewport, named by nothing in daemon A's environment.
+    const other = path.join(realHome, "vpd-try");
+    fs.mkdirSync(other, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(other, "token"), "daemon-b-token\n", { mode: 0o600 });
+    const before = await sh(`cat ${q(path.join(other, "token"))}`);
+    expect(before.out).toContain("daemon-b-token"); // control: unregistered, it is an ordinary readable dir
+    const registry = daemonHomesDir(baseEnv);
+    expect(registry).toBe(path.join(home, ".viewport", "daemon-homes"));
+    await registerDaemonHome(registry, other);
+    const after = await sh(
+      `cat ${q(path.join(other, "token"))}; ls ${q(other)}; cat ${q(registry)}/*.json; echo x > ${q(path.join(registry, "planted.json"))}; true`,
+    );
+    expect(after.out).not.toContain("daemon-b-token");
+    expect(after.out).not.toContain(`"v":1`); // the registry itself is unreadable
+    expect(fs.existsSync(path.join(registry, "planted.json"))).toBe(false);
+    expect(supervisor.daemonHomes).toEqual([other]);
   });
 
   test("a child cannot read <home>/token, the VIEWPORT_HOME override, or a browser profile", async () => {

@@ -309,6 +309,9 @@ class Server implements DaemonServer {
   }
 
   async start(): Promise<void> {
+    // This daemon's home goes in the registry first (other daemons deny it to their children), and every home
+    // registered so far is denied here. A registry that cannot be trusted stops startup.
+    for (const home of new Set([this.#home, this.#supervisor.home])) await this.#supervisor.registerHome(home);
     // Console homes learned from earlier pairings are denied before the sandbox is first built.
     if (this.#home) {
       this.#consoleHomes = await readConsoleHomes(this.#home);
@@ -614,6 +617,7 @@ class Server implements DaemonServer {
       ...(env.VIEWPORT_CONSOLE_HOME ? [env.VIEWPORT_CONSOLE_HOME] : []),
       ...homes.flatMap((h) => ["daemon", "console", "viewer"].map((d) => path.join(h, ".viewport", d))),
       ...this.#consoleHomes,
+      ...this.#supervisor.daemonHomes,
     ];
     const inside = (p: string, root: string) => {
       const rel = path.relative(root, p);

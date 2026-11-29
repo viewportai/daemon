@@ -4,6 +4,7 @@
  * process and fails the run: a test that starts `serve`, `up` or a detached child must stop it itself.
  */
 import fs from "node:fs";
+import path from "node:path";
 import { describeLeftovers, findLeftovers, killLeftovers, runTempDir } from "../scripts/leftovers.js";
 import { SKIP_WARNING } from "./sandbox/layout.js";
 
@@ -11,7 +12,12 @@ export default function setup(): () => void {
   const { dir, spellings } = runTempDir("vpdr-");
   const before = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
   process.env.TMPDIR = process.env.TMP = process.env.TEMP = dir;
+  // Daemons the tests start register their homes here, never in your real ~/.viewport/daemon-homes.
+  const homesBefore = process.env.VIEWPORT_DAEMON_HOMES_DIR;
+  process.env.VIEWPORT_DAEMON_HOMES_DIR = path.join(dir, "daemon-homes");
   return () => {
+    if (homesBefore === undefined) delete process.env.VIEWPORT_DAEMON_HOMES_DIR;
+    else process.env.VIEWPORT_DAEMON_HOMES_DIR = homesBefore;
     for (const [key, value] of Object.entries(before)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

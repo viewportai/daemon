@@ -27,6 +27,7 @@ import type {
   RunnerOptions,
   RunnerProcess,
 } from "./runners/types.js";
+import { daemonHomesDir, readDaemonHomes, registerDaemonHome } from "./sandbox/daemon-homes.js";
 import { type Sandbox, type SandboxConfig, type SandboxOptions, sandboxFor } from "./sandbox/index.js";
 import { Session, type SessionControl, type SessionResult, sessionEnded } from "./session.js";
 import { SessionCore } from "./session-core.js";
@@ -116,6 +117,17 @@ export interface Supervisor {
    * children keep the policy they started with). Additive only: nothing can remove a deny root this way.
    */
   addDenyRead(paths: readonly string[]): void;
+  /**
+   * Record this supervisor's home in the user's registry of daemon homes (`~/.viewport/daemon-homes`, see
+   * `src/sandbox/daemon-homes.ts`), so every other daemon denies it to its children. `serve()` calls it before it
+   * accepts anything. Throws `daemon.store_corrupt` for a registry that cannot be trusted. No home: nothing to do.
+   */
+  registerHome(home?: string): Promise<void>;
+  /**
+   * The registered daemon homes as of the last read (every session start re-reads the registry and denies any
+   * new one to children spawned from then on). Real paths.
+   */
+  readonly daemonHomes: readonly string[];
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
 }
@@ -185,6 +197,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
       ...options.sandbox,
       daemonHome: options.home,
       env: options.baseEnv ?? process.env,
+      daemonHomesDir: options.sandbox?.daemonHomesDir ?? daemonHomesDir(options.baseEnv ?? {}),
       ...(options.logger ? { logger: options.logger } : {}),
     };
     this.#clock = options.clock ?? systemClock;
@@ -235,6 +248,36 @@ class SupervisorImpl implements Supervisor, SessionControl {
     }
     this.#sandboxOptions = { ...this.#sandboxOptions, ...config };
     this.#sandbox = undefined;
+  }
+
+  #daemonHomes: string[] = [];
+  /** The registry this supervisor reads and registers in; its sandbox denies it to children. */
+  get #registryDir(): string {
+    return this.#sandboxOptions.daemonHomesDir!;
+  }
+
+  get daemonHomes(): readonly string[] {
+    return this.#daemonHomes;
+  }
+
+  async registerHome(home: string | undefined = this.options.home): Promise<void> {
+    if (!home) return;
+    await registerDaemonHome(this.#registryDir, home);
+    this.#refreshDaemonHomes();
+  }
+
+  /**
+   * Re-read the registry and deny every home in it (alive or not) from the next spawn on. Fails closed: a registry
+   * that cannot be trusted throws, so no session starts. Skipped with child isolation off (nothing is denied).
+   */
+  #refreshDaemonHomes(): void {
+    if (this.#sandboxOptions.childIsolation === "none") return;
+    const homes = readDaemonHomes(this.#registryDir);
+    this.#daemonHomes = homes;
+    const current = this.#sandboxOptions.daemonHomes ?? [];
+    if (homes.length === current.length && homes.every((h, i) => h === current[i])) return;
+    this.#sandboxOptions = { ...this.#sandboxOptions, daemonHomes: homes };
+    this.#sandbox = undefined; // rebuilt on next use; sessions already running keep theirs
   }
 
   addDenyRead(paths: readonly string[]): void {
@@ -381,6 +424,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         },
       );
     }
+    this.#refreshDaemonHomes(); // homes registered since the last spawn are denied to this one
     const sandbox = this.sandbox;
     if (!sandbox.available) {
       throw new DaemonError("daemon.runner_unavailable", `Child isolation is unavailable: ${sandbox.reason}`, {

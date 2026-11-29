@@ -127,6 +127,7 @@ describe("paths", () => {
         "/H/.viewport/daemon",
         "/H/.viewport/console",
         "/H/.viewport/viewer",
+        "/H/.viewport/daemon-homes",
         "/H/Library/Application Support/Google/Chrome",
         "/H/Library/Application Support/Chromium",
         "/H/Library/Application Support/Microsoft Edge",
@@ -153,11 +154,17 @@ describe("paths", () => {
         "/xdg/gh",
       ]),
     );
-    expect(linux).toHaveLength(3 + BROWSER_PROFILE_ROOTS.linux!.length + CREDENTIAL_PATHS.length);
+    expect(linux).toHaveLength(4 + BROWSER_PROFILE_ROOTS.linux!.length + CREDENTIAL_PATHS.length);
     expect(denyRoots({ platform: "linux", homes: ["/H"], env: { XDG_CONFIG_HOME: "relative" } })).toContain(
       "/H/.config/chromium",
     );
-    expect(denyRoots({ platform: "win32", homes: ["/H"], env: {} })).toHaveLength(3);
+    expect(denyRoots({ platform: "win32", homes: ["/H"], env: {} })).toHaveLength(4);
+    expect(denyRoots({ platform: "linux", homes: ["/H"], env: { VIEWPORT_DAEMON_HOMES_DIR: "/reg" } })).toContain(
+      "/reg",
+    );
+    expect(denyRoots({ platform: "linux", homes: ["/H"], env: {}, daemonHomes: ["/other/vpd-try"] })).toContain(
+      "/other/vpd-try",
+    );
   });
 
   test("temp roots include os.tmpdir, $TMPDIR and /tmp on POSIX only", () => {

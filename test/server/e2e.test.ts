@@ -75,7 +75,9 @@ describe("pair, reconnect, stream, approve", () => {
 
     const client = await connect(server.daemon.id, { identity: v.identity, store: v.store });
     expect(client.role).toBe("controller");
-    const remote = await client.startSession({ runner: "agent", cwd: home, prompt: "go" });
+    // A project dir, not the daemon home: serve registers its home, so every daemon (this one too) denies it.
+    const project = await tempHome();
+    const remote = await client.startSession({ runner: "agent", cwd: project, prompt: "go" });
     const seen: SessionEvent[] = [];
     for await (const event of remote.events()) {
       seen.push(event);

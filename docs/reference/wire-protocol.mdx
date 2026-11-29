@@ -107,8 +107,9 @@ whose keys children cannot read (section 7). `peer.leave` is for peers only, sin
 `hello` is optional: the Noise handshake payload already carries the client's name and version. Its result also
 carries `child_isolation: "home" | "none"` (section 7), so a viewer can warn when children could read the daemon's
 home, and, under `"home"` with a working sandbox, `isolation?: string[]`: the absolute, realpath-resolved read-deny
-roots that hold viewer and Console secrets (the daemon home, every known Console home, `~/.viewport/viewer`). A
-Console can check that its own home is listed before it trusts the daemon with its key. A daemon picks the
+roots that hold viewer and Console secrets (the daemon home, every daemon home in the registry
+`~/.viewport/daemon-homes`, every known Console home, `~/.viewport/viewer`). A Console can check that its own home is
+listed before it trusts the daemon with its key. A daemon picks the
 first entry of `protocols` it speaks and fails with `daemon.invalid_request` if there is none.
 
 `session.start`: `command` and `args` are the program and its arguments for the `command` runner (`args` are extra

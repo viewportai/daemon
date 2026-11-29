@@ -118,6 +118,10 @@ export interface DenyRootInput {
   daemonHome?: string | undefined;
   denyRead?: readonly string[] | undefined;
   denyCredentials?: boolean | undefined;
+  /** Daemon homes from the registry (`src/sandbox/daemon-homes.ts`). */
+  daemonHomes?: readonly string[] | undefined;
+  /** The registry dir itself, wherever the daemon's environment put it. */
+  daemonHomesDir?: string | undefined;
 }
 
 /** A deny root and what it is, as a clause for refusal messages ("Console's home, which children may not ..."). */
@@ -143,6 +147,9 @@ export function labeledDenyRoots(input: DenyRootInput): DenyRoot[] {
   if (input.daemonHome) add(path.resolve(input.daemonHome), "the daemon home");
   if (env.VIEWPORT_HOME) add(path.resolve(env.VIEWPORT_HOME), "the daemon home in $VIEWPORT_HOME");
   if (env.VIEWPORT_CONSOLE_HOME) add(path.resolve(env.VIEWPORT_CONSOLE_HOME), "Console's home");
+  if (env.VIEWPORT_DAEMON_HOMES_DIR && path.isAbsolute(env.VIEWPORT_DAEMON_HOMES_DIR)) {
+    add(path.resolve(env.VIEWPORT_DAEMON_HOMES_DIR), "the registry of daemon homes");
+  }
   for (const home of homes) {
     out.push({
       path: path.join(home, ".viewport", "daemon"),
@@ -150,6 +157,7 @@ export function labeledDenyRoots(input: DenyRootInput): DenyRoot[] {
     });
     add(path.join(home, ".viewport", "console"), "Console's home");
     add(path.join(home, ".viewport", "viewer"), "the local viewer's home");
+    add(path.join(home, ".viewport", "daemon-homes"), "the registry of daemon homes");
     for (const root of BROWSER_PROFILE_ROOTS[input.platform] ?? []) {
       add(expandUnderHome(root, home, env), "a browser profile");
     }
@@ -158,6 +166,13 @@ export function labeledDenyRoots(input: DenyRootInput): DenyRoot[] {
     }
   }
   for (const extra of input.denyRead ?? []) add(path.resolve(extra), "listed in sandbox.denyRead");
+  if (input.daemonHomesDir) add(path.resolve(input.daemonHomesDir), "the registry of daemon homes");
+  for (const other of input.daemonHomes ?? []) {
+    add(
+      path.resolve(other),
+      "a daemon home registered in ~/.viewport/daemon-homes (delete its entry there if that daemon is gone)",
+    );
+  }
   return out;
 }
 

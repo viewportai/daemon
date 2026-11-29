@@ -38,7 +38,13 @@ const home = path.join(tmp, "h");
 let safeToRemove = true;
 const cwd = path.join(tmp, "p");
 fs.mkdirSync(cwd);
-const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? tmp, TMPDIR: tmp };
+// The smoke daemon registers its temp home in a temp registry, never in your real ~/.viewport/daemon-homes.
+const env = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  HOME: process.env.HOME ?? tmp,
+  TMPDIR: tmp,
+  VIEWPORT_DAEMON_HOMES_DIR: path.join(tmp, "daemon-homes"),
+};
 const cli = (args, timeout = 30_000) => {
   const cut = args.includes("--") ? args.indexOf("--") : args.length; // flags go before the command's own argv
   const argv = [...args.slice(0, cut), "--home", home, ...args.slice(cut)];
