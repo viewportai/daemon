@@ -1,5 +1,10 @@
 # One task interface: `make check` runs everything in order.
-PNPM := corepack pnpm
+# pnpm through corepack when it exists, else pnpm on PATH. Node 25 and later ship without corepack.
+PNPM_VERSION := $(shell sed -n 's/.*"packageManager": *"pnpm@\([^"]*\)".*/\1/p' package.json)
+PNPM := $(shell if command -v corepack >/dev/null 2>&1; then echo "corepack pnpm"; elif command -v pnpm >/dev/null 2>&1; then echo pnpm; fi)
+ifeq ($(PNPM),)
+PNPM = $(error install pnpm: npm i -g pnpm@$(PNPM_VERSION), or corepack: npm i -g corepack (Node 25+ ships without it))
+endif
 .PHONY: setup fix lint types schemas test build examples docs check live-claude
 
 setup:

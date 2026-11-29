@@ -76,7 +76,7 @@ sandbox by default (see [Security](#security)).
 
 ## Install
 
-Packages are not on npm yet; install from source with Node 22.18 or later (check with `node --version`):
+Packages are not on npm yet; install from source with Node 22.18 or later; on Node 25+, which ships without corepack, run `npm i -g corepack` first (check with `node --version`):
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -238,7 +238,7 @@ PTY spawn.
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:
   [`crash-recovery`](examples/ts/crash-recovery/main.ts).
 
-Each example runs end to end in `make check` (which the CI workflow runs on Node 22 and 24, and against the built
+Each example runs end to end in `make check` (which the CI workflow runs on Node 22, 24 and 26, and against the built
 package on Node 22.0.0), keyless, on loopback.
 
 ## Security
