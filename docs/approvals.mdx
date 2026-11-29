@@ -25,8 +25,9 @@ next.
 `approval_requested` carries `approval_id`, `action` (`tool_name`, `args`, `call_id`), `action_digest` and
 `expires_at`. Answer with `approve` or `deny` on the `RemoteSession`, and pass:
 
-- `actionDigest`: the digest of the action you showed. If the daemon's action differs, it refuses with
-  `daemon.approval_action_mismatch` and the approval stays open.
+- `actionDigest`: the digest of the action you showed, echoed from `approval_requested`, `pending_approvals` or
+  `session.approval()`. Required to allow (a deny may leave it out). Without it, or if the daemon's action differs,
+  the daemon refuses with `daemon.approval_action_mismatch` and the approval stays open.
 - `actor`: who decided, for the record (for example the human behind a shared console). The daemon records and
   echoes it but cannot verify it. The authenticated identity is `resolved_by: "peer:<peer_id>"`.
 
@@ -58,8 +59,9 @@ event  exited
 
 When an action's args exceed 16 KiB, `approval_requested` carries `args: {}` and `args_truncated: true`. Fetch the
 full action with `session.approval(approvalId)`, which joins the chunks and checks the digest, show it, and answer
-with its `actionDigest`. An answer to a truncated action without a digest is refused, so nobody approves args they
-never saw.
+with its `actionDigest`. Inside a `SessionInfo` (`pending_approvals`, `session.updated`), args over 2 KiB are blanked
+the same way, with the digest kept. Since every allow carries the digest of the whole action (`tool_name`, `args`,
+`call_id`), nobody approves args they never saw.
 
 ## Changing the input
 

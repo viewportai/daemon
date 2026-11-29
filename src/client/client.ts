@@ -405,7 +405,7 @@ export interface AnswerOptions {
   reason?: string;
   /** Who decided, as the viewer claims it (wire 3.8 step 8). */
   actor?: string;
-  /** Binds the answer to what was shown (wire 3.8 step 7). Required for truncated actions. */
+  /** Binds the answer to what was shown (wire 3.8 step 7). Required to allow; echo the approval's `action_digest`. */
   actionDigest?: string;
 }
 

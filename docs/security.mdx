@@ -21,8 +21,8 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
 - **Roles.** `viewer`, `controller` and `owner` (the local token) are fixed per connection; a request outside the
   role fails with `daemon.forbidden`.
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
-  `localApprovals: true`. An answer that carries an `action_digest` must match the action, or it is refused; the
-  digest is required only for an action too large to send inline. See [Approvals](./approvals.mdx).
+  `localApprovals: true`. Every allow must carry the `action_digest` of the whole action, and it must match, or
+  it is refused. See [Approvals](./approvals.mdx).
 - **Child environment.** See [Child environment](#child-environment) below: the CLI passes agents a minimal
   environment, the library inherits everything by default. Either way every `VIEWPORT_*` variable and every
   variable holding a daemon secret is dropped, and `LD_*` and `DYLD_*` in `session.start.env` are refused.

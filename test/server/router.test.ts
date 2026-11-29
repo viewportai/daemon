@@ -101,13 +101,52 @@ describe("role table (wire 3.2)", () => {
     const pending = await owner.until(
       (m) => m.type === "session.updated" && (m.session as { status: string }).status === "waiting_approval",
     );
-    const approvalId = (pending.session as { pending_approvals: { approval_id: string }[] }).pending_approvals[0]!
-      .approval_id;
-    expect(await owner.ok("approval.respond", { approval_id: approvalId, decision: "allow" })).toEqual({
-      approval_id: approvalId,
-      decision: "allow",
-      resolved_by: "local",
-    });
+    const entry = (pending.session as { pending_approvals: { approval_id: string; action_digest: string }[] })
+      .pending_approvals[0]!;
+    const approvalId = entry.approval_id;
+    expect(
+      (await owner.request("approval.respond", { approval_id: approvalId, decision: "allow" })).error,
+    ).toMatchObject({ code: "daemon.approval_action_mismatch" });
+    // A client that echoes the digest from pending_approvals, as Console does, succeeds.
+    expect(
+      await owner.ok("approval.respond", {
+        approval_id: approvalId,
+        decision: "allow",
+        action_digest: entry.action_digest,
+      }),
+    ).toEqual({ approval_id: approvalId, decision: "allow", resolved_by: "local" });
+  });
+
+  test("args a SessionInfo blanks (over 2 KiB) are allowed only by echoing the digest it still carries", async () => {
+    const big = { command: "x".repeat(4_000) };
+    const { owner } = await setup({ localApprovals: true }, [callTool("Bash", big, { approval: true }), exit(0)]);
+    await owner.ok("session.start", { runner: "agent", cwd: "/tmp" });
+    const pending = await owner.until(
+      (m) => m.type === "session.updated" && (m.session as { status: string }).status === "waiting_approval",
+    );
+    const entry = (
+      pending.session as {
+        pending_approvals: {
+          approval_id: string;
+          action: { tool_name: string; args: unknown };
+          args_truncated?: boolean;
+          action_digest: string;
+        }[];
+      }
+    ).pending_approvals[0]!;
+    expect(entry).toMatchObject({ action: { args: {} }, args_truncated: true });
+    const got = await owner.ok("approval.get", { approval_id: entry.approval_id });
+    expect(got.action_digest).toBe(entry.action_digest);
+    expect(
+      (await owner.request("approval.respond", { approval_id: entry.approval_id, decision: "allow" })).error,
+    ).toMatchObject({ code: "daemon.approval_action_mismatch" });
+    expect(
+      await owner.ok("approval.respond", {
+        approval_id: entry.approval_id,
+        decision: "allow",
+        action_digest: entry.action_digest,
+      }),
+    ).toMatchObject({ decision: "allow" });
   });
 
   test("local_pairing: false forbids pair.offer from the token", async () => {

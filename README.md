@@ -228,8 +228,8 @@ PTY spawn.
 - **Stream Claude Code live.** A viewer starts a `claude-code` session and streams partial and final messages, tool
   calls, usage and exit: [`claude-code-stream`](examples/ts/claude-code-stream/main.ts).
 - **Approve tool calls remotely.** A viewer allows one tool call and denies another. Every approval carries an
-  `action_digest` of the exact action. An answer that sends a digest must match it, or it is refused and the
-  approval stays open; the digest is required only when the action was too large to show inline:
+  `action_digest` of the exact action. Every allow must echo it, and a digest that does not match is refused with
+  the approval left open, so nobody approves an action they were not shown:
   [`approval-round-trip`](examples/ts/approval-round-trip/main.ts).
 - **Survive a crash.** The daemon dies mid-session; a new one opens the same home, marks the session interrupted
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:

@@ -4,7 +4,6 @@ import { isoAt } from "./clock.js";
 import { DaemonError } from "./errors.js";
 import type { IdGenerator } from "./ids.js";
 import type { Action, Decision, ResolvedBy } from "./protocol/common.js";
-import { MAX_INLINE_ARGS_BYTES } from "./protocol/constants.js";
 import type { SessionEventInit } from "./protocol/events.js";
 import type { PendingApprovalInfo } from "./protocol/info.js";
 import { canonicalAction, canonicalize } from "./protocol/jcs.js";
@@ -63,7 +62,6 @@ export interface Respond {
 interface Pending {
   info: PendingApprovalInfo;
   /** Args too large to send inline (wire 3.8 step 9): an answer must carry the digest of what it approved. */
-  requiresDigest: boolean;
   sessionId: string;
   supportsUpdatedInput: () => boolean;
   timer: ClockTimer;
@@ -129,6 +127,11 @@ export class ApprovalBroker {
     return this.#pending.has(approvalId);
   }
 
+  /** The `action_digest` of an open approval, for in-process answers that hold the full action. */
+  digestOf(approvalId: string): string | undefined {
+    return this.#pending.get(approvalId)?.info.action_digest;
+  }
+
   sessionOf(approvalId: string): string | undefined {
     return this.#pending.get(approvalId)?.sessionId;
   }
@@ -188,7 +191,6 @@ export class ApprovalBroker {
           expires_at: expiresAt,
         },
         sessionId,
-        requiresDigest: Buffer.byteLength(canonicalize(action.args), "utf8") > MAX_INLINE_ARGS_BYTES,
         supportsUpdatedInput:
           typeof options.supportsUpdatedInput === "function"
             ? options.supportsUpdatedInput
@@ -269,10 +271,14 @@ export class ApprovalBroker {
       }
       throw new DaemonError("daemon.approval_not_found", `No approval ${approvalId}.`);
     }
-    if (pending.requiresDigest && answer.actionDigest === undefined) {
+    // wire 3.8 step 7: an allow names exactly what it allows. Whatever a viewer was shown (args blanked in a
+    // SessionInfo from 2 KiB, or fields cut in an event), the digest it echoes covers the whole canonical action:
+    // tool_name, args and call_id. A deny needs none: it cannot run anything.
+    if (answer.decision === "allow" && answer.actionDigest === undefined) {
       throw new DaemonError(
         "daemon.approval_action_mismatch",
-        "This action was too large to send inline; answer with the action_digest of what you reviewed.",
+        "An allow must carry the action_digest of the action you reviewed (from pending_approvals, the " +
+          "approval_requested event or approval.get).",
         { details: { action_digest: pending.info.action_digest } },
       );
     }

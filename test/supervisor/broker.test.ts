@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { ApprovalBroker } from "../../src/approvals.js";
 import type { SessionEventInit } from "../../src/protocol/events.js";
+import { actionDigest } from "../../src/protocol/jcs.js";
 import { FakeClock, SequentialIds } from "../../src/testing/index.js";
 
 function broker() {
@@ -24,12 +25,39 @@ describe("ApprovalBroker", () => {
     await Promise.resolve();
     const id = "apr_00000000000000000000000001";
     expect(b.isPending(id)).toBe(true);
-    expect(() => b.respond(id, { decision: "allow", resolvedBy: "local", updatedInput: { x: 1 } })).toThrow(
-      expect.objectContaining({ code: "daemon.updated_input_unsupported" }),
-    );
+    const actionDigest = b.digestOf(id)!;
+    expect(() =>
+      b.respond(id, { decision: "allow", resolvedBy: "local", updatedInput: { x: 1 }, actionDigest }),
+    ).toThrow(expect.objectContaining({ code: "daemon.updated_input_unsupported" }));
     expect(b.isPending(id)).toBe(true);
-    b.respond(id, { decision: "allow", resolvedBy: "local" });
+    b.respond(id, { decision: "allow", resolvedBy: "local", actionDigest });
     await expect(outcome).resolves.toMatchObject({ decision: "allow", resolvedBy: "local" });
+  });
+
+  test("every allow needs the matching digest of the whole action; a deny does not", async () => {
+    const { b } = broker();
+    const action = { tool_name: "Bash", args: { command: "ls" }, call_id: "toolu_1" };
+    const allowed = b.request("ses_1", action);
+    await Promise.resolve();
+    const id = "apr_00000000000000000000000001";
+    const digest = b.digestOf(id)!;
+    expect(digest).toBe(await actionDigest(action)); // tool_name, args and call_id
+    expect(await actionDigest({ ...action, tool_name: "Write" })).not.toBe(digest);
+    expect(await actionDigest({ ...action, call_id: "toolu_2" })).not.toBe(digest);
+    expect(() => b.respond(id, { decision: "allow", resolvedBy: "local" })).toThrow(
+      expect.objectContaining({ code: "daemon.approval_action_mismatch", details: { action_digest: digest } }),
+    );
+    expect(() =>
+      b.respond(id, { decision: "allow", resolvedBy: "local", actionDigest: `sha256:${"0".repeat(64)}` }),
+    ).toThrow(expect.objectContaining({ code: "daemon.approval_action_mismatch" }));
+    expect(b.isPending(id)).toBe(true);
+    b.respond(id, { decision: "allow", resolvedBy: "local", actionDigest: digest });
+    await expect(allowed).resolves.toMatchObject({ decision: "allow" });
+
+    const denied = b.request("ses_1", action);
+    await Promise.resolve();
+    b.respond("apr_00000000000000000000000002", { decision: "deny", resolvedBy: "local" });
+    await expect(denied).resolves.toMatchObject({ decision: "deny" });
   });
 
   test("a runner abort cancels a pending approval; an already aborted signal never waits", async () => {

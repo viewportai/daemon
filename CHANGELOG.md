@@ -10,6 +10,12 @@ published from the old monorepo), kept unchanged.
 A rewrite around one primitive: supervise agent processes on your own machines, and stream and control them
 locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new APIs, new on-disk layout.
 
+### Breaking for clients
+
+- `approval.respond` with `decision: "allow"` (and `RemoteSession.approve`) requires `action_digest` at every size,
+  not only above 16 KiB. Echo the `action_digest` from `approval_requested`, `pending_approvals` or `approval.get`.
+  Without it, the daemon refuses with `daemon.approval_action_mismatch`. In-process `Session.approve()` supplies it.
+
 ### Added
 
 - Supervisor (`createSupervisor`): sessions on runners, every event persisted before it is sent, approval policies

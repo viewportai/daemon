@@ -90,7 +90,7 @@ export interface Supervisor {
       resolvedBy?: `peer:${string}` | "local";
       /** Who the responder says decided (wire 3.8 step 8). */
       actor?: string;
-      /** Must match the approval's `action_digest` when given (wire 3.8 step 7). */
+      /** Required to allow, and must match the approval's `action_digest` (wire 3.8 step 7). */
       actionDigest?: string;
     },
   ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }>;
@@ -643,7 +643,9 @@ class SupervisorImpl implements Supervisor, SessionControl {
     if (owner !== undefined && owner !== sessionId) {
       throw new DaemonError("daemon.approval_not_found", `No approval ${approvalId} in session ${sessionId}.`);
     }
-    this.#broker.respond(approvalId, { ...answer, resolvedBy: "local" });
+    // In process, the Session handle saw the full action (its approval_requested event), so the answer names it.
+    const digest = answer.decision === "allow" ? this.#broker.digestOf(approvalId) : undefined;
+    this.#broker.respond(approvalId, { ...answer, ...(digest ? { actionDigest: digest } : {}), resolvedBy: "local" });
   }
 
   async respond(
@@ -655,7 +657,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
       resolvedBy?: `peer:${string}` | "local";
       /** Who the responder says decided (wire 3.8 step 8). */
       actor?: string;
-      /** Must match the approval's `action_digest` when given (wire 3.8 step 7). */
+      /** Required to allow, and must match the approval's `action_digest` (wire 3.8 step 7). */
       actionDigest?: string;
     },
   ): Promise<{ approval_id: string; decision: "allow" | "deny"; resolved_by: string }> {
