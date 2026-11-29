@@ -64,7 +64,7 @@ A viewer that loses its channel cannot know whether a request ran. The rules:
 | `approval.respond` | Yes, with every field the same; see [Approvals](./approvals.mdx) |
 | `session.input` | No. Check the session's events first |
 | `session.stop`, `session.interrupt`, reads | Yes |
-| `peers.revoke` | Yes. Revoking an unknown peer returns `{}` |
+| `peers.revoke` | Yes. Revoking an unknown peer returns `{}`. If saving `peers.json` failed, the key is already refused and its channels closed, and a retry writes the file again before it returns `{}` |
 
 The intent compared for `idempotency_key` is the runner, `cwd`, `prompt`, `name`, `model`, `env`, `tenant` and the
 runner options (`resume` included).

@@ -238,6 +238,8 @@ class Server implements DaemonServer {
   /** Console homes from local pairing (`console_home`), real paths, persisted in the home; only ever grows. */
   #consoleHomes: string[] = [];
   #consoleHomesWrite: Promise<void> = Promise.resolve();
+  /** How many of `#consoleHomes` (a list that only grows) are known to be in the file. */
+  #consoleHomesSaved = 0;
   directUrl: string | undefined;
   socketPath: string | undefined;
   #closed = false;
@@ -273,6 +275,7 @@ class Server implements DaemonServer {
     // Console homes learned from earlier pairings are denied before the sandbox is first built.
     if (this.#home) {
       this.#consoleHomes = await readConsoleHomes(this.#home);
+      this.#consoleHomesSaved = this.#consoleHomes.length;
       if (this.#consoleHomes.length > 0) this.#supervisor.addDenyRead(this.#consoleHomes);
     }
     if (this.#o.childIsolation !== undefined && this.#o.childIsolation !== this.#supervisor.sandbox.mode) {
@@ -423,7 +426,14 @@ class Server implements DaemonServer {
         throw left();
       }
       const previous = this.#peers.get(peerId);
-      const peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+      let peer: PeerRecord;
+      try {
+        // Not authorized in memory unless the save succeeds; the offer is revived so the viewer can try again.
+        peer = await this.#peers.add({ publicKey: remoteStatic, role: offer.role, ...(name ? { name } : {}) });
+      } catch (error) {
+        await this.#unredeem(offer).catch(() => {});
+        throw error;
+      }
       if (pipe.closed) {
         await this.#peers.restore(peerId, previous, peer);
         await this.#unredeem(offer);
@@ -532,12 +542,22 @@ class Server implements DaemonServer {
    */
   async addConsoleHome(given: string): Promise<string> {
     const real = await resolveConsoleHome(given);
-    if (this.#consoleHomes.includes(real)) return real;
-    this.#consoleHomes.push(real);
-    this.#supervisor.addDenyRead([real]); // denied for every spawn from here on, before the write
+    // Listed and saved: nothing to do. Listed but a write failed since: write again, so a retry never reports success
+    // over a file that would lose the home at the next restart.
+    if (this.#consoleHomes.includes(real) && this.#consoleHomesSaved >= this.#consoleHomes.length) return real;
+    if (!this.#consoleHomes.includes(real)) {
+      this.#consoleHomes.push(real);
+      // Denied for every spawn from here on, before the write: denying more is the safe direction, and a write an
+      // agent can make fail (a full disk) must not keep the home readable.
+      this.#supervisor.addDenyRead([real]);
+    }
     const home = this.#home;
     if (home) {
-      const write = this.#consoleHomesWrite.then(() => writeConsoleHomes(home, this.#consoleHomes));
+      const write = this.#consoleHomesWrite.then(async () => {
+        const homes = [...this.#consoleHomes];
+        await writeConsoleHomes(home, homes);
+        this.#consoleHomesSaved = Math.max(this.#consoleHomesSaved, homes.length);
+      });
       this.#consoleHomesWrite = write.catch(() => {});
       await write;
     }
@@ -691,11 +711,16 @@ class Server implements DaemonServer {
   }
 
   async #revoke(peerId: string, keep?: Connection): Promise<void> {
-    // Idempotent: requests are retried at least once (wire 3.3), so an unknown peer is not an error.
-    await this.#peers.remove(peerId);
-    for (const connection of [...this.#connections]) {
-      if (connection.peerId === peerId && connection !== keep) {
-        connection.close({ code: "daemon.peer_unknown", message: "This peer was revoked." }, { bye: true });
+    // Idempotent: requests are retried at least once (wire 3.3), so an unknown peer is not an error. The key is
+    // refused in memory at once; if the write fails, the request fails, the store stays unsaved and a retry writes
+    // again. Its open channels close either way.
+    try {
+      await this.#peers.remove(peerId);
+    } finally {
+      for (const connection of [...this.#connections]) {
+        if (connection.peerId === peerId && connection !== keep) {
+          connection.close({ code: "daemon.peer_unknown", message: "This peer was revoked." }, { bye: true });
+        }
       }
     }
   }
@@ -753,6 +778,12 @@ class Server implements DaemonServer {
       if (first === undefined) return;
       if (this.#closed) {
         channel.close({ code: "daemon.shutting_down", message: "The daemon is shutting down." });
+        return;
+      }
+      // The role was read when the handshake began. A revoke or a re-pairing with another role since then only closed
+      // tracked connections, and this one is not tracked yet: check again now, in the same tick it becomes tracked.
+      if (this.#peers.get(peerId)?.role !== role) {
+        channel.close({ code: "daemon.peer_unknown", message: "This peer was revoked or paired again." });
         return;
       }
       connection = new Connection(this.#hub, channelSink(channel, options.buffered, this.#logger), { role, peerId });
