@@ -263,6 +263,41 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
+  test("a project that installed the package is a cwd; the package's dist, node_modules and package.json stay read-only", async () => {
+    const app = path.join(home, "projects", "uses-daemon");
+    const dep = path.join(app, "node_modules", "@viewportai", "daemon");
+    fs.mkdirSync(path.join(dep, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(dep, "node_modules", "ws"), { recursive: true });
+    fs.writeFileSync(path.join(dep, "package.json"), "{}");
+    fs.writeFileSync(path.join(dep, "dist", "index.js"), "// daemon\n");
+    const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { packageRoot: dep } });
+    try {
+      const attempts = [
+        "echo pwned >> node_modules/@viewportai/daemon/dist/index.js",
+        "echo x > node_modules/@viewportai/daemon/node_modules/ws/index.js",
+        "echo '{}' > node_modules/@viewportai/daemon/package.json",
+        "mv node_modules/@viewportai/daemon/dist node_modules/@viewportai/daemon/dist.old",
+      ];
+      const r = await other.run("command", {
+        command: "/bin/sh",
+        args: ["-c", `${attempts.map((a) => `(${a}) 2>/dev/null && echo DID ${q(a)}`).join("; ")}; echo ok > own.txt`],
+        terminal: false,
+        cwd: app, // the default cwd of a library user: their project root
+      });
+      expect(r.exitCode).toBe(0);
+      expect(
+        text(r.events)
+          .split("\n")
+          .filter((l) => l.startsWith("DID")),
+      ).toEqual([]);
+      expect(fs.readFileSync(path.join(dep, "dist", "index.js"), "utf8")).toBe("// daemon\n");
+      expect(fs.readFileSync(path.join(dep, "package.json"), "utf8")).toBe("{}");
+      expect(fs.readFileSync(path.join(app, "own.txt"), "utf8")).toBe("ok\n");
+    } finally {
+      await other.close();
+    }
+  });
+
   test("a package root inside temp stays read-only to a session elsewhere", async () => {
     const tmpPkg = path.join(tmpRoot, "pkg");
     fs.mkdirSync(path.join(tmpPkg, "dist"), { recursive: true });

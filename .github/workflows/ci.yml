@@ -60,6 +60,13 @@ jobs:
       - name: make check
         run: make check
 
+      # The built package installed from its tarball into a fresh project: a session starts with the project as its
+      # default cwd, and a sandboxed command cannot write node_modules/@viewportai/daemon/dist (bwrap is set up above).
+      - name: Installed package smoke
+        env:
+          VIEWPORT_REQUIRE_SANDBOX: "1"
+        run: node scripts/install-smoke.mjs
+
       - name: Security audit
         run: pnpm audit --audit-level=high
 

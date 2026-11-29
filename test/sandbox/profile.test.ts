@@ -819,8 +819,8 @@ describe("sandboxFor", () => {
       refused(plain, pkg, new RegExp(`is ${pkg}, ${own.source}`));
       refused(plain, path.join(pkg, "src"), new RegExp(`is inside ${pkg}, ${own.source}`));
       refused(plain, path.join(dir, "pkg-link"), own); // a symlink to the checkout is the checkout
-      refused(plain, path.join(dir, "src-checkout"), new RegExp(`contains ${pkg}, ${own.source}`));
-      refused(plain, dir, own);
+      // A project that contains the package (installed under its node_modules, or a clone inside it) is a cwd.
+      expect(() => plain.checkCwd(path.join(dir, "src-checkout"))).not.toThrow();
       expect(() => plain.checkCwd(path.join(home, "proj"))).not.toThrow();
       // An allowWrite into the package is refused like any protected root.
       expect(sandboxFor({ ...base, platform, probe, allowWrite: [path.join(pkg, "src")] }).reason).toMatch(
@@ -845,9 +845,14 @@ describe("sandboxFor", () => {
       return profile.slice(start, profile.indexOf("\n(", start + 1));
     };
     expect(writeDenied(mac(path.join(home, "proj")))).toContain(`(subpath "${pkg}")`);
-    const inside = writeDenied(mac(pkg, [pkg]));
-    expect(inside).not.toContain(`(subpath "${pkg}")`);
-    for (const c of code) expect(inside).toContain(`(subpath "${c}")`);
+    for (const [cwd, listed] of [
+      [pkg, [pkg]],
+      [path.dirname(pkg), []], // a cwd that contains the package: no listing needed, the code paths stay read-only
+    ] as const) {
+      const inside = writeDenied(mac(cwd, [...listed]));
+      expect(inside, cwd).not.toContain(`(subpath "${pkg}")`);
+      for (const c of code) expect(inside, cwd).toContain(`(subpath "${c}")`);
+    }
     const linux = (cwd: string, allowCwd: string[] = []) =>
       sandboxFor({ ...base, platform: "linux", probe: () => ({ ok: true, bwrap: "/b" }), node: "/n", allowCwd })
         .wrap({ command: "c", args: [], env: {}, cwd })
@@ -858,6 +863,10 @@ describe("sandboxFor", () => {
       expect(linuxInside.indexOf(`--ro-bind ${c} ${c}`)).toBeGreaterThan(linuxInside.indexOf(`--bind ${pkg} ${pkg}`));
     }
     expect(linuxInside).not.toContain(`--ro-bind ${pkg} ${pkg}`);
+    const linuxAbove = linux(path.dirname(pkg));
+    expect(linuxAbove).toContain(`--bind ${path.dirname(pkg)} ${path.dirname(pkg)}`);
+    for (const c of code) expect(linuxAbove).toContain(`--ro-bind ${c} ${c}`);
+    expect(linuxAbove).not.toContain(`--ro-bind ${pkg} ${pkg}`);
     // Elsewhere (the package sits in temp here, a writable root): the whole root is bound read-only.
     expect(linux(path.join(home, "proj"))).toContain(`--ro-bind ${pkg} ${pkg}`);
   });
@@ -1209,17 +1218,15 @@ describe("helpers", () => {
     }
   });
 
-  test("ancestorsOf lists every parent up to /; installRoots protects installed packages and node", () => {
+  test("ancestorsOf lists every parent up to /; installRoots is the Node install; packageRoot finds an installed package", () => {
     expect(ancestorsOf("/a/b/c")).toEqual(["/a/b", "/a", "/"]);
+    expect(installRoots(process.execPath)).toEqual([path.dirname(path.dirname(fs.realpathSync(process.execPath)))]);
+    expect(installRoots("/missing/bin/node")).toEqual([]);
     const dir = tmp();
     const pkg = path.join(dir, "node_modules", "@viewportai", "daemon");
     fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
     fs.writeFileSync(path.join(pkg, "package.json"), "{}");
-    const roots = installRoots(`file://${path.join(pkg, "dist", "index.js")}`, process.execPath);
-    expect(roots[0]).toBe(pkg);
-    expect(roots[1]).toBe(path.dirname(path.dirname(fs.realpathSync(process.execPath))));
-    const dev = installRoots(`file://${path.join(process.cwd(), "src", "sandbox", "index.ts")}`, "/missing/bin/node");
-    expect(dev).toEqual([]); // a source checkout is protected through packageRoot instead
+    expect(packageRoot(`file://${path.join(pkg, "dist", "index.js")}`)).toBe(pkg);
   });
 });
 

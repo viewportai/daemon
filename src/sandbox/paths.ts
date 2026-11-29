@@ -326,13 +326,11 @@ export function packageRoot(moduleUrl: string): string | undefined {
 export const PACKAGE_CODE_PATHS: readonly string[] = ["dist", "node_modules", "package.json"];
 
 /**
- * Where the daemon's own code lives, when it is an installed package (a path through `node_modules`), and the
- * Node.js install that runs it. A source checkout is protected separately ({@link packageRoot}, PACKAGE_CODE_PATHS).
+ * The Node.js install that runs the daemon. The daemon's own package, installed or a source checkout, is protected
+ * separately ({@link packageRoot}, PACKAGE_CODE_PATHS), so a project that installed it can still be a session cwd.
  */
-export function installRoots(moduleUrl: string, execPath: string = process.execPath): string[] {
+export function installRoots(execPath: string = process.execPath): string[] {
   const roots: string[] = [];
-  const dir = packageRoot(moduleUrl);
-  if (dir?.split(path.sep).includes("node_modules")) roots.push(dir);
   try {
     const prefix = path.dirname(path.dirname(fs.realpathSync(execPath)));
     if (prefix !== "/" && prefix !== "/usr") roots.push(prefix);

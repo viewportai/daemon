@@ -134,12 +134,15 @@ it in `sandbox.allowCwd` (`--sandbox-allow-cwd`). Deny and protected roots stay 
 paths pass the same protected-root checks, so a state dir that resolves to your home is refused.
 
 The daemon's own package is the directory holding its `package.json`: the clone when you run from source, the
-package directory when installed. Its `dist`, `node_modules` and `package.json` run as you, outside the sandbox, the
-next time you run a daemon command or restart it, so no child ever writes them. A session cwd that is the package,
-is inside it or contains it (such as `~/src` holding the clone) is refused with a message that says so; run agents
-in another directory. To let agents work on the daemon's own source, list the clone (or its parent) in
+package directory (`node_modules/@viewportai/daemon`) when installed. Its `dist`, `node_modules` and `package.json`
+run as you, outside the sandbox, the next time you run a daemon command, restart it or import it, so no child ever
+writes them. A session cwd that is the package or is inside it is refused with a message that says so. A cwd that
+contains it is fine: a project that installed the package, or a directory holding the clone, is an ordinary cwd, and
+the package's `dist`, `node_modules` and `package.json` stay read-only inside the sandbox (so an agent's `npm install`
+cannot replace that one package). To let agents work on the daemon's own source, list the clone in
 `sandbox.allowCwd`: the cwd is then allowed, and `dist`, `node_modules` and `package.json` stay read-only, so build
-outside the session. For a session elsewhere the whole package is read-only.
+outside the session. A cwd inside `dist` or `node_modules` is refused even then. For a session elsewhere the whole
+package is read-only.
 
 **`allowWrite` is a tradeoff the owner makes, not a safe setting.** It is daemon config only: no request, viewer or
 session can set it. Each entry logs a warning at startup: code written here may run outside the sandbox later.

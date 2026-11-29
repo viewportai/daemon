@@ -112,6 +112,15 @@ jobs:
       - name: Install dependencies
         run: corepack pnpm install --frozen-lockfile
 
+      # The built package installed from its tarball: a session starts in the project that installed it, and a
+      # sandbox-exec'd command cannot write node_modules/@viewportai/daemon/dist.
+      - name: Installed package smoke
+        env:
+          VIEWPORT_REQUIRE_SANDBOX: "1"
+        run: |
+          corepack pnpm exec tsup
+          node scripts/install-smoke.mjs
+
       # The launchd tests use inert dev.viewport.test.<random> labels and remove them in a trap; nothing is left
       # registered on the runner. The kernel stop sweep needs the Command Line Tools' python3, which the image has.
       - name: Sandbox tests (must not skip)

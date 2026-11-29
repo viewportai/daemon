@@ -466,10 +466,11 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const denyLexical = denyLabeled.map((r) => r.path);
   const denied = outermost(uniqueReal(denyLexical, realpath));
   const persistence = persistencePaths(platform, homes, env);
-  const install = options.install ?? installRoots(import.meta.url);
+  const install = options.install ?? installRoots();
   // The daemon's own package, wherever it lives (a source checkout too): its code runs as the owner, unsandboxed, on
   // the next daemon command or restart. The code paths are always protected; the whole root per spawn, unless the
-  // session cwd is (in, or contains) it because the owner listed it in allowCwd.
+  // session cwd contains it (a project that installed the package) or is in it (listed in allowCwd). A cwd that is or
+  // is inside the root is refused unless listed.
   const selfRoot = options.packageRoot === null ? undefined : (options.packageRoot ?? packageRoot(import.meta.url));
   const selfForms = selfRoot ? unique([path.resolve(selfRoot), realpathLoose(selfRoot, realpath)]) : [];
   const selfCode = unique(selfForms.flatMap((r) => PACKAGE_CODE_PATHS.map((c) => path.join(r, c))));
@@ -523,17 +524,19 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const describe = (root: string): string => `${root}, ${labels.get(root) ?? "which children may not write"}`;
   /**
    * Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`.
-   * `self` (a cwd the owner listed in allowCwd) allows the daemon's package root and what contains it, never a path
+   * `cwd`: a session cwd may contain the daemon's package (a project that installed it: its code paths stay
+   * read-only per spawn); `"listed"` (the owner listed it in allowCwd) also allows the package root and what is
+   * inside it, never a path
    * inside its code paths.
    */
-  const refusal = (p: string, strict = true, self = false): string | undefined => {
+  const refusal = (p: string, strict = true, cwd?: "cwd" | "listed"): string | undefined => {
     const all = strict ? strictRoots : roots;
     for (const form of unique([path.resolve(p), real(p)])) {
       if (form === path.parse(form).root) return "it is the filesystem root";
       if (homesAll.includes(form)) return "it is your home directory";
-      const inside = all.find((r) => within(form, r) && !(self && selfForms.includes(r)));
+      const inside = all.find((r) => within(form, r) && !(cwd === "listed" && selfForms.includes(r)));
       if (inside) return `it is inside ${describe(inside)}`;
-      const contains = all.find((r) => within(r, form) && !(self && selfAll.includes(r)));
+      const contains = all.find((r) => within(r, form) && !(cwd && selfAll.includes(r)));
       if (contains) return `it contains ${describe(contains)}`;
       const cache = cacheRoots.find((c) => within(c, form));
       if (cache) return `it is or contains ${cache}, which holds toolchain code and config`;
@@ -550,10 +553,10 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const listed = forms.some((f) => allowCwd.some((a) => within(f, a)));
     if (!listed) {
       for (const form of forms) {
-        const self = selfForms.find((r) => within(form, r) || within(r, form));
+        const self = selfForms.find((r) => within(form, r));
         if (self) {
           return (
-            `it ${within(form, self) ? (form === self ? "is" : "is inside") : "contains"} ${self}, the daemon's own ` +
+            `it ${form === self ? "is" : "is inside"} ${self}, the daemon's own ` +
             "package: its code (dist, node_modules) runs as you, outside the sandbox, on the next daemon command or " +
             "restart. To let agents work on it, list the directory in sandbox.allowCwd (--sandbox-allow-cwd); dist, node_modules and " +
             "package.json stay read-only"
@@ -561,7 +564,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         }
       }
     }
-    const why = refusal(cwd, true, listed);
+    const why = refusal(cwd, true, listed ? "listed" : "cwd");
     if (why) return why;
     if (listed) return undefined;
     for (const form of forms) {
