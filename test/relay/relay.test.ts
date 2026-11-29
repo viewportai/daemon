@@ -201,6 +201,11 @@ describe("relay (wire 6)", () => {
     await expect(connectRelay(supervisor, { url: "https://nope" })).rejects.toMatchObject({
       code: "daemon.invalid_request",
     });
+    // The token would travel in cleartext: refused before any socket opens.
+    await expect(connectRelay(supervisor, { url: "ws://relay.example", token: TOKEN })).rejects.toMatchObject({
+      code: "daemon.invalid_request",
+      message: expect.stringContaining("cleartext"),
+    });
   });
 });
 

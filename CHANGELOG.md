@@ -28,6 +28,9 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   and `allowManagedPermissionRulesOnly` unless the controller passes `allowedTools`); `strictMcpConfig` starts no
   MCP server from disk. A project's `CLAUDE.md` and `.mcp.json` no longer load. `make live-claude` checks a
   repo-local allow rule live.
+- `connectRelay` and `--relay` refuse a plain `ws://` relay that is not on loopback (`localhost`, `127.0.0.0/8`,
+  `[::1]`), because the daemon's bearer token would travel in cleartext. Use `wss://`, or opt in with
+  `allowInsecureWs: true` (CLI: `--relay-allow-insecure-ws`).
 - `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
   refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 

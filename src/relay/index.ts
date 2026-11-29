@@ -8,4 +8,4 @@ export {
   type RelayLinkState,
 } from "./connect.js";
 export { RELAY_CLOSE, RELAY_CLOSE_REASON } from "./frames.js";
-export { relayOrigin, relayRegisterProof } from "./proof.js";
+export { checkRelayTransport, isLoopbackHost, relayOrigin, relayRegisterProof } from "./proof.js";

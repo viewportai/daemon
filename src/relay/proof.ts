@@ -28,6 +28,28 @@ export function relayOrigin(relayUrl: string): string {
   return `${url.protocol}//${url.host}`;
 }
 
+/** `localhost`, `127.0.0.0/8` or `[::1]`: a host whose traffic never leaves this machine. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * Refuse a `ws://` relay that is not on loopback: the daemon's bearer token and every frame would cross the network in
+ * cleartext. `allowInsecure` is the owner's explicit opt-in (a trusted private network, a TLS-terminating tunnel).
+ */
+export function checkRelayTransport(relayUrl: string, options: { allowInsecure?: boolean } = {}): void {
+  relayOrigin(relayUrl);
+  const url = new URL(relayUrl);
+  if (url.protocol === "ws:" && !isLoopbackHost(url.hostname) && options.allowInsecure !== true) {
+    throw new DaemonError(
+      "daemon.invalid_request",
+      `Relay URL ${url.protocol}//${url.host} is plain ws:// to a host that is not loopback: the relay token would ` +
+        "travel in cleartext. Use wss://, or opt in with allowInsecureWs (CLI: --relay-allow-insecure-ws).",
+    );
+  }
+}
+
 /**
  * wire 6.1 registration proof:
  *   key   = HKDF-SHA256(ikm = X25519(daemon_static, relay_ephemeral), salt = "viewport.relay/v1 register",

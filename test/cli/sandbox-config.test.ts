@@ -49,6 +49,17 @@ describe("daemon sandbox config (CLI)", () => {
     expect(daemonConfig(ctxFor([])).sandbox.denyListen).toEqual([]);
   });
 
+  test("--relay: plain ws:// off loopback needs --relay-allow-insecure-ws", () => {
+    expect(() => daemonConfig(ctxFor(["--relay", "ws://relay.example"]))).toThrow(/cleartext/);
+    expect(daemonConfig(ctxFor(["--relay", "ws://relay.example", "--relay-allow-insecure-ws"])).relay).toMatchObject({
+      url: "ws://relay.example",
+      allowInsecureWs: true,
+    });
+    expect(daemonConfig(ctxFor(["--relay", "ws://127.0.0.1:7072"])).relay).not.toHaveProperty("allowInsecureWs");
+    expect(daemonConfig(ctxFor(["--relay", "wss://relay.example"])).relay?.url).toBe("wss://relay.example");
+    expect(() => daemonConfig(ctxFor(["--relay-allow-insecure-ws"]))).toThrow(/needs --relay/);
+  });
+
   test("--sandbox-network none reaches the config; the default leaves it to the sandbox (host)", () => {
     expect(daemonConfig(ctxFor(["--sandbox-network", "none"])).sandbox.network).toBe("none");
     expect(daemonConfig(ctxFor([])).sandbox.network).toBeUndefined();

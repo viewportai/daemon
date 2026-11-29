@@ -14,7 +14,10 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
   handshake message changes nothing; only a live viewer's first decrypted message commits the pairing.
   Confirmation compares full 26-character fingerprints. See [Pairing](./pairing.mdx).
 - **End to end through a relay.** The relay sees hub ids, connection counts, sizes and timing. It never sees
-  requests, events or approvals, and cannot pair itself or impersonate the daemon.
+  requests, events or approvals, and cannot pair itself or impersonate the daemon. The daemon's relay token is a
+  bearer token in the WebSocket upgrade, so a plain `ws://` relay that is not on loopback is refused
+  (`daemon.invalid_request`): the token would cross the network in cleartext. Use `wss://`, or opt in for a trusted
+  network with `--relay-allow-insecure-ws` (`connectRelay({ allowInsecureWs: true })`).
 - **Forward secrecy.** Ephemeral keys per channel; channel keys live only in memory.
 - **Local socket.** A Unix domain socket inside the daemon home (0700), socket file 0600, bearer token from
   `<home>/token` (0600). Any request with an `Origin` header is refused, so a web page cannot reach it.

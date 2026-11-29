@@ -8,7 +8,13 @@ import {
 } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import { createIdentity } from "../../src/channel/identity.js";
-import { RELAY_REGISTER_SALT, relayOrigin, relayRegisterProof } from "../../src/relay/proof.js";
+import {
+  checkRelayTransport,
+  isLoopbackHost,
+  RELAY_REGISTER_SALT,
+  relayOrigin,
+  relayRegisterProof,
+} from "../../src/relay/proof.js";
 
 const rawPublic = (key: ReturnType<typeof createPublicKey>) =>
   Buffer.from(key.export({ format: "jwk" }).x as string, "base64url");
@@ -51,6 +57,33 @@ describe("relay registration proof (wire 6.1)", () => {
     expect(() => relayOrigin("not a url")).toThrow();
     expect(() => relayOrigin("wss://relay.example./v1/daemon")).toThrow();
     expect(() => relayOrigin("wss://u:p@relay.example")).toThrow();
+  });
+
+  test("plain ws:// is refused off loopback unless the owner opts in; wss:// and loopback ws:// pass", () => {
+    for (const url of [
+      "ws://127.0.0.1:7072",
+      "ws://127.8.9.10",
+      "ws://localhost:1",
+      "ws://LOCALHOST",
+      "ws://[::1]:7",
+    ]) {
+      expect(() => checkRelayTransport(url)).not.toThrow();
+    }
+    expect(() => checkRelayTransport("wss://relay.example")).not.toThrow();
+    for (const url of [
+      "ws://relay.example",
+      "ws://10.0.0.2:7072",
+      "ws://127.0.0.1.example.com",
+      "ws://localhost.example",
+      "ws://[::2]",
+      "ws://0.0.0.0",
+    ]) {
+      expect(() => checkRelayTransport(url)).toThrow(/cleartext/);
+      expect(() => checkRelayTransport(url, { allowInsecure: true })).not.toThrow();
+    }
+    expect(() => checkRelayTransport("https://relay.example", { allowInsecure: true })).toThrow();
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("128.0.0.1")).toBe(false);
   });
 
   test("nonce must be 32 bytes", async () => {

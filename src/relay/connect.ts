@@ -18,7 +18,7 @@ import {
   RELAY_OP,
   relayBase,
 } from "./frames.js";
-import { relayOrigin, relayRegisterProof } from "./proof.js";
+import { checkRelayTransport, relayRegisterProof } from "./proof.js";
 
 export type RelayLinkState =
   | { status: "connecting"; attempt: number }
@@ -39,6 +39,11 @@ export interface ConnectRelayOptions {
   viewerToken?: string;
   /** The relay admits daemons and viewers with the same token, so `token` may go in links. Default false. */
   sharedToken?: boolean;
+  /**
+   * Allow a plain `ws://` relay that is not on loopback. Default false: such a URL is refused, because the daemon
+   * token and the relay frames would cross the network in cleartext.
+   */
+  allowInsecureWs?: boolean;
   /** Name sent in `register`. Default: the server's daemon name. */
   name?: string;
   /** Reconnect backoff with full jitter. Defaults 500 ms to 30 s. */
@@ -100,7 +105,8 @@ export async function connectRelay(
   target: Supervisor | DaemonServer,
   options: ConnectRelayOptions,
 ): Promise<RelayLink> {
-  relayOrigin(options.url); // validate before anything else
+  // Validate before anything else, cleartext to a remote host included.
+  checkRelayTransport(options.url, { allowInsecure: options.allowInsecureWs === true });
   const ownServer = !isServer(target);
   const server = isServer(target) ? target : await serve(target, { socket: false, direct: false, ...options.serve });
   const link = new Link(server, ownServer, options);

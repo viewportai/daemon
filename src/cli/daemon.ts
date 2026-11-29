@@ -12,6 +12,7 @@ import { isDaemonError } from "../errors.js";
 import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/atomic.js";
 import type { Logger } from "../logger.js";
 import { connectRelay, type RelayLink, type RelayLinkState } from "../relay/connect.js";
+import { checkRelayTransport } from "../relay/proof.js";
 import { terminateGroup } from "../runners/command/process-group.js";
 import { checkPty } from "../runners/command/pty-check.js";
 import type { StopSweep } from "../sandbox/index.js";
@@ -67,6 +68,10 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     description: "Viewer relay token put in links as t (default $VIEWPORT_DAEMON_RELAY_VIEWER_TOKEN)",
   },
   "relay-shared-token": { type: "boolean", description: "The relay admits viewers with the daemon token too" },
+  "relay-allow-insecure-ws": {
+    type: "boolean",
+    description: "Allow a plain ws:// relay that is not on loopback (the token travels in cleartext)",
+  },
   "local-approvals": { type: "boolean", description: "Let the local token answer approvals (off by default)" },
   "no-local-pairing": {
     type: "boolean",
@@ -157,7 +162,7 @@ const NAME_LISTS = new Set(["sandbox-allow-mach", "env-allow", "allow-origin"]);
 export interface DaemonConfig {
   name?: string;
   direct: { host: string; port: number } | false;
-  relay?: { url: string; tokenFile?: string; viewerTokenFile?: string; shared: boolean };
+  relay?: { url: string; tokenFile?: string; viewerTokenFile?: string; shared: boolean; allowInsecureWs?: boolean };
   localApprovals: boolean;
   localPairing: boolean;
   consoleUrl?: string;
@@ -191,8 +196,16 @@ export function daemonConfig(ctx: Context): DaemonConfig {
   const relayUrl = str(ctx, "relay");
   if (relayUrl !== undefined && !/^wss?:\/\/[^\s#]+$/.test(relayUrl))
     throw usage("--relay must be a ws:// or wss:// URL.");
-  for (const f of ["relay-token-file", "relay-viewer-token-file", "relay-shared-token"]) {
+  for (const f of ["relay-token-file", "relay-viewer-token-file", "relay-shared-token", "relay-allow-insecure-ws"]) {
     if (ctx.flags[f] !== undefined && relayUrl === undefined) throw usage(`--${f} needs --relay.`);
+  }
+  const allowInsecureWs = bool(ctx, "relay-allow-insecure-ws");
+  if (relayUrl !== undefined) {
+    try {
+      checkRelayTransport(relayUrl, { allowInsecure: allowInsecureWs });
+    } catch (error) {
+      throw usage(`--relay: ${(error as Error).message}`);
+    }
   }
   if (!relayUrl && bool(ctx, "no-direct")) throw usage("--no-direct needs --relay: the daemon would be unreachable.");
   const consoleUrl = str(ctx, "console");
@@ -241,6 +254,7 @@ export function daemonConfig(ctx: Context): DaemonConfig {
             ...(tokenFile ? { tokenFile } : {}),
             ...(viewerTokenFile ? { viewerTokenFile } : {}),
             shared: bool(ctx, "relay-shared-token"),
+            ...(allowInsecureWs ? { allowInsecureWs: true } : {}),
           },
         }
       : {}),
@@ -359,6 +373,7 @@ async function relayLoop(
         ...(tokens.token ? { token: tokens.token } : {}),
         ...(tokens.viewerToken ? { viewerToken: tokens.viewerToken } : {}),
         sharedToken: relay.shared,
+        ...(relay.allowInsecureWs ? { allowInsecureWs: true } : {}),
         logger,
         onState: (state) => report(relayStatus(relay.url, state)),
       });

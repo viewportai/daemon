@@ -60,6 +60,8 @@ viewport-daemon down                               # stop the daemon and every s
 `--direct host:port` (default `127.0.0.1:7070`, port 0 picks one) or `--no-direct`, `--relay <url>`,
 `--name`, `--console <url>`, `--local-approvals` and `--no-local-pairing`. A relay token never goes on the command
 line, where `ps` would show it: set `VIEWPORT_DAEMON_RELAY_TOKEN`, or pass `--relay-token-file` with a 0600 file.
+A plain `ws://` relay URL must be on loopback; anything else needs `wss://` (or `--relay-allow-insecure-ws`, which
+sends the token in cleartext).
 
 ```bash
 VIEWPORT_DAEMON_RELAY_TOKEN=... viewport-daemon up --relay wss://relay.example.com --no-direct
