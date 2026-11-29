@@ -8,7 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { cleanup, stopDaemon, tempHome } from "./helpers.js";
+import { cleanup, PROJECT, stopDaemon, tempHome } from "./helpers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const BIN = path.join(ROOT, "src/cli/bin.ts");
@@ -22,7 +22,7 @@ function vpd(
 ): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", TSX, BIN, ...args], {
-      cwd: ROOT,
+      cwd: PROJECT, // not the checkout: the daemon's own package is no session cwd under child isolation
       env: {
         ...process.env,
         NODE_OPTIONS: "--disable-warning=ExperimentalWarning",

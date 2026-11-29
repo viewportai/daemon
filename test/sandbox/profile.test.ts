@@ -36,7 +36,14 @@ import {
   userNamespaceHint,
 } from "../../src/sandbox/linux.js";
 import { sandboxExecArgv, sbplProfile } from "../../src/sandbox/macos.js";
-import { ancestorsOf, denyRoots, installRoots, realpathLoose, tempRoots } from "../../src/sandbox/paths.js";
+import {
+  ancestorsOf,
+  denyRoots,
+  installRoots,
+  packageRoot,
+  realpathLoose,
+  tempRoots,
+} from "../../src/sandbox/paths.js";
 import { createTestSupervisor } from "../../src/testing/index.js";
 import { recordingIO } from "../runners/io.js";
 import { checkoutProblem } from "./layout.js";
@@ -189,6 +196,7 @@ describe("sandboxFor", () => {
       homes: [home],
       env: { HOME: home, PATH: `${path.join(proj, "bin")}:/usr/bin:/bin` },
       install: [],
+      packageRoot: null,
     });
     const realProj = fs.realpathSync(proj);
     for (const cwd of [proj, path.join(proj, "src")]) {
@@ -284,6 +292,7 @@ describe("sandboxFor", () => {
       env: { HOME: home },
       daemonHome,
       install: [],
+      packageRoot: null,
     };
     const sandbox = sandboxFor(base);
     const refused = (cwd: string, why: RegExp) =>
@@ -374,7 +383,7 @@ describe("sandboxFor", () => {
         path.join(home, "proj/node_modules/.bin"),
       ].join(":"),
     };
-    const base = { platform: "darwin" as const, probe: ok, homes: [home], env, install: [] };
+    const base = { platform: "darwin" as const, probe: ok, homes: [home], env, install: [], packageRoot: null };
     const sandbox = sandboxFor(base);
     const refusedCwd = (cwd: string) =>
       expect(() => sandbox.checkCwd(cwd), cwd).toThrow(expect.objectContaining({ code: "daemon.invalid_request" }));
@@ -398,7 +407,14 @@ describe("sandboxFor", () => {
     fs.mkdirSync(home, { recursive: true });
     const warned: unknown[] = [];
     const logger = { debug() {}, info() {}, warn: (m: string, f?: unknown) => void warned.push([m, f]), error() {} };
-    const base = { platform: "darwin" as const, probe: ok, homes: [home], env: { HOME: home }, install: [] };
+    const base = {
+      platform: "darwin" as const,
+      probe: ok,
+      homes: [home],
+      env: { HOME: home },
+      install: [],
+      packageRoot: null,
+    };
     const reason = (allowWrite: string) => sandboxFor({ ...base, allowWrite: [path.join(home, allowWrite)] }).reason;
     // Roots and parents of toolchain roots are refused even as owner config.
     for (const bad of [".cargo", ".local", "go", ".gradle", ".gem", "Library/Python", ".terraform.d", "Library"]) {
@@ -464,6 +480,7 @@ describe("sandboxFor", () => {
         daemonHome: daemon,
         denyRead: [path.join(dir, "secret-file")],
         install: [],
+        packageRoot: null,
       });
       expect(sandbox.backend).toBe("bwrap");
       const { command, args } = sandbox.wrap({
@@ -531,6 +548,7 @@ describe("sandboxFor", () => {
       homes: [home],
       env: { HOME: home, VIEWPORT_CONSOLE_HOME: consoleHome },
       install: [],
+      packageRoot: null,
     });
     const { command, args, release } = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
     expect(command).toBe("/bin/sh");
@@ -581,6 +599,7 @@ describe("sandboxFor", () => {
           homes: [home],
           env,
           install: [],
+          packageRoot: null,
         });
         const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args;
         const at = (flag: string, p: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === p);
@@ -594,6 +613,7 @@ describe("sandboxFor", () => {
           homes: [home],
           env,
           install: [],
+          packageRoot: null,
           allowUnixSockets: [server],
         });
         const profile = mac.wrap({ command: "c", args: [], env: {}, cwd }).args[1]!;
@@ -635,6 +655,7 @@ describe("sandboxFor", () => {
         homes: [home],
         env: { HOME: home },
         install: [],
+        packageRoot: null,
       });
       const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args.join(" ");
       expect(argv).toContain(`--tmpfs ${fs.realpathSync(path.join(home, ".docker", "desktop"))}`);
@@ -670,6 +691,7 @@ describe("sandboxFor", () => {
         homes: [home],
         env: { HOME: home, DOCKER_HOST: `unix://${custom}` },
         install: [],
+        packageRoot: null,
         logger: { debug() {}, info() {}, warn: (m: string) => void warned.push(m), error() {} },
       });
       const argv = linux.wrap({ command: "c", args: [], env: {}, cwd }).args.join(" ");
@@ -685,7 +707,14 @@ describe("sandboxFor", () => {
   test("~/Applications and /Users/Shared are no cwd; an over-budget dir under temp is hidden", () => {
     const home = path.join(tmp(), "home");
     fs.mkdirSync(path.join(home, "proj"), { recursive: true });
-    const mac = sandboxFor({ platform: "darwin", probe: ok, homes: [home], env: { HOME: home }, install: [] });
+    const mac = sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: [home],
+      env: { HOME: home },
+      install: [],
+      packageRoot: null,
+    });
     expect(() => mac.checkCwd(path.join(home, "Applications", "Tool"))).toThrow(/~\/Applications/);
     expect(() => mac.checkCwd("/Users/Shared/x")).toThrow(/\/Users\/Shared/);
     const big = tmp(); // directly under the temp root: searchable, but too large
@@ -697,6 +726,7 @@ describe("sandboxFor", () => {
       homes: [home],
       env: { HOME: home },
       install: [],
+      packageRoot: null,
     });
     const argv = linux.wrap({ command: "c", args: [], env: {}, cwd: path.join(home, "proj") }).args.join(" ");
     expect(argv).toContain(`--tmpfs ${fs.realpathSync(big)}`);
@@ -706,7 +736,7 @@ describe("sandboxFor", () => {
     const home = path.join(tmp(), "home");
     fs.mkdirSync(path.join(home, "proj"), { recursive: true });
     const cwd = path.join(home, "proj");
-    const base = { homes: [home], env: { HOME: home }, install: [] };
+    const base = { homes: [home], env: { HOME: home }, install: [], packageRoot: null };
     const mac = (network?: "host" | "none") =>
       sandboxFor({ ...base, platform: "darwin", probe: ok, ...(network ? { network } : {}) }).wrap({
         command: "c",
@@ -728,6 +758,94 @@ describe("sandboxFor", () => {
       }).wrap({ command: "c", args: [], env: {}, cwd }).args;
     expect(linux()).not.toContain("--unshare-net");
     expect(linux("none")).toContain("--unshare-net");
+  });
+
+  test("the daemon's own package: never a cwd unless listed; its code paths stay read-only even then", () => {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    const pkg = path.join(dir, "src-checkout", "daemon");
+    for (const d of [path.join(home, "proj"), path.join(pkg, "dist", "cli"), path.join(pkg, "node_modules", "ws")]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.mkdirSync(path.join(pkg, "src"));
+    fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+    fs.writeFileSync(path.join(pkg, "dist", "cli", "bin.js"), "");
+    fs.symlinkSync(pkg, path.join(dir, "pkg-link"));
+    const base = { homes: [home], env: { HOME: home }, install: [], packageRoot: pkg };
+    const code = ["dist", "node_modules", "package.json"].map((c) => path.join(pkg, c));
+    const refused = (sandbox: ReturnType<typeof sandboxFor>, cwd: string, why: RegExp) =>
+      expect(() => sandbox.checkCwd(cwd), cwd).toThrow(
+        expect.objectContaining({ code: "daemon.invalid_request", message: expect.stringMatching(why) }),
+      );
+    for (const platform of ["darwin", "linux"] as const) {
+      const probe = () => ({ ok: true as const, bwrap: "/b" });
+      const plain = sandboxFor({ ...base, platform, probe, node: "/n" });
+      expect(plain.protected).toEqual(expect.arrayContaining(code));
+      expect(plain.protected).not.toContain(pkg);
+      const own = /the daemon's own package: its code \(dist, node_modules\) runs as you.*sandbox\.allowCwd/;
+      refused(plain, pkg, new RegExp(`is ${pkg}, ${own.source}`));
+      refused(plain, path.join(pkg, "src"), new RegExp(`is inside ${pkg}, ${own.source}`));
+      refused(plain, path.join(dir, "pkg-link"), own); // a symlink to the checkout is the checkout
+      refused(plain, path.join(dir, "src-checkout"), new RegExp(`contains ${pkg}, ${own.source}`));
+      refused(plain, dir, own);
+      expect(() => plain.checkCwd(path.join(home, "proj"))).not.toThrow();
+      // An allowWrite into the package is refused like any protected root.
+      expect(sandboxFor({ ...base, platform, probe, allowWrite: [path.join(pkg, "src")] }).reason).toMatch(
+        /allowWrite entry .* is refused: it is inside .*the daemon's own package/,
+      );
+      // Listed in allowCwd: the root and its parent are allowed, its code paths never.
+      const listed = sandboxFor({ ...base, platform, probe, node: "/n", allowCwd: [path.dirname(pkg)] });
+      expect(() => listed.checkCwd(pkg)).not.toThrow();
+      expect(() => listed.checkCwd(path.join(pkg, "src"))).not.toThrow();
+      expect(() => listed.checkCwd(path.dirname(pkg))).not.toThrow();
+      refused(listed, path.join(pkg, "dist"), /inside .*dist, part of the daemon's own package/);
+      refused(listed, path.join(pkg, "node_modules", "ws"), /inside .*node_modules, part of the daemon's own package/);
+    }
+    // What each spawn enforces: elsewhere the whole package is read-only; working in it, its code paths are.
+    const mac = (cwd: string, allowCwd: string[] = []) =>
+      sandboxFor({ ...base, platform: "darwin", probe: ok, allowCwd }).wrap({ command: "c", args: [], env: {}, cwd })
+        .args[1]!;
+    // The protect block: `(deny file-write*` with its filters, after every allow.
+    const writeDenied = (profile: string): string => {
+      const start = profile.indexOf("(deny file-write*\n");
+      expect(start).toBeGreaterThan(profile.indexOf("(allow file-write*"));
+      return profile.slice(start, profile.indexOf("\n(", start + 1));
+    };
+    expect(writeDenied(mac(path.join(home, "proj")))).toContain(`(subpath "${pkg}")`);
+    const inside = writeDenied(mac(pkg, [pkg]));
+    expect(inside).not.toContain(`(subpath "${pkg}")`);
+    for (const c of code) expect(inside).toContain(`(subpath "${c}")`);
+    const linux = (cwd: string, allowCwd: string[] = []) =>
+      sandboxFor({ ...base, platform: "linux", probe: () => ({ ok: true, bwrap: "/b" }), node: "/n", allowCwd })
+        .wrap({ command: "c", args: [], env: {}, cwd })
+        .args.join(" ");
+    const linuxInside = linux(pkg, [pkg]);
+    expect(linuxInside).toContain(`--bind ${pkg} ${pkg}`);
+    for (const c of code) {
+      expect(linuxInside.indexOf(`--ro-bind ${c} ${c}`)).toBeGreaterThan(linuxInside.indexOf(`--bind ${pkg} ${pkg}`));
+    }
+    expect(linuxInside).not.toContain(`--ro-bind ${pkg} ${pkg}`);
+    // Elsewhere (the package sits in temp here, a writable root): the whole root is bound read-only.
+    expect(linux(path.join(home, "proj"))).toContain(`--ro-bind ${pkg} ${pkg}`);
+  });
+
+  test("the default package root is this checkout: its dist, node_modules and package.json are protected", () => {
+    const home = path.join(tmp(), "home");
+    fs.mkdirSync(home);
+    const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: [home], env: { HOME: home }, install: [] });
+    const real = fs.realpathSync(root);
+    expect(sandbox.protected).toEqual(
+      expect.arrayContaining([
+        path.join(real, "dist"),
+        path.join(real, "node_modules"),
+        path.join(real, "package.json"),
+      ]),
+    );
+    expect(() => sandbox.checkCwd(root)).toThrow(/the daemon's own package/);
+    expect(() => sandbox.checkCwd(path.join(root, "src"))).toThrow(/the daemon's own package/);
+    expect(packageRoot(`file://${path.join(root, "src", "sandbox", "index.ts")}`)).toBe(root);
+    expect(packageRoot("file:///")).toBeUndefined();
   });
 
   test("bwrapArgv order is fixed", () => {
@@ -997,7 +1115,7 @@ describe("helpers", () => {
     expect(roots[0]).toBe(pkg);
     expect(roots[1]).toBe(path.dirname(path.dirname(fs.realpathSync(process.execPath))));
     const dev = installRoots(`file://${path.join(process.cwd(), "src", "sandbox", "index.ts")}`, "/missing/bin/node");
-    expect(dev).toEqual([]); // a dev checkout is where agents work
+    expect(dev).toEqual([]); // a source checkout is protected through packageRoot instead
   });
 });
 
@@ -1131,7 +1249,14 @@ describe("runner state", () => {
 
   test("the state comes from the daemon's env, never the session's", () => {
     let seen: unknown;
-    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: ["/H"], env: { HOME: "/H" }, install: [] });
+    const sandbox = sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: ["/H"],
+      env: { HOME: "/H" },
+      install: [],
+      packageRoot: null,
+    });
     sandbox.wrap({
       command: "c",
       args: [],
@@ -1156,7 +1281,14 @@ describe("runner state", () => {
     fs.writeFileSync(path.join(dir, "target.json"), "{}");
     fs.mkdirSync(path.join(dir, "w"));
     fs.symlinkSync(path.join(dir, "target.json"), path.join(dir, "w", "link.json"));
-    const sandbox = sandboxFor({ platform: "darwin", probe: ok, homes: ["/H"], env: { HOME: "/H" }, install: [] });
+    const sandbox = sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: ["/H"],
+      env: { HOME: "/H" },
+      install: [],
+      packageRoot: null,
+    });
     const { args } = sandbox.wrap({
       command: "c",
       args: [],

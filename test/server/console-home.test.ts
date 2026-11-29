@@ -28,7 +28,7 @@ afterEach(async () => {
 async function daemon(home: string, sandbox: SupervisorOptions["sandbox"] = undefined) {
   const supervisor: TestSupervisor = createTestSupervisor({
     home,
-    sandbox: sandbox ?? { probe: () => ({ ok: true }), install: [] },
+    sandbox: sandbox ?? { probe: () => ({ ok: true }), install: [], packageRoot: null },
   });
   const server: DaemonServer = await serve(supervisor, { home, direct: { port: 0 }, clock: supervisor.clock });
   const owner = await LocalClient.owner(server, home);
@@ -81,7 +81,10 @@ describe("pair.offer console_home", () => {
     const home = await dir();
     const file = path.join(home, CONSOLE_HOMES_FILE);
     const start = async () => {
-      const supervisor = createTestSupervisor({ home, sandbox: { probe: () => ({ ok: true }), install: [] } });
+      const supervisor = createTestSupervisor({
+        home,
+        sandbox: { probe: () => ({ ok: true }), install: [], packageRoot: null },
+      });
       try {
         const server = await serve(supervisor, { home, direct: false, clock: supervisor.clock });
         await server.close();
@@ -189,7 +192,7 @@ describe.runIf(real.available && real.mode === "home" && checkoutProblem === und
       fs.mkdirSync(cwd);
       fs.writeFileSync(path.join(consoleHome, "cli-token"), "console-cli-token-not-real\n", { mode: 0o600 });
       const home = await dir();
-      const { owner, supervisor } = await daemon(home, {});
+      const { owner, supervisor } = await daemon(home, { packageRoot: null }); // the project sits in the checkout
       const cat = async () => {
         const result = await supervisor.run("command", {
           command: "/bin/cat",

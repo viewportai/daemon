@@ -23,7 +23,11 @@ cd daemon
 corepack pnpm install
 corepack pnpm exec tsup                   # dist/, including the CLI at dist/cli/bin.js
 alias viewport-daemon="node $PWD/dist/cli/bin.js"
+cd ~/your-project                         # sessions run in the current directory, never in the clone
 ```
+
+Run sessions from a project directory, not from the clone: the daemon's own code is protected from its agents, so a
+cwd inside the clone (or one that contains it) is refused. See [Security](./security.mdx).
 
 The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` (a dev dependency here) and a token, see
 [Security](./security.mdx). Every example runs without either: `make examples`.

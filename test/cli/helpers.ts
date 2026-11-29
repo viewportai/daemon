@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { findLeftovers, killLeftovers } from "../../scripts/leftovers.js";
 import type { CliIO } from "../../src/cli/io.js";
@@ -6,6 +8,13 @@ import { main } from "../../src/cli/main.js";
 import { LEGACY_TEST_RUNNERS_ENV } from "../../src/cli/test-runner.js";
 
 export { cleanup, tempHome } from "../server/helpers.js";
+
+/**
+ * The CLI's working directory, and so the default session cwd: a project dir in the run's temp dir. Not the
+ * checkout (the daemon's own package is no session cwd under child isolation), and not the temp dir itself (it
+ * holds the test daemon homes).
+ */
+export const PROJECT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-project-")));
 
 /** An in-process CLI: captured output, scripted stdin, Ctrl-C on demand. */
 export interface FakeTerminal {
@@ -39,7 +48,7 @@ export function terminal(env: Record<string, string | undefined> = {}, entry: st
     },
     stdin,
     env: { ...process.env, [LEGACY_TEST_RUNNERS_ENV]: undefined, VIEWPORT_HOME: undefined, ...env },
-    cwd: process.cwd(),
+    cwd: PROJECT,
     onInterrupt(handler) {
       handlers.add(handler);
       return () => handlers.delete(handler);

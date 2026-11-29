@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** A path children may write: a directory tree, or every path starting with `prefix` (files written atomically). */
 export type WritablePath = string | { prefix: string };
@@ -306,18 +307,32 @@ export function persistencePaths(platform: NodeJS.Platform, homes: readonly stri
 }
 
 /**
+ * The daemon's package root: the nearest directory at or above `moduleUrl`'s directory (up to 6 levels) that holds a
+ * `package.json`, or undefined. In a source checkout this is the clone; installed, it is the package directory.
+ */
+export function packageRoot(moduleUrl: string): string | undefined {
+  let dir = path.dirname(fileURLToPath(moduleUrl));
+  for (let i = 0; i < 6 && dir !== path.dirname(dir); i++, dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * What in the daemon's package runs as the owner, unsandboxed, on the next daemon command or restart: the built CLI
+ * (`dist`, where `bin` points), its dependencies (`node_modules`: node-pty's spawn-helper, ws) and `package.json`
+ * (`bin`, `exports`). Relative to {@link packageRoot}. Never writable by a child, wherever the package lives.
+ */
+export const PACKAGE_CODE_PATHS: readonly string[] = ["dist", "node_modules", "package.json"];
+
+/**
  * Where the daemon's own code lives, when it is an installed package (a path through `node_modules`), and the
- * Node.js install that runs it. A dev checkout is not protected: agents work on it.
+ * Node.js install that runs it. A source checkout is protected separately ({@link packageRoot}, PACKAGE_CODE_PATHS).
  */
 export function installRoots(moduleUrl: string, execPath: string = process.execPath): string[] {
   const roots: string[] = [];
-  let dir = path.dirname(new URL(moduleUrl).pathname);
-  for (let i = 0; i < 6 && dir !== path.dirname(dir); i++, dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, "package.json"))) {
-      if (dir.split(path.sep).includes("node_modules")) roots.push(dir);
-      break;
-    }
-  }
+  const dir = packageRoot(moduleUrl);
+  if (dir?.split(path.sep).includes("node_modules")) roots.push(dir);
   try {
     const prefix = path.dirname(path.dirname(fs.realpathSync(execPath)));
     if (prefix !== "/" && prefix !== "/usr") roots.push(prefix);

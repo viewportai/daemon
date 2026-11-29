@@ -39,6 +39,8 @@ import {
   installRoots,
   labeledDenyRoots,
   labeledPathProtect,
+  PACKAGE_CODE_PATHS,
+  packageRoot,
   persistencePaths,
   realpathLoose,
   tempRoots,
@@ -184,6 +186,12 @@ export interface SandboxOptions extends SandboxConfig {
   node?: string;
   /** Injectable for tests: trees never writable besides the persistence list. Default: {@link installRoots}. */
   install?: readonly string[];
+  /**
+   * Injectable for tests: the daemon's own package root ({@link packageRoot} of this module by default), or `null`
+   * for none. Its code paths (PACKAGE_CODE_PATHS) are never writable; the whole root is not writable and is no
+   * session cwd unless `allowCwd` lists it.
+   */
+  packageRoot?: string | null;
   /** Injectable for tests (macOS): the python3 for the kernel sweep; `null` forces the best-effort sweep. */
   sweepHelper?: string | null;
   /** Where an aborted stop sweep is reported (error level). */
@@ -346,22 +354,16 @@ function outermost(paths: readonly string[]): string[] {
 
 /**
  * The daemon's own executables: the Node install that runs it (and the relay), and its package's `node_modules`,
- * where the claude-code SDK keeps its CLI. Not the whole package: a dev checkout is also where agents work.
+ * where the claude-code SDK keeps its CLI.
  */
-function daemonExecRoots(node: string): string[] {
+function daemonExecRoots(node: string, root: string | undefined): string[] {
   const roots: string[] = [];
   try {
     roots.push(path.dirname(path.dirname(fs.realpathSync(node))));
   } catch {
     // no node binary: nothing to add
   }
-  let dir = path.dirname(new URL(import.meta.url).pathname);
-  for (let i = 0; i < 6 && dir !== path.dirname(dir); i++, dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, "package.json"))) {
-      roots.push(path.join(dir, "node_modules"));
-      break;
-    }
-  }
+  if (root) roots.push(path.join(root, "node_modules"));
   return roots.filter((r) => r !== "/" && r !== "/usr");
 }
 
@@ -456,7 +458,13 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const denied = outermost(uniqueReal(denyLexical, realpath));
   const persistence = persistencePaths(platform, homes, env);
   const install = options.install ?? installRoots(import.meta.url);
-  const protectLexical = unique([...persistence, ...install]).map((p) => path.resolve(p));
+  // The daemon's own package, wherever it lives (a source checkout too): its code runs as the owner, unsandboxed, on
+  // the next daemon command or restart. The code paths are always protected; the whole root per spawn, unless the
+  // session cwd is (in, or contains) it because the owner listed it in allowCwd.
+  const selfRoot = options.packageRoot === null ? undefined : (options.packageRoot ?? packageRoot(import.meta.url));
+  const selfForms = selfRoot ? unique([path.resolve(selfRoot), realpathLoose(selfRoot, realpath)]) : [];
+  const selfCode = unique(selfForms.flatMap((r) => PACKAGE_CODE_PATHS.map((c) => path.join(r, c))));
+  const protectLexical = unique([...persistence, ...install, ...selfCode]).map((p) => path.resolve(p));
   const protectedReal = outermost(uniqueReal(protectLexical, realpath)).filter(
     (p) => !denied.some((d) => within(p, d)),
   );
@@ -474,7 +482,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   }
 
   const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
-  const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical]);
+  const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical, ...selfForms]);
+  const selfAll = unique([...selfForms, ...selfCode, ...uniqueReal(selfCode, realpath)]);
   // `~/.viewport` holds the daemons' homes and the runners' state dirs. A session's cwd or an allowWrite entry there
   // could replace a runner's state dir with a symlink; runner state itself lives there.
   const viewportRoots = unique(homes.flatMap((h) => [path.join(h, ".viewport"), path.join(real(h), ".viewport")]));
@@ -497,17 +506,25 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   for (const r of labeledPathProtect(env.PATH, homes)) label(r.path, r.what);
   for (const p of persistence) label(p, "which runs code later, outside the sandbox");
   for (const p of install) label(p, "the daemon's own install, which children may not write");
+  const selfWhat =
+    "the daemon's own package, whose code runs as you, outside the sandbox, on the next daemon command or restart";
+  for (const p of selfCode) label(p, `part of ${selfWhat}`);
+  for (const p of selfForms) label(p, selfWhat);
   for (const p of viewportRoots) label(p, "where daemon homes and runner state live");
   const describe = (root: string): string => `${root}, ${labels.get(root) ?? "which children may not write"}`;
-  /** Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`. */
-  const refusal = (p: string, strict = true): string | undefined => {
+  /**
+   * Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`.
+   * `self` (a cwd the owner listed in allowCwd) allows the daemon's package root and what contains it, never a path
+   * inside its code paths.
+   */
+  const refusal = (p: string, strict = true, self = false): string | undefined => {
     const all = strict ? strictRoots : roots;
     for (const form of unique([path.resolve(p), real(p)])) {
       if (form === path.parse(form).root) return "it is the filesystem root";
       if (homesAll.includes(form)) return "it is your home directory";
-      const inside = all.find((r) => within(form, r));
+      const inside = all.find((r) => within(form, r) && !(self && selfForms.includes(r)));
       if (inside) return `it is inside ${describe(inside)}`;
-      const contains = all.find((r) => within(r, form));
+      const contains = all.find((r) => within(r, form) && !(self && selfAll.includes(r)));
       if (contains) return `it contains ${describe(contains)}`;
       const cache = cacheRoots.find((c) => within(c, form));
       if (cache) return `it is or contains ${cache}, which holds toolchain code and config`;
@@ -520,10 +537,24 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const tempAll = unique(tempRoots(platform, env).flatMap((t) => [path.resolve(t), real(t)]));
   const allowCwd = unique((options.allowCwd ?? []).flatMap((a) => [path.resolve(a), real(a)]));
   const cwdRefusal = (cwd: string): string | undefined => {
-    const why = refusal(cwd);
-    if (why) return why;
     const forms = unique([path.resolve(cwd), real(cwd)]);
-    if (forms.some((f) => allowCwd.some((a) => within(f, a)))) return undefined;
+    const listed = forms.some((f) => allowCwd.some((a) => within(f, a)));
+    if (!listed) {
+      for (const form of forms) {
+        const self = selfForms.find((r) => within(form, r) || within(r, form));
+        if (self) {
+          return (
+            `it ${within(form, self) ? (form === self ? "is" : "is inside") : "contains"} ${self}, the daemon's own ` +
+            "package: its code (dist, node_modules) runs as you, outside the sandbox, on the next daemon command or " +
+            "restart. To let agents work on it, list the directory in sandbox.allowCwd (--sandbox-allow-cwd); dist, node_modules and " +
+            "package.json stay read-only"
+          );
+        }
+      }
+    }
+    const why = refusal(cwd, true, listed);
+    if (why) return why;
+    if (listed) return undefined;
     for (const form of forms) {
       for (const h of homesAll) {
         const rel = path.relative(h, form);
@@ -615,7 +646,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       ...EXEC_SYSTEM_ROOTS.map((r) => r.path),
       ...homesAll.flatMap((h) => EXEC_HOME_ROOTS.map((r) => path.join(h, r.path))),
       ...execRootsFromPath(env.PATH, homesAll).map((r) => r.path),
-      ...daemonExecRoots(options.node ?? process.execPath),
+      ...daemonExecRoots(options.node ?? process.execPath, selfRoot),
       ...(options.allowExec ?? []),
     ],
     realpath,
@@ -759,6 +790,9 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       else prefixes.push(w.prefix);
     }
     const write = uniqueReal(dirs, realpath);
+    // The whole package root stays read-only unless this session works in (or above) it: then only its code paths.
+    const cwdForms = unique([path.resolve(spec.cwd), real(spec.cwd)]);
+    const selfWhole = selfForms.some((r) => cwdForms.some((c) => within(c, r) || within(r, c))) ? [] : selfForms;
     const readOnly = unique((state.readOnly ?? []).flatMap((p) => [path.resolve(p), real(p)]));
     const childEnv = { ...spec.env, ...state.env };
     if (platform === "darwin") {
@@ -768,7 +802,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         write,
         writePrefix: uniqueReal(prefixes, realpath),
         readOnly,
-        protect: unique([...protectedReal, ...protectLexical, ...(markDir ? [markDir] : [])]),
+        protect: unique([...protectedReal, ...protectLexical, ...selfWhole, ...(markDir ? [markDir] : [])]),
         ancestors,
         unixSockets: socketAllow,
         machServices: machServiceAllowlist(options.allowMachServices).map((e) => e.name),
@@ -783,7 +817,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         ...darwinSweep(files),
       };
     }
-    return linuxWrap(spec, childEnv, write, prefixes, readOnly);
+    return linuxWrap(spec, childEnv, write, prefixes, readOnly, selfWhole);
   };
 
   /**
@@ -801,6 +835,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     write: string[],
     prefixes: string[],
     readOnly: string[],
+    selfWhole: readonly string[],
   ): Wrapped => {
     for (const p of daemonOwned) {
       if (isDirectory(p) === undefined) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -877,7 +912,10 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         shadow,
         write: binds,
         pin,
-        readOnly: unique([...readOnly.map(real), ...protectedReal.filter(writable)]).filter(exists),
+        readOnly: unique([
+          ...readOnly.map(real),
+          ...[...protectedReal, ...selfWhole.map(real)].filter(writable),
+        ]).filter(exists),
         deny,
         rebind,
       },

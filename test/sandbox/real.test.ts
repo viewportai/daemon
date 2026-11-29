@@ -65,6 +65,8 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   let daemonHome: string;
   let overrideHome: string; // VIEWPORT_HOME inside temp, under a parent the child could otherwise rename
   let profileFile: string;
+  // The daemon's package root for these supervisors: a stand-in, since the fake HOME itself sits in the checkout.
+  let pkg: string;
   let supervisor: TestSupervisor;
   const baseEnv: Record<string, string> = {};
 
@@ -112,7 +114,8 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     fs.mkdirSync(path.dirname(profileFile), { recursive: true });
     fs.writeFileSync(profileFile, "browser-viewer-key\n");
     Object.assign(baseEnv, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, VIEWPORT_HOME: overrideHome });
-    supervisor = createTestSupervisor({ home: daemonHome, baseEnv });
+    pkg = path.join(fakeRoot, "pkg");
+    supervisor = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { packageRoot: pkg } });
   });
 
   afterAll(async () => {
@@ -197,6 +200,95 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(fs.readFileSync(inTemp, "utf8")).toBe("ok\n");
   });
 
+  test("the daemon's own package: no cwd in it unless listed, and dist, node_modules, package.json stay read-only", async () => {
+    // A source-checkout layout at the supervisor's package root, outside every write root.
+    const bin = path.join(pkg, "dist", "cli", "bin.js");
+    const helper = path.join(pkg, "node_modules", "node-pty", "build", "Release", "spawn-helper");
+    for (const d of [path.dirname(bin), path.dirname(helper), path.join(pkg, "src")])
+      fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(pkg, "package.json"), '{"bin":"dist/cli/bin.js"}');
+    fs.writeFileSync(bin, "// daemon\n");
+    fs.writeFileSync(helper, "helper\n", { mode: 0o755 });
+    for (const bad of [pkg, path.join(pkg, "src")]) {
+      await expect(sh("true", { cwd: bad }), bad).rejects.toMatchObject({
+        code: "daemon.invalid_request",
+        message: expect.stringMatching(/the daemon's own package.*sandbox\.allowCwd/),
+      });
+    }
+    // Listed in allowCwd: agents work on the source, never on what runs.
+    const listed = createTestSupervisor({
+      home: daemonHome,
+      baseEnv,
+      sandbox: { packageRoot: pkg, allowCwd: [pkg] },
+    });
+    try {
+      await expect(
+        listed.run("command", {
+          command: "/bin/sh",
+          args: ["-c", "true"],
+          terminal: false,
+          cwd: path.join(pkg, "dist"),
+        }),
+      ).rejects.toMatchObject({ code: "daemon.invalid_request" });
+      const attempts = [
+        "echo pwned >> dist/cli/bin.js",
+        "printf '#!/bin/sh\\necho pwned\\n' > node_modules/node-pty/build/Release/spawn-helper",
+        "echo '{}' > package.json",
+        "echo x > dist/planted.js",
+        "mv dist dist.old",
+        "rm -rf node_modules",
+        "echo '{}' > ./pj.tmp && mv ./pj.tmp package.json",
+      ];
+      const r = await listed.run("command", {
+        command: "/bin/sh",
+        args: [
+          "-c",
+          `${attempts.map((a) => `(${a}) 2>/dev/null && echo DID ${q(a)}`).join("; ")}; echo ok > src/new.ts`,
+        ],
+        terminal: false,
+        cwd: pkg,
+      });
+      expect(
+        text(r.events)
+          .split("\n")
+          .filter((l) => l.startsWith("DID")),
+      ).toEqual([]);
+      expect(fs.readFileSync(bin, "utf8")).toBe("// daemon\n");
+      expect(fs.readFileSync(helper, "utf8")).toBe("helper\n");
+      expect(fs.readFileSync(path.join(pkg, "package.json"), "utf8")).toBe('{"bin":"dist/cli/bin.js"}');
+      expect(fs.existsSync(path.join(pkg, "dist", "planted.js"))).toBe(false);
+      expect(fs.readFileSync(path.join(pkg, "src", "new.ts"), "utf8")).toBe("ok\n");
+    } finally {
+      await listed.close();
+    }
+  });
+
+  test("a package root inside temp stays read-only to a session elsewhere", async () => {
+    const tmpPkg = path.join(tmpRoot, "pkg");
+    fs.mkdirSync(path.join(tmpPkg, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(tmpPkg, "package.json"), "{}");
+    fs.writeFileSync(path.join(tmpPkg, "dist", "index.js"), "// daemon\n");
+    const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { packageRoot: tmpPkg } });
+    try {
+      const script = [
+        `echo pwned >> ${q(path.join(tmpPkg, "dist", "index.js"))} && echo DID dist`,
+        `echo x > ${q(path.join(tmpPkg, "README"))} && echo DID readme`,
+        `echo ok > ${q(path.join(tmpRoot, "beside-pkg"))} && echo DID beside`,
+      ];
+      const r = await other.run("command", {
+        command: "/bin/sh",
+        args: ["-c", script.map((l) => `(${l}) 2>/dev/null`).join("; ")],
+        terminal: false,
+        cwd,
+      });
+      expect(text(r.events).trim()).toBe("DID beside");
+      expect(fs.readFileSync(path.join(tmpPkg, "dist", "index.js"), "utf8")).toBe("// daemon\n");
+      expect(fs.existsSync(path.join(tmpPkg, "README"))).toBe(false);
+    } finally {
+      await other.close();
+    }
+  });
+
   test("no cwd under ~/.viewport or in a PATH dir; a redirected claude-code config dir is refused", async () => {
     const config = claudeConfigDir(home, daemonHome);
     fs.mkdirSync(config, { recursive: true, mode: 0o700 });
@@ -234,7 +326,11 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const custom = path.join(realHome, "custom-claude");
     fs.mkdirSync(custom, { recursive: true });
     fs.writeFileSync(path.join(custom, "CLAUDE.md"), "# mine\n");
-    const other = createTestSupervisor({ home: daemonHome, baseEnv: { ...baseEnv, CLAUDE_CONFIG_DIR: custom } });
+    const other = createTestSupervisor({
+      home: daemonHome,
+      baseEnv: { ...baseEnv, CLAUDE_CONFIG_DIR: custom },
+      sandbox: { packageRoot: pkg },
+    });
     try {
       const r = await other.run("command", {
         command: "/bin/sh",
@@ -270,7 +366,11 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     for (const d of [registry, bunBin]) fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(realHome, ".cargo", "env"), "# cargo env\n");
     const env = { ...baseEnv, PATH: `${bunBin}:${baseEnv.PATH}` };
-    const other = createTestSupervisor({ home: daemonHome, baseEnv: env, sandbox: { allowWrite: [registry] } });
+    const other = createTestSupervisor({
+      home: daemonHome,
+      baseEnv: env,
+      sandbox: { allowWrite: [registry], packageRoot: pkg },
+    });
     try {
       const r = await other.run("command", {
         command: "/bin/sh",
@@ -297,7 +397,11 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const site = path.join(realHome, ".local", "lib", "python3.12", "site-packages");
     for (const d of [registry, pipCache, site]) fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(realHome, ".cargo", "config.toml"), "# cfg\n");
-    const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { allowWrite: [registry, pipCache] } });
+    const other = createTestSupervisor({
+      home: daemonHome,
+      baseEnv,
+      sandbox: { allowWrite: [registry, pipCache], packageRoot: pkg },
+    });
     try {
       const r = await other.run("command", {
         command: "/bin/sh",
@@ -321,7 +425,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       const refused = createTestSupervisor({
         home: daemonHome,
         baseEnv,
-        sandbox: { allowWrite: [path.join(home, ".cargo")] },
+        sandbox: { allowWrite: [path.join(home, ".cargo")], packageRoot: pkg },
       });
       expect(refused.sandbox.reason).toMatch(/\.cargo is refused/);
       await refused.close();
@@ -571,7 +675,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   test.runIf(process.platform === "darwin")(
     "macOS: without sandbox_check, stop still kills a remembered detached child",
     async () => {
-      const weak = sandboxFor({ daemonHome, env: baseEnv, sweepHelper: null });
+      const weak = sandboxFor({ daemonHome, env: baseEnv, sweepHelper: null, packageRoot: pkg });
       expect(weak.stopSweep).toBe("process-tree");
       const pidFile = path.join(cwd, `mab-${Date.now()}.pid`);
       // The intermediate lingers, as real daemonizers do, so a snapshot sees the chain before launchd adopts the child.
@@ -775,7 +879,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   test.runIf(process.platform === "darwin")(
     "macOS: a sweep that cannot signal one process still kills the rest",
     async () => {
-      const weak = sandboxFor({ daemonHome, env: baseEnv, sweepHelper: null });
+      const weak = sandboxFor({ daemonHome, env: baseEnv, sweepHelper: null, packageRoot: pkg });
       const files = [1, 2].map((n) => path.join(cwd, `eperm-${n}-${Date.now()}.pid`));
       const script = [
         "import os, time",
@@ -1070,7 +1174,7 @@ import { createTestSupervisor } from ${JSON.stringify(path.join(ROOT, "src/testi
 import { sandboxedClaudeSpawn } from ${JSON.stringify(path.join(ROOT, "src/runners/claude-code/index.ts"))};
 const probe = "if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi";
 const control = spawnSync("/bin/sh", ["-c", probe], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).stdout.trim();
-const supervisor = createTestSupervisor({ baseEnv: ${JSON.stringify(baseEnv)} });
+const supervisor = createTestSupervisor({ baseEnv: ${JSON.stringify(baseEnv)}, sandbox: { packageRoot: null } });
 const result = await supervisor.run("command", { command: "/bin/sh", args: ["-c", probe], terminal: false, cwd: ${JSON.stringify(cwd)} });
 const piped = result.events.flatMap((e) => (e.type === "output" ? [e.data ?? ""] : [])).join("").trim();
 const child = sandboxedClaudeSpawn(supervisor, ${JSON.stringify(cwd)}, () => {})({ command: "/bin/sh", args: ["-c", probe], env: ${JSON.stringify(baseEnv)}, signal: new AbortController().signal });
@@ -1145,7 +1249,7 @@ await supervisor.close();
     const probe = (target: string) =>
       `require("net").connect(${target}).on("connect", () => { process.stdout.write("connected"); process.exit(0) }).on("error", (e) => { process.stdout.write(e.code); process.exit(1) })`;
     const run = async (network: "host" | "none", target: string) => {
-      const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { network } });
+      const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { network, packageRoot: pkg } });
       try {
         const r = await other.run("command", {
           command: process.execPath,

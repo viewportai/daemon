@@ -41,7 +41,7 @@ function supervisorFor(home: string, baseEnv: Record<string, string> = {}) {
       home: daemonHome,
       baseEnv: { HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin", ...baseEnv },
       runners: [claudeCodeRunner({ loadQuery: fakeQuery, checkAuth: true })],
-      sandbox: { probe: () => ({ ok: true }), install: [] },
+      sandbox: { probe: () => ({ ok: true }), install: [], packageRoot: null },
     }),
   };
 }
@@ -85,7 +85,7 @@ describe("stored Claude token", () => {
 describe("claude-code auth under child isolation", () => {
   test("a scripted SDK (injected loadQuery) skips the auth check unless asked", async () => {
     const runner = claudeCodeRunner({ loadQuery: fakeQuery });
-    const context = { sandbox: sandboxFor({ probe: () => ({ ok: true }), install: [] }), env: {} };
+    const context = { sandbox: sandboxFor({ probe: () => ({ ok: true }), install: [], packageRoot: null }), env: {} };
     expect(runner.preflight!(context)).toEqual({});
     expect((await runner.probe(context)).available).toBe(true);
   });
@@ -120,7 +120,7 @@ describe("claude-code auth under child isolation", () => {
     );
 
     const runner = claudeCodeRunner({ loadQuery: fakeQuery, checkAuth: true });
-    const context = { sandbox: sandboxFor({ probe: () => ({ ok: true }), install: [] }), env: {} };
+    const context = { sandbox: sandboxFor({ probe: () => ({ ok: true }), install: [], packageRoot: null }), env: {} };
     expect(runner.preflight!({ ...context, sessionEnv: { CLAUDE_CODE_OAUTH_TOKEN: "x" } })).toEqual({});
     expect(runner.preflight!(context)).toEqual({ problem: CLAUDE_AUTH_FIX });
     expect(runner.preflight!({ ...context, sandbox: sandboxFor({ childIsolation: "none" }) })).toEqual({});
@@ -142,6 +142,7 @@ describe.runIf(real.available)(`the stored token reaches claude-code only (${rea
       home: daemonHome,
       baseEnv: { HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin", LEAKED: `Bearer ${TOKEN}` },
       runners: [claudeCodeRunner({ loadQuery: fakeQuery, checkAuth: true })],
+      sandbox: { packageRoot: null }, // the fake home sits in the checkout
     });
     try {
       const result = await supervisor.run("command", {

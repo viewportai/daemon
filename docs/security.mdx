@@ -109,8 +109,8 @@ shell startup files (`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile
 `~/.config/systemd`, `~/.local/share/systemd`, `~/.config/autostart` and `environment.d` on Linux, `~/.claude`,
 `~/.claude.json` and a custom `$CLAUDE_CONFIG_DIR`, `~/.local/bin` and `~/bin`, every directory on the daemon's PATH
 (except a project's own `node_modules/.bin`) with its prefix, toolchain shims, versions and env files
-(`TOOLCHAIN_PATHS`), and an installed daemon package with the Node.js install that runs it (`PERSISTENCE_PATHS` and
-`TOOLCHAIN_PATHS` in `src/sandbox/paths.ts`). That list cannot be complete: editors, language toolchains and
+(`TOOLCHAIN_PATHS`), the daemon's own package wherever it lives (a source checkout too) with the Node.js install
+that runs it (`PERSISTENCE_PATHS`, `TOOLCHAIN_PATHS` and `PACKAGE_CODE_PATHS` in `src/sandbox/paths.ts`). That list cannot be complete: editors, language toolchains and
 package managers load code from many more places in your home. So the real rule is the write allowlist above, plus
 where a cwd may be. On Linux, bwrap also sets `no_new_privs`, so setuid helpers such as `crontab` cannot run.
 
@@ -122,6 +122,14 @@ from the daemon's environment), inside a system location (`/usr`, `/opt`, `/Libr
 others, temp excepted), inside a denied or protected root, or a parent of one. To run agents somewhere refused on purpose, list
 it in `sandbox.allowCwd` (`--sandbox-allow-cwd`). Deny and protected roots stay refused even then. Runner state
 paths pass the same protected-root checks, so a state dir that resolves to your home is refused.
+
+The daemon's own package is the directory holding its `package.json`: the clone when you run from source, the
+package directory when installed. Its `dist`, `node_modules` and `package.json` run as you, outside the sandbox, the
+next time you run a daemon command or restart it, so no child ever writes them. A session cwd that is the package,
+is inside it or contains it (such as `~/src` holding the clone) is refused with a message that says so; run agents
+in another directory. To let agents work on the daemon's own source, list the clone (or its parent) in
+`sandbox.allowCwd`: the cwd is then allowed, and `dist`, `node_modules` and `package.json` stay read-only, so build
+outside the session. For a session elsewhere the whole package is read-only.
 
 **`allowWrite` is a tradeoff the owner makes, not a safe setting.** It is daemon config only: no request, viewer or
 session can set it. Each entry logs a warning at startup: code written here may run outside the sandbox later.
