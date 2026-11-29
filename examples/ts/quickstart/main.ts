@@ -7,6 +7,9 @@
  */
 import assert from "node:assert/strict";
 // #region imports
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { createSupervisor } from "@viewportai/daemon";
 import { callTool, exit, fakeRunner, say } from "@viewportai/daemon/testing";
 
@@ -38,7 +41,9 @@ const supervisor = createSupervisor({
 // #endregion
 
 // #region session
-const session = await supervisor.start("agent", { prompt: "Make the failing test pass" });
+// A session runs in a project directory, here a fresh one. Never the daemon's own checkout: agents may not write it.
+const project = await fs.mkdtemp(path.join(os.tmpdir(), "quickstart-"));
+const session = await supervisor.start("agent", { cwd: project, prompt: "Make the failing test pass" });
 for await (const message of session.messages()) {
   console.log(`${message.role}: ${message.content}`);
 }
@@ -66,6 +71,7 @@ assert.deepEqual(tools, ["completed", "failed"]);
 const run = await supervisor.run("command", {
   command: process.execPath,
   args: ["-e", "console.log('42 tests passed')"],
+  cwd: project,
   terminal: false,
 });
 const printed = run.events.flatMap((e) => (e.type === "output" && e.data !== undefined ? [e.data] : [])).join("");
@@ -76,3 +82,4 @@ assert.equal(run.exitCode, 0);
 assert.equal(printed.trim(), "42 tests passed");
 
 await supervisor.close();
+await fs.rm(project, { recursive: true, force: true });

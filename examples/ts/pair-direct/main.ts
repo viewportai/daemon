@@ -21,6 +21,8 @@ const groups = (id: string): string => {
 };
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-"));
+// Where the session runs: a project directory, not the daemon home (children may not read or write that).
+const project = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-project-"));
 
 // #region daemon
 const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [say("Hello from the agent."), exit(0)])] });
@@ -70,7 +72,7 @@ assert.equal((await store.get(daemonId))?.direct_url, server.directUrl);
 // #region viewer-connect
 // Later, from the stored record: session mode, no link and no secret.
 const client = await connect(daemonId, { identity, store });
-const started = await client.startSession({ runner: "agent", cwd: home, prompt: "say hello" });
+const started = await client.startSession({ runner: "agent", cwd: project, prompt: "say hello" });
 for await (const event of started.events()) {
   if (event.type === "message") console.log(`viewer | ${event.role}: ${event.content}`);
 }
@@ -89,3 +91,4 @@ client.close();
 await server.close();
 await supervisor.close();
 await fs.rm(home, { recursive: true, force: true });
+await fs.rm(project, { recursive: true, force: true });

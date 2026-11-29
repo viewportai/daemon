@@ -11,6 +11,9 @@ which runs keyless with a scripted agent standing in for Claude Code:
 
 <!-- include examples/ts/quickstart/main.ts#imports,runner-types,supervisor,session -->
 ```ts
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { createSupervisor } from "@viewportai/daemon";
 import { callTool, exit, fakeRunner, say } from "@viewportai/daemon/testing";
 
@@ -35,7 +38,9 @@ const supervisor = createSupervisor({
   approvals: ({ action }) => (/rm -rf/.test(String(action.args.command)) ? "deny" : "allow"),
 });
 
-const session = await supervisor.start("agent", { prompt: "Make the failing test pass" });
+// A session runs in a project directory, here a fresh one. Never the daemon's own checkout: agents may not write it.
+const project = await fs.mkdtemp(path.join(os.tmpdir(), "quickstart-"));
+const session = await supervisor.start("agent", { cwd: project, prompt: "Make the failing test pass" });
 for await (const message of session.messages()) {
   console.log(`${message.role}: ${message.content}`);
 }
