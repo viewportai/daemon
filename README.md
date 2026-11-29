@@ -356,7 +356,7 @@ shaped by what I learned leading an agent platform in production.
 
 ## Status
 
-v0.1 rebuild, released as `@viewportai/daemon` 0.32.0.
+v0.1 rebuild, released 2026-11-29 on npm as `@viewportai/daemon` 0.32.0; see CHANGELOG for known limits.
 
 | Area | Status |
 | --- | --- |

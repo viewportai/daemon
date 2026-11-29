@@ -5,7 +5,7 @@ All notable changes to `@viewportai/daemon`. Format: [Keep a Changelog](https://
 The 0.32.0 entry is the v0.1 rebuild. The entries after it are the previous codebase's releases (up to 0.31.0,
 published from the old monorepo), kept unchanged.
 
-## [0.32.0] - Unreleased
+## [0.32.0] - 2026-11-29
 
 A rewrite around one primitive: supervise agent processes on your own machines, and stream and control them
 locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new APIs, new on-disk layout.
@@ -124,8 +124,6 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - Linux: when a dependency's npm scope dir is missing, the read-only placeholder can cover the whole scope,
   blocking installs of other packages in that scope.
 - A fallback trash dir (`vpd-trash-<uid>-XXXXXX`) is not swept at startup.
-- The library quickstart has no install step, since the packages are not on npm yet. Use `npm pack` in the clone and
-  `npm install <tarball>`, or `npm install <path-to-clone>`.
 - The pair-relay example silently uses its in-process stand-in when `VIEWPORT_RELAY_URL` is set without
   `VIEWPORT_RELAY_TOKEN`. Set both to test a real relay.
 - The other limits in [SECURITY.md](SECURITY.md#known-limits-in-010) and

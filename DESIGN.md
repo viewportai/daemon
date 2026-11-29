@@ -1,6 +1,6 @@
 # Viewport Daemon: design
 
-Status: v0.1 rebuild, unreleased; ships as `0.32.0` (breaking, from the earlier codebase's `0.31.0`).
+Status: v0.1 rebuild, released 2026-11-29 as `0.32.0` (breaking, from the earlier codebase's `0.31.0`).
 Wire contract: `docs/reference/wire-protocol.mdx` (normative). Relay: `viewportai/relay`, same contract.
 
 ## 0. What it is, in one sentence
@@ -377,7 +377,7 @@ spec/
 
 ## 6. Composition with the rest of Viewport
 
-- **Core.** The daemon does not depend on `@viewportai/core` today. Reason: core is not published, and a link
+- **Core.** The daemon does not depend on `@viewportai/core` today. Reason: core was not published when this was decided, and a link
   dependency would make the standalone repo fail `npm ci` again, which is exactly the monorepo-only problem the
   extraction just removed. Instead the wire shapes for `message`, `tool_call`, `model_call` use trajectory v1 field
   names, `toTrajectory(events)` emits a `trajectory/v1` JSON document, and `DaemonError` has the `code`,
@@ -490,5 +490,5 @@ PAKE short codes, multi-relay routing, observe mode, git worktree isolation, wor
   real bwrap tests on Linux and fails when they skip; `semantic-pr.yml` checks PR titles
 - [ ] release-please; actions pinned by SHA
 - [x] Docs (`docs/*.mdx`, README with checked code), seven keyless examples, CONTRIBUTING, CODE_OF_CONDUCT,
-  issue and PR templates, full LICENSE, CHANGELOG `0.32.0 - Unreleased`
+  issue and PR templates, full LICENSE, CHANGELOG `0.32.0 - 2026-11-29`
 - [ ] Adversarial review clean
