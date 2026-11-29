@@ -639,7 +639,8 @@ class SupervisorImpl implements Supervisor, SessionControl {
     answer: { decision: "allow" | "deny"; reason?: string; updatedInput?: unknown },
   ): Promise<void> {
     await this.#ready;
-    const owner = this.#broker.sessionOf(approvalId);
+    // Open or resolved: an approval of another session is "not found", so its decision is never revealed here.
+    const owner = this.#broker.lookup(approvalId)?.sessionId;
     if (owner !== undefined && owner !== sessionId) {
       throw new DaemonError("daemon.approval_not_found", `No approval ${approvalId} in session ${sessionId}.`);
     }

@@ -55,13 +55,12 @@ export interface Respond {
   updatedInput?: unknown;
   /** Who the responder says decided (wire 3.8 step 8). Recorded and echoed, not verified. */
   actor?: string;
-  /** When given, must equal the approval's `action_digest` (wire 3.8 step 7). */
+  /** Required for `allow`, optional for `deny`; when given, must equal the approval's `action_digest` (wire 3.8 step 7). */
   actionDigest?: string;
 }
 
 interface Pending {
   info: PendingApprovalInfo;
-  /** Args too large to send inline (wire 3.8 step 9): an answer must carry the digest of what it approved. */
   sessionId: string;
   supportsUpdatedInput: () => boolean;
   timer: ClockTimer;
@@ -112,7 +111,15 @@ export class ApprovalBroker {
   /** Decisions already taken, for `daemon.approval_already_resolved` details. */
   readonly #resolved = new Map<
     string,
-    { decision: Decision; resolved_by: ResolvedBy; answerKey: string; result: ApprovalOutcome; sessionId: string }
+    {
+      decision: Decision;
+      resolved_by: ResolvedBy;
+      answerKey: string;
+      result: ApprovalOutcome;
+      sessionId: string;
+      /** Kept so an in-process retry can repeat the same answer (digest included) and get the original result. */
+      actionDigest?: string;
+    }
   >();
 
   constructor(options: ApprovalBrokerOptions) {
@@ -127,9 +134,9 @@ export class ApprovalBroker {
     return this.#pending.has(approvalId);
   }
 
-  /** The `action_digest` of an open approval, for in-process answers that hold the full action. */
+  /** The `action_digest` of an open or remembered resolved approval, for in-process answers that hold the action. */
   digestOf(approvalId: string): string | undefined {
-    return this.#pending.get(approvalId)?.info.action_digest;
+    return this.#pending.get(approvalId)?.info.action_digest ?? this.#resolved.get(approvalId)?.actionDigest;
   }
 
   sessionOf(approvalId: string): string | undefined {
@@ -172,7 +179,7 @@ export class ApprovalBroker {
     const decided = await this.#consultPolicy({ sessionId, approvalId, action, ...reason }, options.signal);
     if (decided) {
       const outcome = { approvalId, ...decided, resolvedBy: "handler" as const };
-      this.#record(sessionId, outcome);
+      this.#record(sessionId, outcome, "", digest);
       return outcome;
     }
     if (options.signal?.aborted) return this.#cancelled(sessionId, approvalId);
@@ -316,13 +323,13 @@ export class ApprovalBroker {
       ...(answer.updatedInput === undefined ? {} : { updatedInput: answer.updatedInput }),
       ...(answer.actor === undefined ? {} : { actor: answer.actor }),
     };
-    this.#record(pending.sessionId, outcome, answerKey(answer));
+    this.#record(pending.sessionId, outcome, answerKey(answer), pending.info.action_digest);
     this.#o.onPendingChange(pending.sessionId);
     pending.resolve(outcome);
     return outcome;
   }
 
-  #record(sessionId: string, outcome: ApprovalOutcome, key = ""): void {
+  #record(sessionId: string, outcome: ApprovalOutcome, key = "", actionDigest?: string): void {
     if (this.#resolved.size >= MAX_REMEMBERED) this.#resolved.delete(this.#resolved.keys().next().value!);
     this.#resolved.set(outcome.approvalId, {
       decision: outcome.decision,
@@ -330,6 +337,7 @@ export class ApprovalBroker {
       answerKey: key,
       result: structuredClone(outcome),
       sessionId,
+      ...(actionDigest === undefined ? {} : { actionDigest }),
     });
     this.#o.emit(sessionId, {
       type: "approval_resolved",
