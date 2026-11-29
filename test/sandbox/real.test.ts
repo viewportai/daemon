@@ -290,10 +290,10 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   });
 
   test.runIf(process.platform === "linux")(
-    "Linux: a cwd swapped for a symlink (or another dir) after the checks never runs: the relay's mount check exits 125",
+    "Linux: a cwd swapped for a symlink or another dir after the checks never runs; the relay's own check refuses a new inode with 125",
     () => {
       // bwrap resolves `--bind p p` again at mount time and follows a symlink on both sides. The daemon checked
-      // `race`; the swap below makes bwrap mount `victim` (in the read-only home) writable instead.
+      // `race`; each swap below happens after that check and before bwrap runs.
       const race = path.join(home, "projects", "race");
       const victim = path.join(realHome, "victim");
       fs.mkdirSync(race, { recursive: true });
@@ -313,6 +313,18 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
           wrapped.release?.();
         }
       };
+      const CHECK = "the sandbox mounted something other than what was checked";
+      /** The property: the command never ran, nothing was planted anywhere, and something refused it. */
+      const neverRan = (r: ReturnType<typeof run>, label: string) => {
+        expect(r.status, `${label}: ${r.stderr}`).not.toBe(0);
+        expect(r.stdout, label).not.toContain("RAN");
+        expect(fs.readdirSync(victim), label).toEqual([]);
+        expect(fs.existsSync(path.join(`${race}.parked`, "planted")), label).toBe(false);
+      };
+      const restore = () => {
+        fs.unlinkSync(race);
+        fs.renameSync(`${race}.parked`, race);
+      };
       try {
         // Control: unswapped, the command runs and writes its cwd.
         const control = run(() => {});
@@ -320,23 +332,33 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
         expect(control.stdout).toContain("RAN");
         expect(fs.existsSync(path.join(fs.realpathSync(race), "planted"))).toBe(true);
         fs.rmSync(path.join(race, "planted"));
-        // The symlink swap.
-        const swapped = run(() => {
+        // An absolute symlink: bwrap itself may fail to mount (it resolves the destination under its new root, where
+        // the absolute target is missing), or the relay's check refuses. Either way nothing runs.
+        const absolute = run(() => {
           fs.renameSync(race, `${race}.parked`);
           fs.symlinkSync(victim, race);
         });
-        expect(swapped.status, swapped.stderr).toBe(125);
-        expect(swapped.stdout).not.toContain("RAN");
-        expect(swapped.stderr).toContain("the sandbox mounted something other than what was checked");
-        expect(fs.readdirSync(victim)).toEqual([]);
-        // Another directory at the same path (same name, different inode).
-        fs.unlinkSync(race);
-        fs.renameSync(`${race}.parked`, race);
+        neverRan(absolute, "absolute symlink");
+        expect(absolute.stderr).toMatch(new RegExp(`${CHECK}|Can't bind mount|Can't chdir`));
+        restore();
+        // A relative symlink resolves under bwrap's new root too, so bwrap can mount the victim writable on itself:
+        // then only the relay's check stands between the agent and the victim.
+        const relative = run(() => {
+          fs.renameSync(race, `${race}.parked`);
+          fs.symlinkSync(path.join("..", "victim"), race);
+        });
+        neverRan(relative, "relative symlink");
+        expect(relative.stderr).toMatch(new RegExp(`${CHECK}|Can't bind mount|Can't chdir`));
+        if (!relative.stderr.includes(CHECK)) console.warn(`relative symlink refused by bwrap: ${relative.stderr}`);
+        restore();
+        // Deterministic for the relay's check: another directory at the same path. bwrap mounts it without complaint;
+        // only the device and inode differ, so the check, not bwrap, refuses.
         const replaced = run(() => {
           fs.renameSync(race, `${race}.parked`);
           fs.mkdirSync(race);
         });
         expect(replaced.status, replaced.stderr).toBe(125);
+        expect(replaced.stderr).toContain(`${CHECK}: ${fs.realpathSync(race)} (another directory or file)`);
         expect(replaced.stdout).not.toContain("RAN");
         expect(fs.readdirSync(race)).toEqual([]);
       } finally {
