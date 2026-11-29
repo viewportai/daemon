@@ -10,7 +10,7 @@ import { type FlagSpec, parseInteger } from "./args.js";
 import type { Command, Context } from "./daemon.js";
 import { CliError, EXIT } from "./exit.js";
 import { type Fields, type LocalDaemon, RequestError, withDaemon } from "./local.js";
-import { shortReason, table, when } from "./output.js";
+import { printable, shortReason, table, visible, when } from "./output.js";
 import { readLine } from "./pairing.js";
 
 const str = (ctx: Context, name: string): string | undefined => ctx.flags[name] as string | undefined;
@@ -176,21 +176,24 @@ async function stream(
           break;
         }
         case "message":
-          if (!event.partial) out.line(event.role === "assistant" ? event.content : `> ${event.content}`);
+          // Model output never reaches the terminal with its control characters (wire events are not trusted text).
+          if (!event.partial) out.line(printable(event.role === "assistant" ? event.content : `> ${event.content}`));
           break;
         case "tool_call":
-          out.note(`[tool] ${event.tool_name} ${event.status}`);
+          out.note(printable(`[tool] ${event.tool_name} ${event.status}`));
           break;
         case "approval_requested":
           out.note(
-            `[approval] ${event.approval_id} for ${event.action.tool_name}: viewport-daemon approve|deny ${event.approval_id}`,
+            printable(
+              `[approval] ${event.approval_id} for ${event.action.tool_name}: viewport-daemon approve|deny ${event.approval_id}`,
+            ),
           );
           break;
         case "approval_resolved":
-          out.note(`[approval] ${event.approval_id} ${event.decision} (${event.resolved_by})`);
+          out.note(printable(`[approval] ${event.approval_id} ${event.decision} (${event.resolved_by})`));
           break;
         case "error":
-          out.note(`[error] ${event.error.code}: ${event.error.message}`);
+          out.note(printable(`[error] ${event.error.code}: ${event.error.message}`));
           break;
         case "exit":
           result.exit = { exit_code: event.exit_code, signal: event.signal };
@@ -367,7 +370,7 @@ export const lsCommand: Command = {
                 ? `${s.status} (${s.pending_approvals_count ?? s.pending_approvals.length})`
                 : s.status,
               when(s.created_at),
-              s.name ?? "",
+              printable(s.name ?? "").replace(/[\t\n]/g, " "),
             ]),
           ) + (data.more ? "\n(more: use --limit)" : "");
     ctx.out.result(data, text);
@@ -464,13 +467,14 @@ export async function fetchAction(
 function describeAction(approvalId: string, action: Awaited<ReturnType<typeof fetchAction>>["action"], digest: string) {
   return [
     `Approval ${approvalId}`,
-    `  tool    ${action.tool_name}`,
-    ...(action.call_id !== undefined ? [`  call    ${action.call_id}`] : []),
+    `  tool    ${visible(action.tool_name)}`,
+    ...(action.call_id !== undefined ? [`  call    ${visible(action.call_id)}`] : []),
     `  digest  ${digest}`,
     "  args",
+    // JSON escapes C0 controls; DEL and C1 (a raw CSI is U+009B) are escaped here, so nothing in args drives the terminal.
     ...JSON.stringify(action.args, null, 2)
       .split("\n")
-      .map((line) => `    ${line}`),
+      .map((line) => `    ${visible(line)}`),
   ].join("\n");
 }
 
@@ -576,7 +580,10 @@ function answerCommand(decision: "allow" | "deny"): Command {
             }
             throw explain(error);
           });
-        ctx.out.result({ ...answer, action }, `${allow ? "Allowed" : "Denied"} ${approvalId} (${action.tool_name}).`);
+        ctx.out.result(
+          { ...answer, action },
+          `${allow ? "Allowed" : "Denied"} ${approvalId} (${visible(action.tool_name)}).`,
+        );
         return EXIT.ok;
       });
     },

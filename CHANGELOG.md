@@ -31,6 +31,10 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - `connectRelay` and `--relay` refuse a plain `ws://` relay that is not on loopback (`localhost`, `127.0.0.0/8`,
   `[::1]`), because the daemon's bearer token would travel in cleartext. Use `wss://`, or opt in with
   `allowInsecureWs: true` (CLI: `--relay-allow-insecure-ws`).
+- `viewport-daemon run` and `attach` strip terminal control characters (C0 but tab and newline, DEL, C1) from
+  messages, tool names and error text before printing, so ESC, OSC and CSI sequences in model output never reach
+  your terminal. `approve` and `approval show` print control characters in the action as `\uXXXX`. Raw `output`
+  from a session's process is still passed through unchanged.
 - `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
   refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 

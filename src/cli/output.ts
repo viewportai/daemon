@@ -30,6 +30,25 @@ export class Output {
   }
 }
 
+/** C0 controls but `\t` and `\n`, DEL, and C1 controls: what can start an escape sequence on a terminal. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching terminal control characters is the point
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching terminal control characters is the point
+const ANY_CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * `text` with terminal control characters removed (`\t` and `\n` stay), for model output and other strings an agent
+ * controls: ESC, CSI and OSC sequences would otherwise reach your terminal (title, clipboard, hidden text).
+ */
+export function printable(text: string): string {
+  return text.replace(CONTROL, "");
+}
+
+/** `text` with every control character, `\t` and `\n` included, shown as `\uXXXX`: for what a human approves. */
+export function visible(text: string): string {
+  return text.replace(ANY_CONTROL, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /** Left-aligned columns. */
 export function table(header: string[], rows: string[][]): string {
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));

@@ -8,6 +8,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { WebSocket as WsSocket } from "ws";
 import { EXIT } from "../../src/cli/exit.js";
+import { printable, visible } from "../../src/cli/output.js";
 import { TEST_RUNNERS_WARNING } from "../../src/cli/test-runner.js";
 import {
   connect,
@@ -213,6 +214,20 @@ describe("sessions", () => {
     expect(types).toContain("message");
     expect(ran.json.at(-1)).toEqual({ type: "result", session_id: expect.any(String), status: "exited", exit_code: 3 });
     expect(ran.json[0]).toMatchObject({ type: "event", session_id: expect.stringMatching(/^ses_/), seq: 1 });
+  });
+
+  test("run: model text reaches the terminal without control characters (no ESC, OSC or C1 CSI)", async () => {
+    const hostile = "\u001b]52;c;aGk=\u0007hi\u001b[2J\u009b31m there\r\n\tok\u007f";
+    const ran = await run(["run", "test-script", script([{ say: hostile }, { fail: `bad\u001b]0;title\u0007` }])]);
+    expect(ran.out).toContain("]52;c;aGk=hi[2J31m there\n\tok");
+    expect(ran.err).toContain("bad]0;title");
+    for (const text of [ran.out, ran.err]) expect(printable(text)).toBe(text);
+  });
+
+  test("printable strips C0 (but tab and newline), DEL and C1; visible escapes every control character", () => {
+    expect(printable("a\u001b[31mb\u009bc\u0085d\te\nf\u0000\u007f")).toBe("a[31mbcd\te\nf");
+    expect(printable("caf\u00e9 \u2603")).toBe("caf\u00e9 \u2603");
+    expect(visible("Bash\u001b[2J\u009b\n")).toBe("Bash\\u001b[2J\\u009b\\u000a");
   });
 
   test("run: a failed session exits 1 and shows the error; an unknown runner is refused", async () => {
