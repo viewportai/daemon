@@ -284,6 +284,10 @@ Known gaps, stated plainly:
 - **Debugger attach** with Developer Mode on has not been tested inside the macOS profile (task ports are denied).
 - **The real Claude Code inside the sandbox** is covered only by an opt-in pre-release check (`make live-claude`),
   which is not part of `make check` or CI. The test suite never calls a model.
+- **Claude Code reads no settings from the cwd.** `claude-code` runs in permission mode `default` with only the
+  daemon's sanitized copy of your user settings, so repo or agent-written allow rules, `defaultMode`, hooks and MCP
+  servers cannot skip approvals. A project's `CLAUDE.md` and `.mcp.json` do not load either
+  ([docs/approvals.mdx](docs/approvals.mdx#what-claude-code-asks-about)).
 - **Credentials are readable by default**, including your `~/.ssh` private keys and cloud and tool credentials
   (write-protected, not hidden). Set `sandbox.denyCredentials: true` to deny reading them. Agents can also edit
   anything under their cwd, including `.git/config`.

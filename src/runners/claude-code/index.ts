@@ -1,4 +1,4 @@
-import type { CanUseTool, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, Options, PermissionResult, SDKMessage, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { ClockTimer } from "../../clock.js";
 import type { RunnerInfo } from "../../protocol/info.js";
 import { describeModule, withFunction } from "../../util/interop.js";
@@ -20,7 +20,13 @@ export {
   writeClaudeToken,
 } from "./auth.js";
 export type { ClaudeCodeOptions } from "./options.js";
-export { claudeCodeState, claudeConfigDir, SEEDED_CLAUDE_FILES, sandboxedClaudeSpawn } from "./sandbox.js";
+export {
+  claudeCodeState,
+  claudeConfigDir,
+  SEEDED_CLAUDE_FILES,
+  sandboxedClaudeSpawn,
+  seededSettings,
+} from "./sandbox.js";
 
 /** The part of a live SDK `Query` this runner uses. */
 export interface ClaudeQueryHandle extends AsyncIterable<SDKMessage> {
@@ -55,9 +61,33 @@ async function loadSdkQuery(): Promise<ClaudeQuery> {
 }
 
 /**
+ * The settings sources Claude Code loads: the user source only. That is the daemon's own config dir, whose
+ * `settings.json` is a sanitized read-only copy of yours, written fresh at every spawn (sandbox.ts). The project and
+ * local sources (`.claude/settings.json`, `.claude/settings.local.json`) live in the cwd, which the agent and the repo
+ * control, so they never load: their allow rules, `defaultMode`, hooks and MCP servers would skip the approval gate.
+ */
+export const CLAUDE_SETTING_SOURCES: readonly ["user"] = ["user"];
+
+/**
+ * Policy-tier settings the daemon pins on every Claude Code process (the SDK's `managedSettings`, filtered by
+ * Claude Code to restrictive keys). Hooks run only from managed settings, so no hook an agent writes into a file
+ * Claude Code reads can run a command outside the approval gate. Allow rules come only from managed settings, so a
+ * skill or command an agent writes into the config dir cannot grant itself tools through `allowed-tools`; a
+ * controller that passes `allowedTools` asks for allow rules on purpose, and then this pin is left off.
+ */
+export function claudeManagedSettings(options: Pick<ClaudeCodeOptions, "allowedTools">): Settings {
+  return {
+    allowManagedHooksOnly: true,
+    ...(options.allowedTools ? {} : { allowManagedPermissionRulesOnly: true }),
+  };
+}
+
+/**
  * `claude-code`: Claude Code through the Claude Agent SDK. Every tool call the SDK asks about goes through the
- * daemon's approvals (`canUseTool`), including `updated_input`. Each turn is one `query()`; later turns resume
- * the same Claude session, whose id is the session's `agent_session_id`.
+ * daemon's approvals (`canUseTool`), including `updated_input`. The permission mode is `default` unless the in-process
+ * controller picks another (the wire cannot set it), and no settings file in the cwd is read, so a repo or the agent
+ * cannot widen what runs without asking. Each turn is one `query()`; later turns resume the same Claude session,
+ * whose id is the session's `agent_session_id`.
  */
 export function claudeCodeRunner(options: ClaudeCodeRunnerOptions = {}): Runner<ClaudeCodeOptions> {
   const loadQuery = lazySdk("claude-code", PACKAGE, options.loadQuery ?? loadSdkQuery);
@@ -137,7 +167,13 @@ function startClaudeCode(query: ClaudeQuery, spec: RunnerStartSpec<ClaudeCodeOpt
     spawnClaudeCodeProcess: sandboxedClaudeSpawn(io, spec.cwd, stderr),
     ...(spec.model ? { model: spec.model } : {}),
     ...(agentSessionId ? { resume: agentSessionId } : {}),
-    ...(o.permissionMode ? { permissionMode: o.permissionMode } : {}),
+    // Explicit, so neither `permissions.defaultMode` from a settings file nor the CLI's own default (`auto`, whose
+    // classifier calls canUseTool only when undecided) picks the mode.
+    permissionMode: o.permissionMode ?? "default",
+    settingSources: [...CLAUDE_SETTING_SOURCES],
+    managedSettings: claudeManagedSettings(o),
+    // Only MCP servers the daemon passes (none): `.mcp.json` and the agent-writable `.claude.json` start no server.
+    strictMcpConfig: true,
     ...(o.permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
     ...(o.allowedTools ? { allowedTools: o.allowedTools } : {}),
     ...(o.disallowedTools ? { disallowedTools: o.disallowedTools } : {}),

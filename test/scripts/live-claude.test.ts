@@ -1,8 +1,16 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
-import { liveClaudeGate, logTime, parseSandboxDenials } from "../../scripts/live-claude.js";
+import {
+  HOOK_MARKER,
+  liveClaudeGate,
+  logTime,
+  parseSandboxDenials,
+  plantRepoSettings,
+} from "../../scripts/live-claude.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -58,5 +66,19 @@ describe("make live-claude (opt-in)", () => {
       { process: "git", pid: 64321, operation: "network-outbound", target: "/private/tmp/tmux-501/default" },
     ]);
     expect(logTime(new Date(2026, 10, 26, 1, 2, 3))).toBe("2026-11-26 01:02:03");
+  });
+
+  test("the planted repo settings allow Bash, set acceptEdits and add a hook, in both project files", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vpd-live-plant-"));
+    try {
+      plantRepoSettings(dir);
+      for (const name of ["settings.json", "settings.local.json"]) {
+        const settings = JSON.parse(fs.readFileSync(path.join(dir, ".claude", name), "utf8"));
+        expect(settings.permissions).toEqual({ allow: ["Bash", "Write", "Edit"], defaultMode: "acceptEdits" });
+        expect(JSON.stringify(settings.hooks)).toContain(HOOK_MARKER);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

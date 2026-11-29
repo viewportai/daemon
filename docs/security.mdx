@@ -241,7 +241,10 @@ Sandboxed Claude Code runs with its own config dir, `~/.viewport/state/<daemon>/
 set as `CLAUDE_CONFIG_DIR` after the session's own `env`. Your `~/.claude` and `~/.claude.json` stay read-only, so an
 agent cannot plant hooks, MCP servers, plugins or instructions that would run the next time you start `claude`
 yourself. At every spawn, your `settings.json` and `CLAUDE.md` are copied in read-only (a dotfiles symlink is copied
-as a file). Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
+as a file). The `settings.json` copy drops allow rules, `defaultMode`, extra directories, hooks, the status line,
+plugins and project MCP switches, and it is the only settings file Claude Code reads: project and local settings in
+the cwd never load, hooks and allow rules apply only from policy-tier settings the daemon pins, and no MCP server
+starts from disk. See [Approvals](approvals.mdx#what-claude-code-asks-about). Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
 sessions of one daemon.
 
 Before every spawn, each directory from `~/.viewport` down to that config dir must be a real directory owned by you,
@@ -266,8 +269,9 @@ settings also work (they reach claude-code sessions under the CLI's minimal envi
 [Child environment](#child-environment)). Without any of them, `claude-code` reports `available: false` with this fix (`viewport-daemon
 status` and `viewport-daemon doctor` show it), and `session.start` fails with `daemon.runner_unavailable`.
 
-User-level MCP servers in `~/.claude.json` do not carry over either. Put the servers a project needs in its
-`.mcp.json`, at the root of the session's cwd, where Claude Code reads project-scoped servers.
+MCP servers do not load from disk: not your `~/.claude.json`, not a project's `.mcp.json`, not the daemon's config
+dir. An MCP server is a process that starts without an approval, and those files are ones a repo or an agent can
+write.
 
 `session.start.env` applies inside the sandbox only. The launcher is a fixed system binary, and `LD_*` and `DYLD_*`
 are refused before anything starts: on the wire, in `supervisor.start()` and in `EnvPolicy.set`. The daemon's own
@@ -381,7 +385,8 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
   you care about.
 - **Temp and runner state.** Both are writable and shared. On macOS `/tmp` is shared with every process of your user.
   The daemon's Claude Code config dir is writable by its sessions, so one session can shape the next sandboxed
-  one. It never reaches your own `claude`.
+  one (transcripts, todos, skills, agents). Its `settings.json` is recreated read-only at every spawn, and hooks,
+  allow rules and MCP servers written there do not apply. It never reaches your own `claude`.
 - **Credentials listed above**, and on Linux a Secret Service reached over an abstract D-Bus address.
 - **Linux abstract unix sockets**, and sockets created after the spawn, under `network: "host"`. bwrap cannot
   filter them without a network namespace, which also cuts TCP. A server listening on an abstract address (some
@@ -436,7 +441,9 @@ Code inside the sandbox once:
     VIEWPORT_LIVE_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=<token from claude setup-token> make live-claude
 
 It starts a sandboxed claude-code session in a temp project and asks it to write and read back a file. It checks for
-an assistant reply, a tool call and the file. On macOS it then prints every sandbox denial the unified log recorded
+an assistant reply, a tool call and the file. A second session runs in a project whose `.claude/settings.json` and
+`.claude/settings.local.json` allow Bash, set `defaultMode: "acceptEdits"` and add a hook; it checks that an
+`approval_requested` for Bash still arrives and that the hook never ran. On macOS it then prints every sandbox denial the unified log recorded
 during the run, so a missing allowlist entry shows up before users hit it. The token goes only to the session's
 environment, is never stored or printed, and the check never runs in `make check` or CI.
 

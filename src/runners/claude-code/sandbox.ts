@@ -12,6 +12,45 @@ import { readClaudeToken } from "./auth.js";
 /** Files copied read-only from your Claude Code config into the daemon's own config dir at every spawn. */
 export const SEEDED_CLAUDE_FILES = ["settings.json", "CLAUDE.md"] as const;
 
+/** Top-level keys of your `settings.json` the seeded copy drops: each runs a command or turns on code nobody approved. */
+export const STRIPPED_SETTINGS = [
+  "hooks",
+  "statusLine",
+  "enabledPlugins",
+  "extraKnownMarketplaces",
+  "enableAllProjectMcpServers",
+  "enabledMcpjsonServers",
+] as const;
+/** Keys of `permissions` the seeded copy drops: each lets a tool call run without reaching the daemon's approvals. */
+export const STRIPPED_PERMISSIONS = ["allow", "defaultMode", "additionalDirectories"] as const;
+
+/**
+ * The `settings.json` Claude Code reads under the daemon: yours minus what would skip approvals or run commands on
+ * its own (allow rules, `defaultMode`, extra directories, hooks, the status line, plugins and project MCP servers).
+ * `env`, `model`, `apiKeyHelper`, deny and ask rules and the rest stay. Undefined when the file is not a JSON
+ * object: Claude Code would not use it either, and nothing half-understood is copied.
+ */
+export function seededSettings(raw: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const settings: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+  for (const key of STRIPPED_SETTINGS) delete settings[key];
+  const permissions = settings.permissions;
+  if (typeof permissions === "object" && permissions !== null && !Array.isArray(permissions)) {
+    const kept: Record<string, unknown> = { ...(permissions as Record<string, unknown>) };
+    for (const key of STRIPPED_PERMISSIONS) delete kept[key];
+    settings.permissions = kept;
+  } else {
+    delete settings.permissions;
+  }
+  return `${JSON.stringify(settings, null, 2)}\n`;
+}
+
 /** The daemon's own Claude Code config dir: `~/.viewport/state/<daemon>/claude-code`, one per daemon home. */
 export function claudeConfigDir(home: string, daemonHome: string | undefined): string {
   const key = daemonHome
@@ -23,8 +62,9 @@ export function claudeConfigDir(home: string, daemonHome: string | undefined): s
 /**
  * Claude Code under the sandbox runs with its own `CLAUDE_CONFIG_DIR`. Your `~/.claude` and
  * `~/.claude.json` stay read-only, so an agent cannot plant hooks, MCP servers, plugins or instructions that run the
- * next time you start `claude` yourself. Your `settings.json` and `CLAUDE.md` are copied in read-only at every
- * spawn. Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
+ * next time you start `claude` yourself. Your `settings.json` (sanitized by `seededSettings`) and `CLAUDE.md` are
+ * copied in read-only at every spawn; that copy is the only settings file Claude Code reads (`settingSources`).
+ * Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
  * sessions of one daemon. Your keychain or `.credentials.json` login does not carry over (Claude Code derives its
  * keychain entry from the config dir, and copying OAuth credentials would fork a rotating refresh token): a token
  * stored with `viewport-daemon claude-token` is injected as `CLAUDE_CODE_OAUTH_TOKEN`, or set `ANTHROPIC_API_KEY`, or use
@@ -46,7 +86,12 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome, denied }
       const real = fs.realpathSync(from);
       const hidden = denied.find((d) => real === d || real.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
       if (hidden) refuse(config, `${from} resolves into ${hidden}, which agents may not read`);
-      writeFresh(dest, fs.readFileSync(from));
+      const data = fs.readFileSync(from);
+      if (name !== "settings.json") writeFresh(dest, data);
+      else {
+        const settings = seededSettings(data.toString("utf8"));
+        if (settings !== undefined) writeFresh(dest, Buffer.from(settings, "utf8"));
+      }
     }
     return dest;
   });

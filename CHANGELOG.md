@@ -18,6 +18,16 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   The digest binds an answer to one exact action; it cannot prove what a viewer displayed. Showing the full action
   before allowing is the client's job, and `RemoteSession.approve` now refuses to allow an action it has seen only
   truncated until `session.approval(id)` fetched it.
+- `claude-code` sessions run in permission mode `default` unless the in-process controller sets another, and Claude
+  Code reads only the daemon's sanitized copy of your user settings (`settingSources: ["user"]`). Before, an omitted
+  mode fell back to a settings file's `defaultMode` or to `auto`, and `.claude/settings.json` and
+  `.claude/settings.local.json` in the cwd loaded, so a repo or the agent itself could add allow rules, `acceptEdits`
+  or hooks that skipped the daemon's approvals with no `approval_requested`. The seeded `settings.json` drops
+  `permissions.allow`, `defaultMode`, `additionalDirectories`, `hooks`, `statusLine`, plugins and project MCP
+  switches; hooks and allow rules apply only from policy-tier settings the daemon pins (`allowManagedHooksOnly`,
+  and `allowManagedPermissionRulesOnly` unless the controller passes `allowedTools`); `strictMcpConfig` starts no
+  MCP server from disk. A project's `CLAUDE.md` and `.mcp.json` no longer load. `make live-claude` checks a
+  repo-local allow rule live.
 - `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
   refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 

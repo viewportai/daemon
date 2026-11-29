@@ -46,5 +46,6 @@ check: lint types test build examples docs
 
 # Opt-in pre-release check, never part of check or CI: the real Claude Code inside the sandbox.
 # VIEWPORT_LIVE_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... make live-claude
+# Also checks that a repo-local allow rule, defaultMode and hook still leave an approval_requested for Bash.
 live-claude:
 	$(PNPM) exec tsx scripts/live-claude.ts

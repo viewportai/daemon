@@ -6,6 +6,32 @@ description: How an agent's tool call waits for a decision from code or from a h
 An approval is a runner asking for a decision on one tool call. Claude Code asks through the Agent SDK's
 `canUseTool`; the fake runner asks when a step has `approval: true`.
 
+## What Claude Code asks about
+
+The `claude-code` runner starts Claude Code in permission mode `default`, so every edit and command reaches
+`canUseTool` and becomes an `approval_requested`. Settings files cannot change that:
+
+- **No settings from the cwd.** `settingSources` is `["user"]`. The project and local files
+  (`.claude/settings.json`, `.claude/settings.local.json`) are never read, because the repo or the agent itself can
+  write them. Their allow rules, `defaultMode`, hooks and MCP servers have no effect. Neither does a project
+  `CLAUDE.md`; put instructions in the prompt or `systemPrompt`.
+- **The user source is a sanitized copy.** It is the daemon's own config dir, whose `settings.json` is your
+  `~/.claude/settings.json`, copied read-only at every spawn, minus `permissions.allow`, `permissions.defaultMode`,
+  `permissions.additionalDirectories`, `hooks`, `statusLine`, `enabledPlugins`, `extraKnownMarketplaces`,
+  `enableAllProjectMcpServers` and `enabledMcpjsonServers`. So an allow rule you keep for your own `claude` does not
+  skip the daemon's approvals.
+- **Hooks and allow rules only from managed settings.** Every Claude Code process gets `allowManagedHooksOnly` and
+  `allowManagedPermissionRulesOnly` as policy-tier settings, so a hook, or a skill's `allowed-tools`, that an agent
+  writes into the config dir it can write does not run or grant anything. Deny and ask rules from your settings are
+  ignored too under that setting: the daemon asks instead. On a machine whose administrator ships managed settings,
+  Claude Code drops these unless the administrator opts in, and the administrator's policy governs hooks and rules.
+- **No MCP servers from disk** (`strictMcpConfig`): `.mcp.json` and the config dir's `.claude.json` start nothing.
+
+Only the in-process controller can widen this, on purpose: the `permissionMode` and `allowedTools` runner options
+are not on the wire (`session.start` drops unknown fields), so no viewer or remote controller can set them.
+`allowedTools` runs those tools without asking and turns off `allowManagedPermissionRulesOnly` for that session;
+`permissionMode: "bypassPermissions"` never asks at all.
+
 ## Order of decision
 
 1. **Policy.** The supervisor's `approvals` option runs first: a function, or any object with `evaluate(action)`.

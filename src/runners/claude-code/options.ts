@@ -8,11 +8,13 @@ export interface ClaudeCodeOptions {
   /** Continue an existing Claude Code session by its id (`agent_session_id`). */
   resume?: string;
   /**
-   * The SDK permission mode. `default` asks before edits and commands, which is when approvals reach the daemon.
-   * `bypassPermissions` never asks: no approval ever reaches the daemon.
+   * The SDK permission mode. Default: `default`, which asks before edits and commands, so they reach the daemon's
+   * approvals; settings files never pick the mode. Any other mode is the in-process controller's choice (the wire
+   * cannot set it): `acceptEdits` runs edits without asking and `bypassPermissions` never asks, so no approval ever
+   * reaches the daemon.
    */
   permissionMode?: "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto";
-  /** Tools that run without asking. */
+  /** Tools that run without asking. Also lets allow rules from the seeded user settings apply again (see index.ts). */
   allowedTools?: string[];
   /** Tools the agent may not use at all. */
   disallowedTools?: string[];
