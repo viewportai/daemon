@@ -94,7 +94,16 @@ The package runs on Node 22.0 or later; CI checks that floor. On Node 22, WebCry
 `viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
 token; the examples do not.
 
-Versions 0.31.x and earlier on npm are the earlier codebase with a different protocol; 0.32.0 is this code.
+The commands are `viewport-daemon` and the short alias `vpd`. Without installing:
+`npx -p @viewportai/daemon viewport-daemon --help`.
+
+**Upgrading from 0.31.x.** 0.32.0 is a rewrite with a different protocol and a different CLI. Its commands (`up`, `down`,
+`run`, `ls`, `pair`, `doctor`, ...) replace 0.31.x's (`setup`, `start`, `daemon ...`, `bind`, ...). In particular, `vpd start`
+started the daemon in 0.31.x; in 0.32.0 you start it with `vpd up`, and `start` begins a background session.
+
+**Keep `--home` short.** The daemon's socket lives at `<home>/daemon.sock`, and the kernel limits that path to 103 bytes on
+macOS (107 on Linux). The default `~/.viewport/daemon` is fine; for a custom home use something short such as
+`--home ~/.vpd` (or `export VIEWPORT_HOME=~/.vpd`). `up`, `serve` and `doctor` say so when the path is too long.
 
 ### From source
 
@@ -348,11 +357,6 @@ relay build. The daemon depends on none of the other packages.
   [sessions](https://github.com/viewportai/daemon/blob/main/docs/sessions.mdx), [approvals](https://github.com/viewportai/daemon/blob/main/docs/approvals.mdx), [recovery](https://github.com/viewportai/daemon/blob/main/docs/recovery.mdx),
   [security](https://github.com/viewportai/daemon/blob/main/docs/security.mdx) and the normative [wire protocol](https://github.com/viewportai/daemon/blob/main/docs/reference/wire-protocol.mdx).
 - Design and build status: [DESIGN.md](https://github.com/viewportai/daemon/blob/main/DESIGN.md). Contributing: [CONTRIBUTING.md](https://github.com/viewportai/daemon/blob/main/CONTRIBUTING.md).
-
-## Background
-
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
-shaped by what I learned leading an agent platform in production.
 
 ## Status
 
