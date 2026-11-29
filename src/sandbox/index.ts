@@ -45,8 +45,12 @@ import {
 } from "./macos.js";
 import {
   ancestorsOf,
+  closureDrift,
+  type DependencyClosure,
+  dependencyClosure,
   homesOf,
   installRoots,
+  isInstalledPackage,
   labeledDenyRoots,
   labeledPathProtect,
   PACKAGE_CODE_PATHS,
@@ -239,6 +243,8 @@ export interface SandboxOptions extends SandboxConfig {
   linux?: LinuxProbeOptions;
   /** Injectable for tests (Linux): the Node binary that runs the exit-status relay. Default `process.execPath`. */
   node?: string;
+  /** Injectable for tests: the CPU whose platform packages the dependency closure keeps. Default `process.arch`. */
+  arch?: string;
   /** Injectable for tests: trees never writable besides the persistence list. Default: {@link installRoots}. */
   install?: readonly string[];
   /**
@@ -715,8 +721,26 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   // is inside the root is refused unless listed.
   const selfRoot = options.packageRoot === null ? undefined : (options.packageRoot ?? packageRoot(import.meta.url));
   const selfForms = selfRoot ? unique([path.resolve(selfRoot), realpathLoose(selfRoot, realpath)]) : [];
-  const selfCode = unique(selfForms.flatMap((r) => PACKAGE_CODE_PATHS.map((c) => path.join(r, c))));
-  const protectLexical = unique([...persistence, ...install, ...selfCode]).map((p) => path.resolve(p));
+  // An installed copy (under some node_modules: a global prefix, a project that installed it) is code only, protected
+  // whole: its own node_modules may not exist yet, and creating one would shadow its hoisted dependencies. A source
+  // checkout protects its code paths, so agents can work on the rest when its owner lists it in allowCwd.
+  const installed = selfForms.some(isInstalledPackage);
+  const selfCode = installed
+    ? selfForms
+    : unique(selfForms.flatMap((r) => PACKAGE_CODE_PATHS.map((c) => path.join(r, c))));
+  // Everything else the daemon loads or execs outside the sandbox: its runtime dependencies, transitively, wherever
+  // the package manager put them (hoisted into a project's node_modules, inside a session cwd, among them), the
+  // symlinks that lead to them, the places Node would look before them, and node-pty's spawn-helper. Computed once
+  // here and re-checked before every spawn ({@link closureDrift}).
+  const closure: DependencyClosure | undefined = selfRoot
+    ? dependencyClosure(selfRoot, { platform, arch: options.arch ?? process.arch })
+    : undefined;
+  const closureExisted = new Set((closure?.probes ?? []).filter((p) => fs.existsSync(p.path)).map((p) => p.path));
+  const depWhole = closure ? unique([...closure.roots.slice(1), ...closure.stores, ...closure.helpers]) : [];
+  const depLinks = closure?.links ?? [];
+  const depProbes = (closure?.probes ?? []).map((p) => p.path);
+  const depAll = unique([...depWhole, ...depLinks, ...depProbes]).map((p) => path.resolve(p));
+  const protectLexical = unique([...persistence, ...install, ...selfCode, ...depAll]).map((p) => path.resolve(p));
   const protectedReal = outermost(uniqueReal(protectLexical, realpath)).filter(
     (p) => !denied.some((d) => within(p, d)),
   );
@@ -735,7 +759,9 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
 
   const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
   const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical, ...selfForms]);
-  const selfAll = unique([...selfForms, ...selfCode, ...uniqueReal(selfCode, realpath)]);
+  const selfAll = unique([...selfForms, ...selfCode, ...uniqueReal(selfCode, realpath), ...depAll]);
+  // Listed in allowCwd, a source checkout may be the cwd (its code paths stay read-only); an installed copy never.
+  const selfListable = installed ? [] : selfForms;
   // Other daemons' homes from the registry, apart from every fixed deny root (this daemon's own home among them): a
   // session cwd may contain one. Reads stay denied, and renaming the cwd or any dir between it and the home is
   // denied like every ancestor of a deny root (macOS: literal write denies; Linux: the home is a mount point, and a
@@ -768,8 +794,14 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   for (const p of install) label(p, "the daemon's own install, which children may not write");
   const selfWhat =
     "the daemon's own package, whose code runs as you, outside the sandbox, on the next daemon command or restart";
-  for (const p of selfCode) label(p, `part of ${selfWhat}`);
+  for (const p of selfCode) label(p, installed ? selfWhat : `part of ${selfWhat}`);
   for (const p of selfForms) label(p, selfWhat);
+  for (const p of closure?.helpers ?? []) {
+    label(p, "node-pty's spawn-helper, which the daemon runs as you, outside the sandbox, at every terminal spawn");
+  }
+  const depWhat = "a runtime dependency of the daemon, whose code runs as you, outside the sandbox";
+  for (const p of [...depWhole, ...depLinks]) label(p, depWhat);
+  for (const p of depProbes) label(p, "where Node would load a dependency of the daemon from, outside the sandbox");
   for (const p of viewportRoots) label(p, "where daemon homes and runner state live");
   const describe = (root: string): string => `${root}, ${labels.get(root) ?? "which children may not write"}`;
   /**
@@ -784,7 +816,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     for (const form of unique([path.resolve(p), real(p)])) {
       if (form === path.parse(form).root) return "it is the filesystem root";
       if (homesAll.includes(form)) return "it is your home directory";
-      const inside = all.find((r) => within(form, r) && !(cwd === "listed" && selfForms.includes(r)));
+      const inside = all.find((r) => within(form, r) && !(cwd === "listed" && selfListable.includes(r)));
       if (inside) return `it is inside ${describe(inside)}`;
       const contains = all.find((r) => within(r, form) && !(cwd && (selfAll.includes(r) || registryOnly.includes(r))));
       if (contains) return `it contains ${describe(contains)}`;
@@ -804,6 +836,12 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     if (!listed) {
       for (const form of forms) {
         const self = selfForms.find((r) => within(form, r));
+        if (self && installed) {
+          return (
+            `it ${form === self ? "is" : "is inside"} ${self}, the daemon's own package, an installed copy: its ` +
+            "code runs as you, outside the sandbox, on the next daemon command or restart, and it is never a session cwd"
+          );
+        }
         if (self) {
           return (
             `it ${form === self ? "is" : "is inside"} ${self}, the daemon's own ` +
@@ -915,6 +953,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       ...homesAll.flatMap((h) => EXEC_HOME_ROOTS.map((r) => path.join(h, r.path))),
       ...execRootsFromPath(env.PATH, homesAll).map((r) => r.path),
       ...daemonExecRoots(options.node ?? process.execPath, selfRoot),
+      // Read-only to children, so running them (Claude Code's binary in the SDK's platform package) is safe.
+      ...(closure ? [...closure.roots.slice(1), ...closure.stores] : []),
       ...(options.allowExec ?? []),
     ],
     realpath,
@@ -1053,6 +1093,15 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
 
   const wrap = (spec: WrapSpec): Wrapped => {
     checkCwd(spec.cwd);
+    const drift = closure && closureDrift(closure, closureExisted);
+    if (drift) {
+      throw new DaemonError(
+        "daemon.runner_unavailable",
+        `The daemon's dependencies changed on disk since it started (${drift}); restart the daemon so they are ` +
+          "protected from sessions again.",
+        { details: { drift } },
+      );
+    }
     const state = spec.state?.({ home: userHome, env, platform, daemonHome: options.daemonHome, denied }) ?? {};
     const dirs = [spec.cwd, ...extraWrite];
     const prefixes: string[] = [];
@@ -1134,6 +1183,48 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       removeSessionTemp(sessionTemp);
       throw error;
     }
+  };
+
+  /**
+   * Linux: the read-only binds that keep this spawn from redirecting the daemon's dependencies, beyond the roots
+   * already bound (`bound`). bwrap binds only paths that exist, so a symlink entry is kept by binding the directory
+   * that holds it, and a probe (where Node would look first, or where a missing optional dependency would be loaded
+   * from) by binding what is there, or else an empty placeholder: the topmost missing directory above it (an empty
+   * `node_modules` or scope directory changes no resolution), or, when only the package directory itself is missing,
+   * an empty directory there (Node treats it as not installed, as before) unless the package is installed further
+   * up, where the directory that would hold it is bound instead. Placeholders stay after the spawn: removing one could
+   * drop another spawn's mount.
+   */
+  const dependencyBinds = (writable: (p: string) => boolean, bound: readonly string[]): string[] => {
+    if (!closure) return [];
+    const out: string[] = [];
+    const covered = (p: string) => [...bound, ...out].some((b) => within(p, b));
+    const exists = (p: string) => isDirectory(p) !== undefined;
+    for (const link of closure.links) {
+      const p = real(path.dirname(link));
+      if (writable(p) && !covered(link)) out.push(p);
+    }
+    for (const probe of closure.probes) {
+      const p = realpathLoose(probe.path, realpath);
+      if (!writable(p) || covered(p)) continue;
+      if (exists(p)) {
+        out.push(p);
+        continue;
+      }
+      let top = p;
+      while (!exists(path.dirname(top))) top = path.dirname(top);
+      if (top === p && probe.found) {
+        out.push(path.dirname(p));
+        continue;
+      }
+      try {
+        fs.mkdirSync(top);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      out.push(top);
+    }
+    return unique(out);
   };
 
   /**
@@ -1233,11 +1324,14 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const realAncestors = unique([...denied, ...protectedReal].flatMap(ancestorsOf));
     // The relay's status file: unique per spawn, in the spawn's own temp dir (at /tmp inside the sandbox).
     const statusFile = statusFileIn(sessionTemp);
-    const pin = realAncestors.filter((a) => exists(a) && writable(a) && !binds.includes(a));
-    const readOnlyBinds = unique([
+    const fixedReadOnly = unique([
       ...readOnly.map(real),
       ...[...protectedReal, ...selfWhole.map(real)].filter(writable),
     ]).filter(exists);
+    const readOnlyBinds = unique([...fixedReadOnly, ...dependencyBinds(writable, fixedReadOnly)]);
+    const pin = realAncestors.filter(
+      (a) => exists(a) && writable(a) && !binds.includes(a) && !readOnlyBinds.includes(a),
+    );
     const cwd = real(spec.cwd);
     // What each writable mount, read-only rebind and the cwd are now, by device and inode: the relay checks the same
     // inside the sandbox after bwrap resolved them again, and refuses to start the command on any difference.

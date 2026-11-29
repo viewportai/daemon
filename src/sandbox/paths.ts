@@ -340,6 +340,218 @@ export function packageRoot(moduleUrl: string): string | undefined {
  */
 export const PACKAGE_CODE_PATHS: readonly string[] = ["dist", "node_modules", "package.json"];
 
+/** The daemon package is an installed copy (a directory under some node_modules), not a source checkout. */
+export function isInstalledPackage(root: string): boolean {
+  return path.resolve(root).split(path.sep).includes("node_modules");
+}
+
+/**
+ * Peer dependencies of the daemon's own package.json that the daemon never loads: vitest is the user's test runner,
+ * imported only by `@viewportai/daemon/testing/vitest` inside the user's own test process.
+ */
+export const SELF_PEERS_NOT_LOADED: readonly string[] = ["vitest"];
+
+/**
+ * Everything the daemon loads or execs from its dependencies, as found on disk when the sandbox is created. A
+ * library or project-local install hoists the daemon's dependencies into the project's own `node_modules`, inside
+ * the session cwd: without these, a session could replace node-pty's spawn-helper (exec'd outside the sandbox at the
+ * next terminal spawn) or ws (loaded at the next daemon start).
+ */
+export interface DependencyClosure {
+  /** Real package roots: the daemon's own first, then every runtime dependency's, transitively. */
+  roots: string[];
+  /**
+   * pnpm virtual-store directories (`node_modules/.pnpm/<id>/node_modules`) holding a root or a link: each holds one
+   * package and links to its dependencies, so it is protected whole (pnpm writes there only to reinstall that package).
+   */
+  stores: string[];
+  /**
+   * Other lexical `node_modules/<name>` entries that are symlinks to a root (`npm link`, a global virtual store):
+   * replacing one redirects the daemon.
+   */
+  links: string[];
+  /**
+   * Where Node looks for a dependency before the place it was found, or everywhere it looks for one that is not
+   * installed (an optional dependency or peer): a package planted there would be loaded instead. `found` tells which.
+   */
+  probes: { path: string; found: boolean }[];
+  /** Executables of a dependency that the daemon runs outside the sandbox: node-pty's spawn-helper. */
+  helpers: string[];
+  /** Each found entry and the real root it resolved to, to re-check before every spawn. */
+  resolved: { entry: string; root: string }[];
+}
+
+/** The pnpm virtual-store directory `<...>/node_modules/.pnpm/<id>/node_modules` that holds `p`, if any. */
+export function pnpmStore(p: string): string | undefined {
+  const parts = path.resolve(p).split(path.sep);
+  for (let i = parts.length - 3; i >= 1; i--) {
+    if (parts[i] === ".pnpm" && parts[i - 1] === "node_modules" && parts[i + 2] === "node_modules") {
+      return parts.slice(0, i + 3).join(path.sep) || path.sep;
+    }
+  }
+  return undefined;
+}
+
+/** Node's `node_modules` lookup directories for a module in `dir`, nearest first (it skips `node_modules/node_modules`). */
+export function nodeModulePaths(dir: string): string[] {
+  const out: string[] = [];
+  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+    if (path.basename(d) !== "node_modules") out.push(path.join(d, "node_modules"));
+    if (d === path.dirname(d)) return out;
+  }
+}
+
+const OS_TOKENS = ["darwin", "linux", "win32", "freebsd", "openbsd", "netbsd", "sunos", "aix", "android"];
+const ARCH_TOKENS = ["x64", "arm64", "ia32", "arm", "ppc64", "s390x", "riscv64", "loong64"];
+
+/**
+ * A missing optional dependency built for another OS or CPU (`<pkg>-linux-x64` on a Mac): its package selects only
+ * the one for this machine, so it is never loaded here and needs no protection.
+ */
+export function forOtherPlatform(name: string, platform: string, arch: string): boolean {
+  const tokens = name.toLowerCase().split(/[-_/@.]/);
+  const os = tokens.find((t) => OS_TOKENS.includes(t));
+  if (os && os !== platform) return true;
+  const cpu = tokens.find((t) => ARCH_TOKENS.includes(t));
+  return Boolean(os && cpu && cpu !== arch);
+}
+
+function readManifest(root: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const names = (field: unknown): string[] =>
+  field && typeof field === "object" ? Object.keys(field as Record<string, unknown>) : [];
+
+/**
+ * The daemon's runtime dependency closure, from its package root: every package in `dependencies`,
+ * `optionalDependencies` and `peerDependencies` (never `devDependencies`), and theirs, found the way Node finds them
+ * (each `node_modules` above the dependent's real root, nearest first). Not installed (an optional dependency or
+ * peer): every place Node would look is a probe. `platform`/`arch` drop missing optional packages built for other
+ * machines.
+ */
+export function dependencyClosure(
+  selfRoot: string,
+  options: { platform?: string; arch?: string; skip?: readonly string[] } = {},
+): DependencyClosure {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const skip = options.skip ?? SELF_PEERS_NOT_LOADED;
+  const realOf = (p: string) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const self = realOf(selfRoot);
+  const roots = [self];
+  const links = new Set<string>();
+  const probes = new Map<string, boolean>();
+  const resolved = new Map<string, string>();
+  const isDir = (p: string) => {
+    try {
+      return fs.statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i]!;
+    const manifest = readManifest(root);
+    if (!manifest) continue;
+    const optional = new Set([
+      ...names(manifest.optionalDependencies),
+      ...names(manifest.peerDependencies),
+      ...names(manifest.peerDependenciesMeta),
+    ]);
+    const deps = new Set([
+      ...names(manifest.dependencies),
+      ...names(manifest.optionalDependencies),
+      ...names(manifest.peerDependencies),
+    ]);
+    for (const name of deps) {
+      if (i === 0 && skip.includes(name)) continue;
+      const tried: string[] = [];
+      let found: string | undefined;
+      for (const dir of nodeModulePaths(root)) {
+        const entry = path.join(dir, name);
+        if (isDir(entry)) {
+          found = entry;
+          break;
+        }
+        tried.push(entry);
+      }
+      if (found === undefined) {
+        if (optional.has(name) && forOtherPlatform(name, platform, arch)) continue;
+        for (const t of tried) if (!probes.has(t)) probes.set(t, false);
+        continue;
+      }
+      for (const t of tried) probes.set(t, true);
+      const real = realOf(found);
+      resolved.set(found, real);
+      try {
+        if (fs.lstatSync(found).isSymbolicLink()) links.add(found);
+      } catch {
+        // gone since the stat: re-checked before every spawn
+      }
+      if (!roots.includes(real)) roots.push(real);
+    }
+  }
+  const stores = [...new Set([...roots, ...links].flatMap((p) => pnpmStore(p) ?? []))];
+  // A probe or link inside a root or a store is covered by it; a probe that is also a found entry is no probe.
+  const inRoot = (p: string) => [...roots, ...stores].some((r) => within(p, r));
+  const helpers = roots
+    .filter((r) => readManifest(r)?.name === "node-pty")
+    .flatMap((r) => [
+      path.join(r, "prebuilds", `${platform}-${arch}`, "spawn-helper"),
+      path.join(r, "build", "Release", "spawn-helper"),
+    ]);
+  return {
+    roots,
+    stores,
+    links: [...links].filter((l) => !inRoot(l)),
+    probes: [...probes].filter(([p]) => !inRoot(p) && !resolved.has(p)).map(([p, found]) => ({ path: p, found })),
+    helpers,
+    resolved: [...resolved].map(([entry, root]) => ({ entry, root })),
+  };
+}
+
+/**
+ * Why the closure no longer matches the disk, or undefined when it does: a found entry resolving elsewhere, a root
+ * without its package.json, or a probe that became a package (an empty directory is a placeholder, not a package).
+ */
+export function closureDrift(closure: DependencyClosure, existed: ReadonlySet<string>): string | undefined {
+  for (const { entry, root } of closure.resolved) {
+    let now: string;
+    try {
+      now = fs.realpathSync(entry);
+    } catch {
+      return `${entry} is gone`;
+    }
+    if (now !== root) return `${entry} now resolves to ${now}, not ${root}`;
+  }
+  for (const root of closure.roots.slice(1)) {
+    if (!fs.existsSync(path.join(root, "package.json"))) return `${root} has no package.json any more`;
+  }
+  for (const { path: p } of closure.probes) {
+    if (existed.has(p)) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue;
+    }
+    if (!st.isDirectory() || fs.readdirSync(p).length > 0) return `${p} appeared, where Node would load it from`;
+  }
+  return undefined;
+}
+
 /**
  * The Node.js install that runs the daemon. The daemon's own package, installed or a source checkout, is protected
  * separately ({@link packageRoot}, PACKAGE_CODE_PATHS), so a project that installed it can still be a session cwd.

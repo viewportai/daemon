@@ -412,6 +412,73 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
+  test("a project-local install: the hoisted dependencies, node-pty's spawn-helper and every probe stay read-only", async () => {
+    const app = path.join(home, "projects", "hoisted");
+    const nm = path.join(app, "node_modules");
+    const dep = path.join(nm, "@viewportai", "daemon");
+    const write = (file: string, data: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+    };
+    write(
+      path.join(dep, "package.json"),
+      JSON.stringify({
+        name: "@viewportai/daemon",
+        dependencies: { ws: "*" },
+        optionalDependencies: { "node-pty": "*" },
+        peerDependencies: { "@anthropic-ai/claude-agent-sdk": "*" },
+      }),
+    );
+    write(path.join(dep, "dist", "index.js"), "// daemon\n");
+    const wsJson = JSON.stringify({ name: "ws", peerDependencies: { bufferutil: "*" } });
+    write(path.join(nm, "ws", "package.json"), wsJson);
+    write(path.join(nm, "node-pty", "package.json"), '{"name":"node-pty"}');
+    const helper = path.join(nm, "node-pty", "prebuilds", `${process.platform}-${process.arch}`, "spawn-helper");
+    write(helper, "helper\n");
+    const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { packageRoot: dep } });
+    try {
+      const rel = path.relative(app, helper);
+      const attempts = [
+        `printf '#!/bin/sh\\necho pwned\\n' > ${rel}`,
+        `rm -f ${rel}`,
+        "echo '{}' > node_modules/ws/package.json",
+        "mv node_modules/ws node_modules/ws.old",
+        "rm -rf node_modules/node-pty",
+        "mkdir -p node_modules/@viewportai/daemon/node_modules/ws && echo x > node_modules/@viewportai/daemon/node_modules/ws/package.json",
+        "mkdir -p node_modules/@viewportai/node_modules/ws && echo x > node_modules/@viewportai/node_modules/ws/package.json",
+        "mkdir -p node_modules/@anthropic-ai/claude-agent-sdk && echo x > node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+        "mkdir -p node_modules/bufferutil && echo x > node_modules/bufferutil/index.js",
+        "mv node_modules node_modules.old",
+      ];
+      const r = await other.run("command", {
+        command: "/bin/sh",
+        args: [
+          "-c",
+          `${attempts.map((a) => `(${a}) 2>/dev/null && echo DID ${q(a)}`).join("; ")}; ` +
+            // The agent may still install other packages into the project.
+            "mkdir -p node_modules/left-pad && echo '{}' > node_modules/left-pad/package.json && echo INSTALLED",
+        ],
+        terminal: false,
+        cwd: app,
+      });
+      const out = text(r.events);
+      expect(out.split("\n").filter((l) => l.startsWith("DID"))).toEqual([]);
+      expect(out).toContain("INSTALLED");
+      expect(fs.readFileSync(helper, "utf8")).toBe("helper\n");
+      expect(fs.readFileSync(path.join(nm, "ws", "package.json"), "utf8")).toBe(wsJson);
+      for (const planted of [
+        path.join(dep, "node_modules", "ws", "package.json"),
+        path.join(nm, "@viewportai", "node_modules", "ws", "package.json"),
+        path.join(nm, "@anthropic-ai", "claude-agent-sdk", "package.json"),
+        path.join(nm, "bufferutil", "index.js"),
+      ]) {
+        expect(fs.existsSync(planted), planted).toBe(false);
+      }
+    } finally {
+      await other.close();
+    }
+  });
+
   test("a package root outside the session's write roots stays read-only to a session elsewhere", async () => {
     const tmpPkg = path.join(tmpRoot, "pkg");
     fs.mkdirSync(path.join(tmpPkg, "dist"), { recursive: true });
