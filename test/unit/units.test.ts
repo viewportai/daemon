@@ -409,7 +409,12 @@ describe("home", () => {
   test("a home gives a file store, a writer lock and a persistent identity", async () => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-home-"));
     try {
-      const first = createSupervisor({ home, runners: [fakeRunner("agent", [say("persisted")])], baseEnv: {} });
+      const first = createSupervisor({
+        home,
+        runners: [fakeRunner("agent", [say("persisted")])],
+        baseEnv: {},
+        sandbox: { packageRoot: null },
+      });
       const id = (await (await first.start("agent", {})).result()).events.length;
       const key = (await first.identity()).publicKeyB64;
       await expect(createSupervisor({ home }).list()).rejects.toMatchObject({ code: "daemon.store_locked" });
@@ -467,6 +472,7 @@ describe("home", () => {
 describe("stdio", () => {
   test("mirrors output, forwards input and resizes, and detaches cleanly", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [fakeRunner("agent", [output("hi "), output("oops", "stderr"), waitForInput(), say("bye")])],
     });
     const session = await supervisor.start("agent", {});
@@ -491,7 +497,10 @@ describe("stdio", () => {
   });
 
   test("run() with stdio inherit writes to this process and waits for all output", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [output("to stdout\n")])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [output("to stdout\n")])],
+    });
     const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {
       const result = await supervisor.run("agent", { stdio: "inherit" });

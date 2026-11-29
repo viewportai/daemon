@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test } from "vitest";
 import { DEFAULT_STOP_GRACE_MS } from "../../src/protocol/constants.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { commandRunner } from "../../src/runners/command/index.js";
@@ -22,11 +22,15 @@ const text = (events: readonly SessionEvent[], stream?: string) =>
     .join("");
 const posix = process.platform !== "win32";
 const env = { PATH: process.env.PATH ?? "" };
+// Sessions run from a temp project, not the checkout: the daemon refuses its own package as a session cwd.
+const PROJECT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-cmd-project-")));
+afterAll(() => fs.rmSync(PROJECT, { recursive: true, force: true }));
 
 describe("command runner over pipes", () => {
   test("stdout and stderr stay separate; exit code is reported", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const result = await supervisor.run("command", {
+      cwd: PROJECT,
       command: NODE,
       args: ["-e", "process.stdout.write('out'); process.stderr.write('err'); process.exit(3)"],
       terminal: false,
@@ -41,6 +45,7 @@ describe("command runner over pipes", () => {
   test("input reaches stdin", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", {
+      cwd: PROJECT,
       command: NODE,
       args: ["-e", "process.stdin.once('data', d => { process.stdout.write('got ' + d); process.exit(0) })"],
       terminal: false,
@@ -56,6 +61,7 @@ describe("command runner over pipes", () => {
       env: { secrets: ["s3cret"] },
     });
     const result = await supervisor.run("command", {
+      cwd: PROJECT,
       command: NODE,
       args: [
         "-e",
@@ -69,7 +75,11 @@ describe("command runner over pipes", () => {
 
   test("a missing program fails the session", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const result = await supervisor.run("command", { command: "definitely-not-a-program-vpd", terminal: false });
+    const result = await supervisor.run("command", {
+      cwd: PROJECT,
+      command: "definitely-not-a-program-vpd",
+      terminal: false,
+    });
     expect(result.status).toBe("failed");
     expect(result.events.find((e) => e.type === "error")).toMatchObject({ error: { code: "daemon.runner_failed" } });
   });
@@ -77,6 +87,7 @@ describe("command runner over pipes", () => {
   test.runIf(posix)("stop() terminates the whole process group", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", {
+      cwd: PROJECT,
       command: "/bin/sh",
       args: ["-c", "sleep 30 & sleep 30; wait"],
       terminal: false,
@@ -92,6 +103,7 @@ describe("command runner over pipes", () => {
   test.runIf(posix)("interrupt() sends SIGINT to the group", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", {
+      cwd: PROJECT,
       command: NODE,
       args: [
         "-e",
@@ -110,6 +122,7 @@ describe("command runner over pipes", () => {
   test.runIf(posix)("interrupt() ends a shell and its job by SIGINT", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", {
+      cwd: PROJECT,
       command: "/bin/sh",
       args: ["-c", "echo ready; sleep 30"],
       terminal: false,
@@ -186,6 +199,7 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
   test("output is a terminal stream; resize and input work", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", {
+      cwd: PROJECT,
       command: NODE,
       args: [
         "-e",
@@ -211,7 +225,11 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
     // Under bwrap the relay appends its timeline here (handlers, spawn, each signal and how it was routed).
     const timeline = path.join(os.tmpdir(), `vpd-pty-interrupt-${process.pid}-${Date.now()}.log`);
     const supervisor = createTestSupervisor({ baseEnv: { ...env, VPD_RELAY_DEBUG: timeline } });
-    const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "echo ready; sleep 30"] });
+    const session = await supervisor.start("command", {
+      cwd: PROJECT,
+      command: "/bin/sh",
+      args: ["-c", "echo ready; sleep 30"],
+    });
     try {
       await waitFor(async () => text(await all(session)).includes("ready"));
       const interruptedAt = Date.now();
@@ -240,7 +258,7 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
     "interrupt aborts the whole command line; the interactive shell lives on",
     async () => {
       const supervisor = createTestSupervisor({ baseEnv: { ...env, PS1: "$ " } });
-      const session = await supervisor.start("command", { command: shell!.command, args: shell!.args });
+      const session = await supervisor.start("command", { cwd: PROJECT, command: shell!.command, args: shell!.args });
       let seen = "";
       const reading = (async () => {
         for await (const e of session.events()) {
@@ -274,7 +292,11 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
 
   test("interrupt ends a non-interactive command by SIGINT, as Ctrl-C does", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "echo ready; sleep 30"] });
+    const session = await supervisor.start("command", {
+      cwd: PROJECT,
+      command: "/bin/sh",
+      args: ["-c", "echo ready; sleep 30"],
+    });
     await waitFor(async () => text(await all(session)).includes("ready"));
     await session.interrupt();
     const result = await session.result();
@@ -286,14 +308,18 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
 
   test("stop terminates a PTY session", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "trap '' INT; sleep 30"] });
+    const session = await supervisor.start("command", {
+      cwd: PROJECT,
+      command: "/bin/sh",
+      args: ["-c", "trap '' INT; sleep 30"],
+    });
     await waitFor(() => session.info.status === "running");
     expect((await session.stop({ graceMs: 100 })).status).toBe("stopped");
   });
 
   test("a missing program fails at start", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const result = await supervisor.run("command", { command: "definitely-not-a-program-vpd" });
+    const result = await supervisor.run("command", { cwd: PROJECT, command: "definitely-not-a-program-vpd" });
     expect(result.status).toBe("failed");
   });
 });
@@ -301,14 +327,19 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
 describe("SessionInfo.terminal", () => {
   test("pipes report false on the record", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const session = await supervisor.start("command", { command: NODE, args: ["-e", ""], terminal: false });
+    const session = await supervisor.start("command", {
+      cwd: PROJECT,
+      command: NODE,
+      args: ["-e", ""],
+      terminal: false,
+    });
     await session.result();
     expect((await supervisor.list()).map((s) => s.terminal)).toEqual([false]);
   });
 
   test.runIf(pty !== undefined)("a PTY reports true on the record", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
-    const session = await supervisor.start("command", { command: NODE, args: ["-e", ""] });
+    const session = await supervisor.start("command", { cwd: PROJECT, command: NODE, args: ["-e", ""] });
     await session.result();
     expect((await supervisor.list()).map((s) => s.terminal)).toEqual([true]);
   });
@@ -330,7 +361,11 @@ describe("probe", () => {
       baseEnv: env,
       runners: [commandRunner({ loadPty: async () => undefined })],
     });
-    const result = await supervisor.run("command", { command: NODE, args: ["-e", "process.stdout.write('p')"] });
+    const result = await supervisor.run("command", {
+      cwd: PROJECT,
+      command: NODE,
+      args: ["-e", "process.stdout.write('p')"],
+    });
     expect(result.events.find((e) => e.type === "output")).toMatchObject({ stream: "stdout", data: "p" });
     // The record says what actually ran: pipes, although a terminal was asked for.
     expect((await supervisor.list()).map((s) => s.terminal)).toEqual([false]);
