@@ -1,3 +1,4 @@
+import os from "node:os";
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, test } from "vitest";
 import type { SessionEvent } from "../../src/protocol/events.js";
@@ -509,5 +510,68 @@ describe("claude-code runner: turns and options", () => {
     expect(() => parseClaudeCodeOptions({ permission_mode: "plan" })).toThrow(/claude-code runner/);
     expect(() => parseClaudeCodeOptions({ maxBudgetUsd: -1 })).toThrow();
     expect(() => parseClaudeCodeOptions({ resume: "" })).toThrow();
+  });
+});
+
+describe("claude-code runner: environment", () => {
+  const baseEnv = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: os.tmpdir(), // a real directory: /home/... is an automount point on macOS, slow to probe
+    LC_CTYPE: "en_US.UTF-8",
+    ANTHROPIC_API_KEY: "test-anthropic-key-not-real",
+    ANTHROPIC_BASE_URL: "https://gateway.example.test",
+    AWS_SECRET_ACCESS_KEY: "test-aws-secret-not-real",
+    GITHUB_TOKEN: "test-github-token-not-real",
+  };
+
+  test('under inherit "minimal", claude-code keeps its auth variables; command sessions and other secrets do not', async () => {
+    const fake = fakeClaude([init(), result()]);
+    const supervisor = supervisorWith(fake, { env: { inherit: "minimal" }, baseEnv });
+    try {
+      await run(supervisor);
+      const env = fake.calls[0]!.options.env!;
+      expect(env).toMatchObject({
+        PATH: baseEnv.PATH,
+        HOME: os.tmpdir(),
+        LC_CTYPE: "en_US.UTF-8",
+        ANTHROPIC_API_KEY: "test-anthropic-key-not-real",
+        ANTHROPIC_BASE_URL: "https://gateway.example.test",
+      });
+      expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(env.GITHUB_TOKEN).toBeUndefined();
+      // A command session gets the minimal set only: claude-code's auth is claude-code's.
+      const cmd = await supervisor.run("command", {
+        command: process.execPath,
+        args: ["-e", "console.log(JSON.stringify(process.env))"],
+        terminal: false,
+      });
+      const printed = cmd.events.flatMap((e) => (e.type === "output" && e.stream === "stdout" ? [e.data ?? ""] : []));
+      const childEnv = JSON.parse(printed.join("")) as Record<string, string>;
+      expect(childEnv.PATH).toBe(baseEnv.PATH);
+      expect(childEnv.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(childEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(childEnv.GITHUB_TOKEN).toBeUndefined();
+    } finally {
+      await supervisor.close();
+    }
+  });
+
+  test("allow passes named variables; drop still removes the runner's own", async () => {
+    const fake = fakeClaude([init(), result()], [init(), result()]);
+    const allowed = supervisorWith(fake, { env: { inherit: "minimal", allow: ["GITHUB_TOKEN"] }, baseEnv });
+    try {
+      await run(allowed);
+      expect(fake.calls[0]!.options.env).toMatchObject({ GITHUB_TOKEN: "test-github-token-not-real" });
+      expect(fake.calls[0]!.options.env!.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    } finally {
+      await allowed.close();
+    }
+    const dropped = supervisorWith(fake, { env: { inherit: "minimal", drop: ["ANTHROPIC_API_KEY"] }, baseEnv });
+    try {
+      await run(dropped);
+      expect(fake.calls[1]!.options.env!.ANTHROPIC_API_KEY).toBeUndefined();
+    } finally {
+      await dropped.close();
+    }
   });
 });

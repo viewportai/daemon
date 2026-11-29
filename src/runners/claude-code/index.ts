@@ -5,14 +5,16 @@ import { describeModule, withFunction } from "../../util/interop.js";
 import { startConversation } from "../agent/conversation.js";
 import { lazySdk, type SdkLoader } from "../agent/load.js";
 import type { Runner, RunnerIO, RunnerProcess, RunnerStartSpec } from "../types.js";
-import { claudeAuthProblem, readClaudeToken } from "./auth.js";
+import { claudeAuthProblem, claudeRunnerEnv, readClaudeToken } from "./auth.js";
 import { ClaudeEventMapper, resultError } from "./events.js";
 import { type ClaudeCodeOptions, parseClaudeCodeOptions } from "./options.js";
 import { sandboxedClaudeSpawn } from "./sandbox.js";
 
 export {
   CLAUDE_AUTH_FIX,
+  CLAUDE_RUNNER_ENV,
   claudeAuthProblem,
+  claudeRunnerEnv,
   claudeTokenPath,
   readClaudeToken,
   writeClaudeToken,
@@ -76,7 +78,12 @@ export function claudeCodeRunner(options: ClaudeCodeRunnerOptions = {}): Runner<
     preflight(context) {
       const problem = checkAuth ? claudeAuthProblem(context) : undefined;
       const token = readClaudeToken(context.daemonHome);
-      return { ...(problem ? { problem } : {}), ...(token ? { secrets: [token] } : {}) };
+      const env = claudeRunnerEnv(context.env);
+      return {
+        ...(problem ? { problem } : {}),
+        ...(token ? { secrets: [token] } : {}),
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
     },
     parseOptions: parseClaudeCodeOptions,
     async start(spec, io) {

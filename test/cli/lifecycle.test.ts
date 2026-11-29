@@ -210,6 +210,56 @@ describe("up and down in process", () => {
     expect(left).toEqual([]);
   });
 
+  // Runners need the child sandbox (or --child-isolation none); with a backend, this is the default `up` users run.
+  test.runIf(sandboxFor({ env: process.env }).available)(
+    "up passes agents a minimal environment: fake credentials stay out unless --env-allow names them",
+    async () => {
+      const secrets = {
+        AWS_SECRET_ACCESS_KEY: "fake-aws-secret-0123456789",
+        GITHUB_TOKEN: "fake-github-token-0123456789",
+        NPM_TOKEN: "fake-npm-token-0123456789",
+      };
+      const sessionEnv = async (flags: string[]) => {
+        const dir = await home();
+        const up = await cli(
+          ["up", "--json", "--home", dir, "--direct", "127.0.0.1:0", ...flags],
+          terminal(secrets, ENTRY),
+        );
+        expect(up.code, up.out + up.err).toBe(0);
+        closers.push(() => stopDaemon(dir));
+        const ran = await cli([
+          "run",
+          "--home",
+          dir,
+          "--",
+          process.execPath,
+          "-e",
+          "process.stdout.write(JSON.stringify(process.env))",
+        ]);
+        expect(ran.code, ran.err).toBe(0);
+        expect((await cli(["down", "--home", dir])).code).toBe(0);
+        return JSON.parse(ran.out) as Record<string, string>;
+      };
+      const minimal = await sessionEnv([]);
+      for (const [name, value] of Object.entries(secrets)) {
+        expect(minimal[name], name).toBeUndefined();
+        expect(JSON.stringify(minimal)).not.toContain(value);
+      }
+      expect(minimal.PATH).toBe(process.env.PATH);
+      expect(minimal.HOME).toBeDefined();
+      const allowed = await sessionEnv(["--env-allow", "GITHUB_TOKEN", "--env-allow", "NPM_TOKEN"]);
+      expect(allowed).toMatchObject({ GITHUB_TOKEN: secrets.GITHUB_TOKEN, NPM_TOKEN: secrets.NPM_TOKEN });
+      expect(allowed.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    },
+  );
+
+  test("--env-allow takes plain variable names only", async () => {
+    for (const bad of ["AWS_*", "A=B", "LD_PRELOAD", "VIEWPORT_DAEMON_RELAY_TOKEN"]) {
+      const ran = await cli(["up", "--home", "/nonexistent-vpd-home", "--env-allow", bad]);
+      expect({ bad, code: ran.code }).toEqual({ bad, code: EXIT.usage });
+    }
+  });
+
   // `--child-isolation home` is the startup failure only where no sandbox backend exists.
   test.runIf(!sandboxFor({ env: process.env }).available)(
     "up reports a child that exits during startup, with its exit code",

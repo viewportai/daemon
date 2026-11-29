@@ -23,6 +23,9 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   cwd, temp and runner state; persistence locations write-protected; deny-by-default executables, Mach services and
   unix sockets on macOS; PID and IPC namespaces on Linux; stop sweeps detached children; fails closed with the
   one-command fix. `sandbox.network: "none"` (`--sandbox-network none`) as an owner opt-in.
+- Child environment: the CLI (`serve`, `up`) passes agents a minimal environment (`MINIMAL_ENV_KEYS` and `LC_*`),
+  `--env-allow NAME` adds named variables, and `claude-code` sessions keep Claude Code's auth variables. The
+  library keeps inheriting everything by default; `EnvPolicy.allow` and `Runner.preflight` `env` are new.
 - Channel: Noise IK and IKpsk1 on WebCrypto, tested against the official vectors; single-use pairing links,
   full fingerprint confirmation, revocation.
 - Server (`serve`): local API on a 0600 Unix socket with a 0600 token, a direct WebSocket endpoint, offers, peers,

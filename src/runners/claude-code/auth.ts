@@ -60,6 +60,22 @@ export const CLAUDE_AUTH_ENV = [
   "CLAUDE_CODE_USE_FOUNDRY",
 ] as const;
 
+/**
+ * What claude-code sessions take from the daemon's environment whatever the env policy: the auth variables, plus
+ * where the API is (a gateway or proxy). Only claude-code's own children get them (`Runner.preflight` `env`).
+ */
+export const CLAUDE_RUNNER_ENV = [...CLAUDE_AUTH_ENV, "ANTHROPIC_BASE_URL"] as const;
+
+/** {@link CLAUDE_RUNNER_ENV} as set in `env`. */
+export function claudeRunnerEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of CLAUDE_RUNNER_ENV) {
+    const value = env[key];
+    if (value !== undefined && value.length > 0) out[key] = value;
+  }
+  return out;
+}
+
 export const CLAUDE_AUTH_FIX =
   "Claude Code is installed, but sandboxed sessions need their own login (your `claude` login does not carry " +
   "over): run `claude setup-token`, then `viewport-daemon claude-token` and paste the token (read from stdin, " +

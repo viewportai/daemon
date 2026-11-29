@@ -381,12 +381,14 @@ class SupervisorImpl implements Supervisor, SessionControl {
     const cwd = path.resolve(common.cwd ?? process.cwd());
     sandbox.checkCwd(cwd); // never $HOME, /, or a parent of a denied or protected root
     // Secrets every runner holds are scrubbed from all children; the starting runner may refuse (unauthenticated).
+    let runnerEnv: Readonly<Record<string, string>> = {};
     for (const r of this.#registry.all()) {
       const pre = r.preflight?.(this.#context(common.env));
       for (const secret of pre?.secrets ?? []) this.addSecret(secret);
       if (r === runner && pre?.problem) {
         throw new DaemonError("daemon.runner_unavailable", pre.problem, { details: { runner: runner.name } });
       }
+      if (r === runner && pre?.env) runnerEnv = pre.env;
     }
     const optional = <K extends keyof CommonStartOptions>(k: K) => (common[k] === undefined ? {} : { [k]: common[k] });
 
@@ -438,7 +440,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         }
         return (await this.get(created.sessionId))!;
       }
-      return await this.#launch(runner, info, parsed, common);
+      return await this.#launch(runner, info, parsed, common, runnerEnv);
     } finally {
       this.#reserved -= 1;
     }
@@ -450,7 +452,13 @@ class SupervisorImpl implements Supervisor, SessionControl {
     return n;
   }
 
-  async #launch(runner: AnyRunner, info: SessionInfo, options: unknown, common: CommonStartOptions): Promise<Session> {
+  async #launch(
+    runner: AnyRunner,
+    info: SessionInfo,
+    options: unknown,
+    common: CommonStartOptions,
+    runnerEnv: Readonly<Record<string, string>>,
+  ): Promise<Session> {
     const core = new SessionCore(info, {
       store: this.#store,
       clock: this.#clock,
@@ -482,6 +490,7 @@ class SupervisorImpl implements Supervisor, SessionControl {
         this.options.baseEnv ?? process.env,
         { ...this.options.env, secrets: [...(this.options.env?.secrets ?? []), ...this.#secrets] },
         common.env,
+        runnerEnv,
       ),
       sandbox: this.sandbox,
       clock: this.#clock,

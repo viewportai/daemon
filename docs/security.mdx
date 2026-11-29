@@ -23,12 +23,42 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless
   `localApprovals: true`. An answer that carries an `action_digest` must match the action, or it is refused; the
   digest is required only for an action too large to send inline. See [Approvals](./approvals.mdx).
-- **Child environment.** Every `VIEWPORT_*` variable is dropped. Any variable whose value contains a known secret is dropped, whatever its name
-  and wherever the secret sits in the value (`Authorization=Bearer <token>`, a URL with `?t=<token>`, a JSON blob):
-  `serve()` registers the local token and the relay token, `connectRelay()` registers its daemon and viewer
-  tokens, and `supervisor.addSecret()` adds your own. `env: { inherit: "minimal" }` keeps only a short allowlist. `LD_*` and `DYLD_*` in
-  `session.start.env` are refused.
+- **Child environment.** See [Child environment](#child-environment) below: the CLI passes agents a minimal
+  environment, the library inherits everything by default. Either way every `VIEWPORT_*` variable and every
+  variable holding a daemon secret is dropped, and `LD_*` and `DYLD_*` in `session.start.env` are refused.
 - **Store.** Records and logs are written atomically with 0600. One writer per home; the lock is never stolen.
+
+## Child environment
+
+**The `viewport-daemon` CLI (`serve` and `up`) passes agents a minimal environment.** A child gets only these
+variables from the daemon's environment, when they are set: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+`TEMP`, `TMP`, `LANG`, `LANGUAGE`, `LC_ALL` and every other `LC_*`, `TZ`, `TERM`, `COLORTERM`, `SSH_AUTH_SOCK`,
+`DISPLAY`, `XDG_RUNTIME_DIR`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR` (and `SystemRoot`, `ComSpec`,
+`PATHEXT` on Windows). This is `MINIMAL_ENV_KEYS`. Credentials you exported in the shell that started the daemon,
+such as `AWS_*`, `GITHUB_TOKEN`, `NPM_TOKEN` or a database URL, do not reach agents.
+
+Two ways to give an agent more:
+
+- `--env-allow NAME` on `serve` or `up` (repeatable, exact names) passes that variable from the daemon's
+  environment to every session, for example `--env-allow GITHUB_TOKEN` or `--env-allow HTTPS_PROXY`.
+- A session's own `env` (`session.start.env`, `viewport-daemon run --env NAME=value`, `env` in `supervisor.start()`)
+  sets variables for that session only. Prefer it for credentials one task needs.
+
+`claude-code` sessions also get the variables Claude Code authenticates with, from the daemon's environment:
+`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
+`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and `ANTHROPIC_BASE_URL`. Other runners never see them. The
+token stored with `viewport-daemon claude-token` is injected as before. Bedrock and Vertex need their cloud
+credentials too: pass them with `--env-allow` (for example `AWS_PROFILE`, `AWS_REGION`), knowing every session sees
+them.
+
+**The library (`createSupervisor()`) inherits the daemon's whole environment by default** (`env: { inherit: "all" }`),
+so an embedding program decides what its children see. Pass `env: { inherit: "minimal", allow: ["NAME"] }` for
+the CLI's behaviour. `drop` removes more names or patterns, and `set` adds fixed values.
+
+Under every policy, every `VIEWPORT_*` variable is dropped, and so is any variable whose value contains a known
+secret, whatever its name and wherever the secret sits in the value (`Authorization=Bearer <token>`, a URL with
+`?t=<token>`, a JSON blob): `serve()` registers the local token and the relay token, `connectRelay()` registers its
+daemon and viewer tokens, and `supervisor.addSecret()` adds your own.
 
 ## Child isolation
 
@@ -180,7 +210,8 @@ it up once:
    --clear` removes it.
 
 `ANTHROPIC_API_KEY` in the daemon's environment, Bedrock, Vertex and Foundry variables, and `apiKeyHelper` in your
-settings also work. Without any of them, `claude-code` reports `available: false` with this fix (`viewport-daemon
+settings also work (they reach claude-code sessions under the CLI's minimal environment too; see
+[Child environment](#child-environment)). Without any of them, `claude-code` reports `available: false` with this fix (`viewport-daemon
 status` and `viewport-daemon doctor` show it), and `session.start` fails with `daemon.runner_unavailable`.
 
 User-level MCP servers in `~/.claude.json` do not carry over either. Put the servers a project needs in its

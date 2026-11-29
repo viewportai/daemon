@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { takeEnvSecrets } from "../env.js";
+import { ENV_NAME, takeEnvSecrets } from "../env.js";
 import { isDaemonError } from "../errors.js";
 import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/atomic.js";
 import type { Logger } from "../logger.js";
@@ -127,6 +127,13 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     type: "boolean",
     description: "Also hide ~/.ssh, cloud CLI configs and other tool credentials from agents",
   },
+  "env-allow": {
+    type: "string",
+    multiple: true,
+    value: "<name>",
+    description:
+      "Also pass this variable from the daemon's environment to agents (repeatable). By default they get only PATH, HOME, locale, terminal and similar",
+  },
   "log-level": { type: "string", value: "<level>", description: "debug, info, warn or error (default info)" },
   "test-runners": {
     type: "boolean",
@@ -136,6 +143,8 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
 };
 
 const FORWARDED = Object.keys(DAEMON_FLAGS);
+/** Repeatable flags whose values are names, forwarded by `up` as given (the other repeatable flags are paths). */
+const NAME_LISTS = new Set(["sandbox-allow-mach", "env-allow"]);
 
 export interface DaemonConfig {
   name?: string;
@@ -157,6 +166,11 @@ export interface DaemonConfig {
     denyCredentials: boolean;
   };
   logLevel: "debug" | "info" | "warn" | "error";
+  /**
+   * What children inherit from the daemon's environment: always `"minimal"` from the CLI (MINIMAL_ENV_KEYS and LC_*),
+   * plus `allow` (`--env-allow`). claude-code sessions also get its auth variables.
+   */
+  env: { inherit: "minimal"; allow: string[] };
 }
 
 /** Exported for tests. */
@@ -179,6 +193,12 @@ export function daemonConfig(ctx: Context): DaemonConfig {
   }
   if (isolation !== undefined && isolation !== "home" && isolation !== "none") {
     throw usage("--child-isolation must be home or none.");
+  }
+  const envAllow = (ctx.flags["env-allow"] as string[] | undefined) ?? [];
+  for (const name of envAllow) {
+    if (!ENV_NAME.test(name)) throw usage(`--env-allow takes a variable name, not ${JSON.stringify(name)}.`);
+    if (/^(LD_|DYLD_)/.test(name)) throw usage(`--env-allow ${name}: LD_* and DYLD_* never reach a child.`);
+    if (/^VIEWPORT_/i.test(name)) throw usage(`--env-allow ${name}: VIEWPORT_* variables never reach a child.`);
   }
   const level = str(ctx, "log-level") ?? "info";
   if (!["debug", "info", "warn", "error"].includes(level))
@@ -230,6 +250,7 @@ export function daemonConfig(ctx: Context): DaemonConfig {
       denyCredentials: bool(ctx, "sandbox-deny-credentials"),
     },
     logLevel: level as DaemonConfig["logLevel"],
+    env: { inherit: "minimal", allow: [...new Set(envAllow)] },
   };
 }
 
@@ -413,6 +434,7 @@ export const serveCommand: Command = {
       logger,
       runners: testRunners(withTestRunners),
       sandbox: config.sandbox,
+      env: config.env,
     });
     let server: DaemonServer;
     try {
@@ -547,8 +569,9 @@ export const upCommand: Command = {
         const value = ctx.flags[name];
         if (value === undefined) return [];
         if (value === true) return [`--${name}`];
-        // Paths are resolved here, since the child runs in the home.
-        if (Array.isArray(value)) return value.flatMap((v) => [`--${name}`, path.resolve(io.cwd, v)]);
+        // Paths are resolved here, since the child runs in the home. Names (Mach services, variables) are not paths.
+        if (Array.isArray(value))
+          return value.flatMap((v) => [`--${name}`, NAME_LISTS.has(name) ? v : path.resolve(io.cwd, v)]);
         return [`--${name}`, name.endsWith("-file") ? path.resolve(io.cwd, value as string) : (value as string)];
       });
       const [program, ...lead] = io.entry;

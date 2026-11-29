@@ -90,6 +90,39 @@ describe("env", () => {
     const env = childEnv(base, { inherit: "minimal", drop: ["HOME", /^NOPE/], set: { A: "1", B: "1" } }, { B: "2" });
     expect(env).toEqual({ PATH: "/bin", A: "1", B: "2" });
   });
+
+  test("minimal keeps LC_*, allow and the runner's env; VIEWPORT_*, secrets and drop still win", () => {
+    const base = {
+      PATH: "/bin",
+      LC_MESSAGES: "C",
+      LC_lower: "x",
+      GITHUB_TOKEN: "gh",
+      AWS_SECRET_ACCESS_KEY: "aws",
+      VIEWPORT_X: "1",
+      WITH_SECRET: "a-daemon-secret-here",
+    };
+    const policy = { inherit: "minimal" as const, allow: ["GITHUB_TOKEN", "VIEWPORT_X", "WITH_SECRET"] };
+    const env = childEnv(
+      base,
+      { ...policy, secrets: ["daemon-secret"], drop: ["NOPE"] },
+      {},
+      {
+        ANTHROPIC_API_KEY: "k",
+        VIEWPORT_Y: "1",
+        NOPE: "1",
+        LEAK: "daemon-secret",
+      },
+    );
+    expect(env).toEqual({ PATH: "/bin", LC_MESSAGES: "C", GITHUB_TOKEN: "gh", ANTHROPIC_API_KEY: "k" });
+    // "all" (the library default) inherits everything but VIEWPORT_* and secret-holding values.
+    expect(childEnv(base, { secrets: ["daemon-secret"] })).toEqual({
+      PATH: "/bin",
+      LC_MESSAGES: "C",
+      LC_lower: "x",
+      GITHUB_TOKEN: "gh",
+      AWS_SECRET_ACCESS_KEY: "aws",
+    });
+  });
 });
 
 describe("ids and clocks", () => {

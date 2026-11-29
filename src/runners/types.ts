@@ -119,9 +119,15 @@ export interface Runner<O = Record<string, unknown>> {
   /**
    * Checked before a session exists: a returned `problem` fails `start` with `daemon.runner_unavailable`. `secrets`
    * are daemon secrets this runner holds (scrubbed from every child environment except where the runner injects
-   * them through its sandbox state).
+   * them through its sandbox state). `env` holds variables from the daemon's environment that this runner's own
+   * sessions need (claude-code: its auth variables): they reach this runner's children even under
+   * `inherit: "minimal"`, and never another runner's.
    */
-  preflight?(context: RunnerContext): { problem?: string; secrets?: readonly string[] };
+  preflight?(context: RunnerContext): {
+    problem?: string;
+    secrets?: readonly string[];
+    env?: Readonly<Record<string, string>>;
+  };
   /** Validate runner options before a session exists. Throw `daemon.invalid_request`. */
   parseOptions?(options: Record<string, unknown>): O;
   start(spec: RunnerStartSpec<O>, io: RunnerIO): Promise<RunnerProcess>;

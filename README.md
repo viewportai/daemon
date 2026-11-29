@@ -276,6 +276,12 @@ Known gaps, stated plainly:
 - **Credentials are readable by default**, including your `~/.ssh` private keys and cloud and tool credentials
   (write-protected, not hidden). Set `sandbox.denyCredentials: true` to deny reading them. Agents can also edit
   anything under their cwd, including `.git/config`.
+- **Agents see part of the daemon's environment.** `viewport-daemon serve` and `up` pass only a minimal set
+  (`PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `LANG` and `LC_*`, `TERM` and similar; the full list is in
+  [docs/security.mdx](docs/security.mdx#child-environment)), plus Claude Code's own auth variables to `claude-code`
+  sessions. Anything you name with `--env-allow NAME` reaches every session, so prefer a session's own `env` for a
+  credential one task needs. The library is different: `createSupervisor()` inherits the whole environment unless
+  you pass `env: { inherit: "minimal" }`, so `AWS_*`, `GITHUB_TOKEN` and the like reach its children.
 - **macOS command lines are visible**: a child can read the argv of your other processes, the daemon's included
   (no PID isolation; `KERN_PROCARGS2`), though not their environment. Never put a secret in a command line.
 
