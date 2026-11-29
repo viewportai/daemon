@@ -48,7 +48,7 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   through `canUseTool`, multi-turn resume).
 - Child sandbox (built, under review), on by default (`child_isolation: "home"`): `sandbox-exec` on macOS and
   bubblewrap on Linux. Deny roots for the daemon, Console and viewer homes and browser profiles; writes only to the
-  cwd, temp and runner state; persistence locations write-protected; deny-by-default executables, Mach services and
+  cwd, the spawn's own temp dir and runner state; no terminal device but the session's own; persistence locations write-protected; deny-by-default executables, Mach services and
   unix sockets on macOS; PID and IPC namespaces on Linux; stop sweeps detached children; fails closed with the
   one-command fix. `sandbox.network: "none"` (`--sandbox-network none`) as an owner opt-in.
 - Child environment: the CLI (`serve`, `up`) passes agents a minimal environment (`MINIMAL_ENV_KEYS` and `LC_*`),
@@ -70,6 +70,26 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   sequential ids, an in-process relay and vitest matchers.
 - JSON Schemas for every wire message in `spec/schemas`, seven keyless examples, docs and a security model with
   its known gaps.
+
+### Changed (sandbox behavior)
+
+- Temp is private per spawn. Each sandboxed spawn gets its own `vpd-sess-<pid>-XXXXXX` dir (0700), with `TMPDIR`,
+  `TMP` and `TEMP` pointing at it (on Linux it is bound at `/tmp` and `TMPDIR` is `/tmp`), removed when the spawn
+  ends. The shared `$TMPDIR`, `/tmp` and `/private/tmp` are no longer writable by agents: a shared temp let an agent
+  plant code in caches such as tsx's `$TMPDIR/tsx-<uid>` that your next unsandboxed run executed. Tools that write a
+  hard-coded `/tmp/...` path fail on macOS. Two sessions no longer see each other's temp files.
+- Terminal devices: agents can no longer open your other terminals. On macOS the profile allowed writes to all of
+  `/dev` and reads by default, so a child could read keystrokes from another `/dev/ttys*` and inject escape
+  sequences or fake prompts into it. Now only `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`,
+  `/dev/dtracehelper` and `/dev/fd/*` are writable, every tty and pty node is denied, and a terminal session gets
+  back only its own pty slave and `/dev/tty`. Pipe sessions and Claude Code get no terminal device. Linux was not
+  affected (bwrap's fresh devpts) and now has a test for it. On macOS, tmux, `script` and expect cannot create a
+  pseudo-terminal inside the sandbox.
+- Killed daemons' `vpd-mark-<pid>-*` and `vpd-sess-<pid>-*` dirs are removed at the next start once their pid is
+  gone and they have not changed for an hour. Marker dirs from earlier builds (`vpd-mark-XXXXXX`, no pid) are left
+  alone; remove them by hand.
+- The Linux relay's status file moved from the shared `vpd-exit-<uid>-<key>` dir into the spawn's temp dir. Old
+  `vpd-exit-*` dirs can be removed by hand while no daemon runs.
 
 ### Known limits
 

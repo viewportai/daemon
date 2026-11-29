@@ -126,10 +126,28 @@ running when the Console pairs keep the policy they started with; pair the Conso
 restart them. `hello.isolation` lists the real paths of the deny roots that hold viewer and Console secrets, so a
 Console can check its own home is there. Library users call `server.addConsoleHome(dir)`.
 
-Children can write only to the session's `cwd`, the OS temp directory (`$TMPDIR`, `/tmp` and macOS's per-user temp
-dir), the runner's state and
-anything you add with `sandbox.allowWrite`. `/dev/null` and the terminal keep working. State paths come from the
-daemon's own environment, never from `session.start.env`.
+Children can write only to the session's `cwd`, the spawn's own temp dir, the runner's state and anything you add
+with `sandbox.allowWrite`. State paths come from the daemon's own environment, never from `session.start.env`.
+
+Each spawn gets a private temp dir, `vpd-sess-<daemon pid>-XXXXXX` (0700) in the daemon's temp dir, and `TMPDIR`,
+`TMP` and `TEMP` point at it. On macOS it is the only writable temp location; on Linux it is bound at `/tmp` and
+`TMPDIR` is `/tmp`. The shared temp dirs (`$TMPDIR`, `/tmp`, `/private/tmp`, macOS's per-user temp dir) are not
+writable: tools keep executable caches there (tsx's `$TMPDIR/tsx-<uid>`, compilers, package managers), and a
+sandboxed agent that could plant code in one would run it as you on your next unsandboxed run. The daemon removes
+the dir, by its exact path, when the spawn ends; a daemon that was killed leaves it behind, and the next daemon
+removes it once its pid is gone and it has not changed for an hour. A tool that writes to a hard-coded `/tmp/...`
+path fails on macOS; on Linux it writes the private `/tmp`.
+
+Devices: children may write `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/dtracehelper` and their
+own descriptors (`/dev/fd/N`, `/dev/stdout`). No terminal device is reachable except the session's own pty: every
+other `/dev/ttys*`, `/dev/tty*` and `/dev/pty*` is another terminal of yours (a Terminal tab, an ssh session, tmux),
+and a child that could open one could read its keystrokes or write escape sequences and fake prompts into it. On
+macOS the profile denies them for reads and writes; a terminal session gets its own slave (by path, so `tty` and
+tools that open `ttyname(0)` work) and `/dev/tty` back. Pipe sessions and the Claude Code spawn have no controlling
+terminal and get no terminal device, `/dev/tty` included. On Linux bwrap mounts a fresh `/dev` with its own devpts
+instance, so no host terminal exists inside; a terminal session reaches its pty through its inherited descriptors
+and `/dev/tty`. Programs that create a new pseudo-terminal inside the sandbox (tmux, `script`, expect) do not work
+on macOS.
 
 Some places that run code later, outside the sandbox, are write-protected whatever the cwd or `allowWrite` says:
 shell startup files (`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile`, `.profile`, `~/.config/fish`),
@@ -182,12 +200,13 @@ protects both a symlink's own path and its target.
 macOS runs every child under a generated `sandbox-exec` profile. File reads stay allow-default with the deny roots
 above. Every other category that has led to an escape is deny-by-default with an allowlist:
 
-- **Writes**: only the cwd, temp and runner state by default, plus the owner's `sandbox.allowWrite` entries.
+- **Writes**: only the cwd, the spawn's own temp dir and runner state by default, plus the owner's
+  `sandbox.allowWrite` entries, and the devices listed above.
 - **Executables** run only from the system roots (`/bin`, `/sbin`, `/usr`, `/System`, the Xcode tools, Homebrew, the
   Nix store), toolchain managers under your home (rustup, pyenv, nvm, the claude CLI's versions and others), the
-  daemon's PATH and its bin prefixes, the daemon's own Node and its `node_modules`, the cwd and temp, and
-  `sandbox.allowExec`. A program the child writes runs in the same sandbox, which is why the cwd and temp stay
-  allowed. This blocks starting other installed programs: apps outside `/System`, downloads, other checkouts.
+  daemon's PATH and its bin prefixes, the daemon's own Node and its `node_modules`, the cwd and the spawn's own
+  temp dir, and `sandbox.allowExec`. A program the child writes runs in the same sandbox, which is why the cwd and
+  its temp dir stay allowed. This blocks starting other installed programs: apps outside `/System`, downloads, other checkouts.
 - **Mach services**: only nine exact names, each with its reason, such as directory lookups, FSEvents, TLS trust
   evaluation and logging. System services act outside the sandbox: LaunchServices opens apps, cfprefsd writes
   preferences that run code later, SecurityServer hands out keychain items. Add names with
@@ -284,7 +303,8 @@ environment is passed through as is, since the daemon already loaded whatever it
 | --- | --- | --- |
 | Backend | `/usr/bin/sandbox-exec` with a generated profile | `bwrap` (bubblewrap) |
 | Read and write deny | profile `deny file-read* file-write*` on each real path, plus `network-outbound` to unix sockets under it | an empty read-only tmpfs mounted over each root (`/dev/null` over a file) |
-| Write allowlist | `deny file-write*` everywhere, then allow the roots and `/dev` | `/` bound read-only, then `--bind` for each root |
+| Write allowlist | `deny file-write*` everywhere, then allow the roots, the spawn's temp dir and six device paths | `/` bound read-only, the spawn's temp dir at `/tmp`, then `--bind` for each root |
+| Terminals | every tty and pty node denied for reads and writes; a terminal session's own slave and `/dev/tty` allowed back | a fresh `/dev` with its own devpts: no host terminal exists inside |
 | Parents of roots | write denied on each exact path | bound onto themselves (mount points cannot be renamed) |
 | Missing roots | path rules cover a root created later | daemon roots created 0700; others hidden by shadowing their parent |
 | Executables | deny-by-default, allowlisted roots | anything readable (setuid disabled by `no_new_privs`) |
@@ -295,7 +315,13 @@ environment is passed through as is, since the daemon already loaded whatever it
 | Lifetime | `sandbox-exec` execs the command (same pid); stop sweeps the spawn's sandbox | `--die-with-parent`; a Node relay reports the command's real exit |
 
 Every rule uses real paths, so `/tmp` is `/private/tmp` on macOS and a symlinked home resolves. A deny rule always
-wins over an allow rule, even when a deny root sits inside the temp directory.
+wins over an allow rule.
+
+A terminal session on macOS starts through a short `bash -p` step inside its new pty: it asks the kernel for the
+pty's name (`/usr/bin/tty` on fd 0), accepts only `/dev/ttys<digits>`, writes it into the profile and execs
+`sandbox-exec`, so the pid stays the same. The slave is allocated by node-pty during the spawn, after the profile is
+written, so it cannot be known earlier. `bash -p` ignores `BASH_ENV`, `ENV`, `SHELLOPTS` and functions in the
+session's environment, so that environment cannot run code in this step, outside the sandbox.
 
 On Linux a deny root that does not exist yet stays hidden if it is created while a child runs. The daemon creates its
 own roots (the daemon home and `~/.viewport/viewer`) 0700 before spawning. A missing root inside a writable tree
@@ -309,7 +335,7 @@ bwrap and the command and records the real code or signal. Stop and interrupt si
 the launcher's process group, and the relay forwards them. Without a terminal the command runs in its own process
 group, so each signal reaches it exactly once, through the relay. A signal that lands while the relay is still
 starting keeps the command from starting at all. If the relay exits early, it kills the command. The recorded status is **advisory**: the relay writes it in the
-writable temp dir, so a sandboxed command can misreport how it ended, just as it chooses its own exit code. The
+spawn's own temp dir (its `/tmp`), so a sandboxed command can misreport how it ended, just as it chooses its own exit code. The
 daemon reads it after the process has ended, without following symlinks or blocking on a FIFO, reads at most
 1 KiB with a strict schema, and falls back to the raw exit. Nothing depends on the label: session status, approvals
 and cleanup are decided by the daemon alone.
@@ -386,10 +412,13 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
   `core.fsmonitor` and `core.hooksPath` run a program on the next `git status`, including the one your shell prompt
   runs when you `cd` into the project. Review `.git/config` (and `.git/hooks`) after an agent session in a repo
   you care about.
-- **Temp and runner state.** Both are writable and shared. On macOS `/tmp` is shared with every process of your user.
-  The daemon's Claude Code config dir is writable by its sessions, so one session can shape the next sandboxed
-  one (transcripts, todos, skills, agents). Its `settings.json` is recreated read-only at every spawn, and hooks,
-  allow rules and MCP servers written there do not apply. It never reaches your own `claude`.
+- **Runner state.** The daemon's Claude Code config dir is writable by its sessions, so one session can shape the
+  next sandboxed one (transcripts, todos, skills, agents). Its `settings.json` is recreated read-only at every spawn,
+  and hooks, allow rules and MCP servers written there do not apply. It never reaches your own `claude`. Temp is
+  private per spawn; shared temp is read-only.
+- **Leftovers after a failed sweep.** On macOS without the kernel sweep (no Command Line Tools python3), a process
+  that left the session's process group can outlive the session and keep writing its temp dir, even recreating it
+  after the daemon removed it. Nothing else runs from there.
 - **Credentials listed above**, and on Linux a Secret Service reached over an abstract D-Bus address.
 - **Linux abstract unix sockets**, and sockets created after the spawn, under `network: "host"`. bwrap cannot
   filter them without a network namespace, which also cuts TCP. A server listening on an abstract address (some

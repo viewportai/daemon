@@ -46,8 +46,16 @@ Beyond that:
   but the check compares against `os.homedir()` (the passwd entry), not `$HOME`. With `$HOME` pointing elsewhere,
   `console_home` could name `$HOME` or a parent of it, which would deny every session's cwd under it. The local
   socket (owner only) is the only way to set it.
+- **Controller env reaches Claude Code.** `session.start` `env` from a remote controller is passed to the Claude
+  Code process. Controllers are trusted, but variables that change Claude Code's behavior (its settings, model,
+  endpoints, tool behavior) pass through with only `LD_*` and `DYLD_*` refused.
+- **`allowedTools` re-enables skills' `allowed-tools`.** When a controller passes `allowedTools`, the
+  `allowed-tools` grants in skills apply again, and the daemon's Claude Code config dir, including `skills/`, is
+  writable by its sessions: one session can write a skill whose grants a later session with `allowedTools` honors.
+  Do not pass `allowedTools` to sessions whose earlier sessions you did not trust.
 - **The session env reaches launchers before the sandbox exists.** `session.start` `env` is applied to `/bin/sh`
-  and bwrap on Linux, and to node-pty's `spawn-helper` on macOS, before they enter the sandbox. Only `LD_*` and
+  and bwrap on Linux, and to node-pty's `spawn-helper` and the terminal step (`bash -p`, which ignores `BASH_ENV`,
+  `ENV`, `SHELLOPTS` and imported functions) on macOS, before they enter the sandbox. Only `LD_*` and
   `DYLD_*` are refused. Variables such as `BASH_ENV`, `ENV` or `IFS` reach those launchers. Only a controller or the
   owner can start sessions, and a controller can already run any command inside the sandbox.
 - **macOS stop-sweep pid reuse.** On macOS, stop sweeps a session's detached children by listing pids, then sending
