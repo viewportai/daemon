@@ -871,6 +871,48 @@ describe("sandboxFor", () => {
     expect(linux(path.join(home, "proj"))).toContain(`--ro-bind ${pkg} ${pkg}`);
   });
 
+  test("an installed package (global npm prefix or a project's node_modules) is read-only whole to a session elsewhere", () => {
+    const dir = tmp(); // under temp, a writable root: so the protection, not the write allowlist, is what holds
+    const home = path.join(dir, "home");
+    const cwd = path.join(home, "proj");
+    fs.mkdirSync(cwd, { recursive: true });
+    for (const pkg of [
+      path.join(dir, "prefix", "lib", "node_modules", "@viewportai", "daemon"),
+      path.join(dir, "other-app", "node_modules", "@viewportai", "daemon"),
+    ]) {
+      fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+      const base = { homes: [home], env: { HOME: home }, install: [], packageRoot: pkg };
+      const profile = sandboxFor({ ...base, platform: "darwin", probe: ok }).wrap({
+        command: "c",
+        args: [],
+        env: {},
+        cwd,
+      }).args[1]!;
+      const protect = profile.slice(profile.indexOf("(deny file-write*\n"));
+      expect(protect.slice(0, protect.indexOf("\n(")), pkg).toContain(`(subpath "${pkg}")`);
+      const linux = sandboxFor({
+        ...base,
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+      }).wrap({
+        command: "c",
+        args: [],
+        env: {},
+        cwd,
+      });
+      const args = linux.args.join(" ");
+      expect(args, pkg).toContain(`--ro-bind ${pkg} ${pkg}`);
+      expect(args.indexOf(`--ro-bind ${pkg} ${pkg}`)).toBeGreaterThan(args.indexOf("--bind ")); // after the writable binds
+      linux.release?.();
+      // And it is no cwd: the package itself, or anything inside it.
+      expect(() => sandboxFor({ ...base, platform: "darwin", probe: ok }).checkCwd(path.join(pkg, "dist"))).toThrow(
+        /the daemon's own package/,
+      );
+    }
+  });
+
   test("the default package root is this checkout: its dist, node_modules and package.json are protected", () => {
     const home = path.join(tmp(), "home");
     fs.mkdirSync(home);
