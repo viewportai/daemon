@@ -995,16 +995,22 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (isDirectory(p) === undefined) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
     }
     const writable = (p: string) => write.some((w) => within(p, w));
+    // The host's `/tmp` is out of sight: the spawn's own dir is mounted there. A rule for a path under it would only
+    // make bwrap create stub mount points in that dir, which the child could then rename; it needs none. Writable
+    // binds under it (a project in /tmp) are mounted on top as usual.
+    const hostTmp = real("/tmp");
+    const unseen = (p: string) => within(p, hostTmp) && !writable(p);
     const shadowed = new Set<string>();
     const deny: { path: string; directory: boolean }[] = [];
     for (const d of denied) {
+      if (unseen(d)) continue;
       const directory = isDirectory(d);
       if (directory !== undefined) {
         deny.push({ path: d, directory });
         continue;
       }
       const parent = ancestorsOf(d).find((a) => isDirectory(a));
-      if (!parent || parent === "/") continue;
+      if (!parent || parent === "/" || unseen(parent)) continue;
       if (writable(parent)) {
         fs.mkdirSync(d, { recursive: true, mode: 0o700 });
         deny.push({ path: d, directory: true });
@@ -1027,14 +1033,16 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const allowed = new Set(socketAllow.map((a) => a.path));
     const isAllowed = (p: string) => allowed.has(p) || socketAllow.some((a) => a.directory && within(p, a.path));
     const hides = socketHides;
-    const rebind: string[] = [];
+    // Allowlisted sockets in the host's /tmp (ssh-agent's /tmp/ssh-*/agent.N) are bound into the private one.
+    const rebind: string[] = [...allowed].filter((a) => unseen(a) && exists(a));
     const hidden = (p: string) => deny.some((d) => within(p, d.path));
     for (const dir of uniqueReal(hides.dirs, realpath)) {
-      if (isDirectory(dir) !== true || hidden(dir) || write.some((w) => within(w, dir))) continue;
+      if (unseen(dir) || isDirectory(dir) !== true || hidden(dir) || write.some((w) => within(w, dir))) continue;
       deny.push({ path: dir, directory: true });
       rebind.push(...[...allowed].filter((a) => within(a, dir) && exists(a)));
     }
     for (const file of uniqueReal(hides.files, realpath)) {
+      if (unseen(file)) continue;
       if (exists(file) && !hidden(file) && !isAllowed(file)) deny.push({ path: file, directory: false });
     }
     // `/tmp` is the spawn's own dir inside the sandbox: only the other temp roots still show the host's sockets.
@@ -1055,7 +1063,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       deny.push({ path: dir, directory: true });
     }
     for (const socket of scans.flatMap((r) => r.sockets)) {
-      if (!hidden(socket) && !isAllowed(socket)) deny.push({ path: socket, directory: false });
+      if (!unseen(socket) && !hidden(socket) && !isAllowed(socket)) deny.push({ path: socket, directory: false });
     }
     const prefixFiles = uniqueReal(prefixes, realpath).filter(exists);
     const binds = outermost([...write, ...prefixFiles]).filter(exists);

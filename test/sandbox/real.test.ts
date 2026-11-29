@@ -1160,7 +1160,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     });
     await new Promise((resolve) => child.once("close", resolve));
     expect(out.split("\n").filter(Boolean)).toEqual([config, "w1"]);
-    expect(fs.readFileSync(path.join(config, "settings.json"), "utf8")).toBe('{"seeded":true}');
+    expect(JSON.parse(fs.readFileSync(path.join(config, "settings.json"), "utf8"))).toEqual({ seeded: true });
     expect(fs.readFileSync(path.join(realHome, ".claude.json"), "utf8")).toBe("{}");
   });
 
@@ -1380,8 +1380,10 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   });
 
   test("a terminal session still uses its own pty, by path and as /dev/tty; /dev/null and urandom work everywhere", async () => {
-    const devices =
-      "echo x > /dev/null && head -c 8 /dev/urandom | wc -c | tr -d ' ' && head -c 4 /dev/zero | wc -c | tr -d ' ' && echo fd > /dev/stdout";
+    // `/dev/stdout` is checked only on macOS: on Linux it opens /proc/self/fd/1, which fails with ENXIO when stdout is
+    // libuv's socketpair (pipe sessions), a property of the pipe, not of the sandbox.
+    const stdout = process.platform === "darwin" ? "echo fd > /dev/stdout" : "echo fd >&1";
+    const devices = `echo x > /dev/null && head -c 8 /dev/urandom | wc -c | tr -d ' ' && head -c 4 /dev/zero | wc -c | tr -d ' ' && ${stdout}`;
     const piped = await sh(`${devices}; (echo t > /dev/tty) 2>/dev/null && echo DEVTTY-OK; echo end`);
     expect(piped.out).toBe("8\n4\nfd\nend\n"); // no terminal at all over pipes
     if (!(await loadNodePty())) return;

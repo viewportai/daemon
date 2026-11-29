@@ -639,7 +639,7 @@ describe("sandboxFor", () => {
     },
   );
 
-  testOutsideTemp("Linux: a missing deny root is hidden even if created later (shadowed parent or placeholder)", () => {
+  testOutsideTemp("Linux: a missing deny root is hidden even if created later (shadowed parent)", () => {
     const home = tmp(process.cwd());
     const cwd = tmp(process.cwd());
     fs.mkdirSync(path.join(home, ".config", "other"), { recursive: true });
@@ -656,8 +656,7 @@ describe("sandboxFor", () => {
     });
     const { command, args, release } = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
     expect(command).toBe("/bin/sh");
-    created.push(path.dirname(args[args.indexOf("-e") + 2]!));
-    release?.();
+    release?.(); // removes the spawn's own temp dir (the relay's status file lives there, at /tmp inside)
     const joined = args.join(" ");
     const config = path.join(home, ".config");
     // ~/.config exists but google-chrome does not: ~/.config is shadowed, its entries bound back as they were.
@@ -668,10 +667,50 @@ describe("sandboxFor", () => {
     // ~/.mozilla is missing and its parent is the home: the home is shadowed (bound back, never made writable).
     expect(joined).toContain(`--tmpfs ${home} `);
     expect(joined.indexOf(`--tmpfs ${home} `)).toBeLessThan(joined.indexOf(`--tmpfs ${config} `));
-    // A missing root inside a writable tree gets a 0700 placeholder that is then hidden.
-    const realConsole = path.join(fs.realpathSync(path.dirname(consoleHome)), "c");
-    expect(fs.statSync(realConsole).mode & 0o777).toBe(0o700);
-    expect(joined).toContain(`--tmpfs ${realConsole} --remount-ro ${realConsole}`);
+    // A missing root in the shared temp: temp is no write root, so no placeholder is made. Its nearest existing
+    // parent is shadowed; under the host's /tmp, which the child never sees (its own dir is mounted there), no rule
+    // is needed at all, and none is added (a stub mount point would be renamable in the private /tmp).
+    expect(fs.existsSync(path.dirname(consoleHome))).toBe(false);
+    const realTmp = fs.realpathSync(os.tmpdir());
+    const hostTmp = fs.realpathSync("/tmp");
+    if (realTmp === hostTmp || realTmp.startsWith(`${hostTmp}/`)) {
+      expect(joined).not.toContain(`--tmpfs ${realTmp} `);
+      expect(args.filter((a) => a.startsWith(`${hostTmp}/`))).toEqual([]);
+    } else {
+      expect(joined).toContain(`--tmpfs ${realTmp} `);
+    }
+  });
+
+  testOutsideTemp("Linux: nothing is mounted under the host's /tmp but writable binds and allowlisted sockets", () => {
+    const home = tmp(process.cwd());
+    const cwd = tmp(process.cwd());
+    const hostTmp = fs.realpathSync("/tmp");
+    const agentDir = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "vpd-sbx-agent-")));
+    created.push(agentDir);
+    const agent = path.join(agentDir, "agent.1");
+    fs.writeFileSync(agent, ""); // stands in for ssh-agent's socket: only its path matters to the argv
+    const missing = path.join("/tmp", `vpd-sbx-nothere-${process.pid}`, "deny");
+    const sandbox = sandboxFor({
+      platform: "linux",
+      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+      homes: [home],
+      env: { HOME: home, SSH_AUTH_SOCK: agent, VIEWPORT_CONSOLE_HOME: missing },
+      denyRead: [path.join(agentDir, "secret")],
+      install: [],
+      packageRoot: null,
+    });
+    const w = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
+    try {
+      const argv = w.args;
+      const under = argv.flatMap((a, i) => (a.startsWith(`${hostTmp}/`) ? [`${argv[i - 1]} ${a}`] : []));
+      // The ssh-agent socket goes in as a bind (bwrap adds it to the private /tmp); nothing else names the host /tmp.
+      expect(under.filter((x) => !x.startsWith("--bind ") && !x.startsWith(`${agent} `))).toEqual([]);
+      expect(argv.join(" ")).toContain(`--bind ${agent} ${agent}`);
+      expect(argv.join(" ").indexOf(`--bind ${agent} ${agent}`)).toBeGreaterThan(argv.indexOf("/tmp"));
+      expect(fs.existsSync(path.dirname(missing))).toBe(false);
+    } finally {
+      w.release?.();
+    }
   });
 
   testOutsideTemp(

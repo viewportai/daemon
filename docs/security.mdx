@@ -136,7 +136,8 @@ writable: tools keep executable caches there (tsx's `$TMPDIR/tsx-<uid>`, compile
 sandboxed agent that could plant code in one would run it as you on your next unsandboxed run. The daemon removes
 the dir, by its exact path, when the spawn ends; a daemon that was killed leaves it behind, and the next daemon
 removes it once its pid is gone and it has not changed for an hour. A tool that writes to a hard-coded `/tmp/...`
-path fails on macOS; on Linux it writes the private `/tmp`.
+path fails on macOS; on Linux it writes the private `/tmp`. On Linux nothing of the host's `/tmp` is visible except
+allowlisted sockets there (ssh-agent's `/tmp/ssh-*/agent.N`), which are bound into the private `/tmp`.
 
 Devices: children may write `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/dtracehelper` and their
 own descriptors (`/dev/fd/N`, `/dev/stdout`). No terminal device is reachable except the session's own pty: every
