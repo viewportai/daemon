@@ -1937,7 +1937,22 @@ describe("removal and the stop sweep cannot be turned against you", () => {
       start,
     }));
     const kernel = rows.map((r) => r.pid);
-    const plan = planSweep({ rows, record: undefined, kernel, startedAt: after, uid: 501, self: 1 });
+    // The rest of the user's processes, older than the spawn: the attributed set stays a plausible minority.
+    const rest = Array.from({ length: 400 }, (_, i) => ({
+      pid: 5000 + i,
+      ppid: 1,
+      pgid: 5000 + i,
+      uid: 501,
+      start: "Sun Nov 29 14:00:00 2026",
+    }));
+    const plan = planSweep({
+      rows: [...rows, ...rest],
+      record: undefined,
+      kernel,
+      startedAt: after,
+      uid: 501,
+      self: 1,
+    });
     expect(plan.aborted).toBe(false);
     expect(plan.targets.sort()).toEqual(kernel.sort());
     // Another uid, or a process older than the spawn, is never a target; an older one means the check is broken.
@@ -1950,7 +1965,7 @@ describe("removal and the stop sweep cannot be turned against you", () => {
       self: 1,
     });
     expect(other.targets).toEqual([]);
-    const old = [...rows, { pid: 9, ppid: 1, pgid: 9, uid: 501, start: "Sun Nov 29 14:00:00 2026" }];
+    const old = [...rows, ...rest, { pid: 9, ppid: 1, pgid: 9, uid: 501, start: "Sun Nov 29 14:00:00 2026" }];
     const broken = planSweep({
       rows: old,
       record: undefined,

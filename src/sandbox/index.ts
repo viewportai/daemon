@@ -65,11 +65,20 @@ export const SWEEP_CAP = 64;
 /** At most this many snapshot-and-kill rounds per stop sweep. */
 export const SWEEP_ROUNDS = 20;
 
+/** A stop sweep never signals more processes than this at once: a larger attributed set is implausible. */
+export const SWEEP_SANITY_MAX = 512;
+
 export interface SweepPlan {
   /** What to SIGKILL. */
   targets: number[];
-  /** True when the kernel match looked broken (it matched a process older than the spawn): only known descendants. */
+  /**
+   * True when the sweep stopped instead of killing what it matched: the kernel match looked broken (it matched a
+   * process older than the spawn), or the attributed set is implausibly large ({@link SWEEP_SANITY_MAX}, or more than
+   * half of this uid's processes). `targets` is then what is still safe to kill (see {@link planSweep}).
+   */
   aborted: boolean;
+  /** Why it stopped, when aborted. */
+  reason?: "older-than-spawn" | "implausible";
   /** The full set that was refused, when aborted. */
   wouldSignal: number[];
   /** Matches that started before the spawn and are not known descendants. */
@@ -77,13 +86,21 @@ export interface SweepPlan {
 }
 
 /**
- * The macOS stop sweep's decision, from one process table snapshot. Targets are known
- * descendants (recorded by ancestry, still the same process, owned by `uid`) plus kernel matches (`kernel`: marker
- * denied, control allowed) owned by `uid` that are known descendants or started at or after `startedAt`. Group
- * membership never selects a process. There is no cap on how many: a process that is attributed to this spawn by
- * the kernel, started after it and runs as `uid` is always a target, so an agent cannot disable the sweep by
- * starting many processes. Only a kernel match that started earlier and is not known (which no process of this
- * spawn can be: it means the check itself is broken) aborts to known descendants.
+ * The macOS stop sweep's decision, from one process table snapshot. Group membership never selects a process, and
+ * nothing outside this uid, below pid 2, this process or its group is ever a target.
+ *
+ * With the kernel match (`kernel` defined: marker denied, control allowed, listed by `SWEEP_SOURCE`), EVERY target
+ * carries all three: (1) the kernel says it is in this spawn's sandbox (its per-spawn random marker), (2) it runs as
+ * `uid`, (3) it is a known descendant (same pid and start time as recorded) or started at or after `startedAt`. A
+ * known descendant the kernel does not match is not signalled. There is no cap on how many such processes are
+ * killed (in batches), so an agent cannot disable the sweep by starting many, with two stops that kill nothing new:
+ * - a kernel match older than the spawn and not known means the check itself is broken: only targets that are known
+ *   descendants AND kernel matches remain;
+ * - more than {@link SWEEP_SANITY_MAX} targets, or more than half of this uid's processes in the snapshot, is
+ *   implausible: nothing is signalled, and the caller logs it.
+ *
+ * Without the kernel match (`kernel` undefined: no python3, or its check failed) there is no marker: the targets are
+ * the recorded descendants of `uid` only, by ancestry and start time, under the same plausibility bound.
  */
 export function planSweep(input: {
   rows: readonly ProcRow[];
@@ -97,19 +114,30 @@ export function planSweep(input: {
   const byPid = new Map(rows.map((r) => [r.pid, r]));
   const ownGroup = byPid.get(self)?.pgid;
   const fresh = (row: ProcRow) => lstartMs(row.start) >= startedAt;
-  // Known descendants of this uid (the tree record checks pid, start time and uid).
+  // Known descendants of this uid (the tree record checks pid, start time and uid, never this process or its group).
   const descendants = record ? record.targets(rows, self, uid) : [];
-  const targets = new Set(descendants);
+  const targets = new Set<number>();
   const suspicious = new Set<number>();
-  for (const pid of kernel ?? []) {
-    const row = byPid.get(pid);
-    if (!row || row.uid !== uid || pid === self || pid <= 1 || row.pgid === ownGroup) continue;
-    if (record?.isKnown(row) || fresh(row)) targets.add(pid);
-    else suspicious.add(pid);
+  const matched = new Set<number>();
+  if (kernel === undefined) {
+    for (const pid of descendants) targets.add(pid);
+  } else {
+    for (const pid of kernel) {
+      const row = byPid.get(pid);
+      if (!row || row.uid !== uid || pid === self || pid <= 1 || row.pgid === ownGroup) continue;
+      matched.add(pid);
+      if (record?.isKnown(row) || fresh(row)) targets.add(pid);
+      else suspicious.add(pid);
+    }
   }
   const all = [...targets];
+  const ofUid = rows.filter((r) => r.uid === uid).length;
+  if (all.length > SWEEP_SANITY_MAX || all.length * 2 > ofUid) {
+    return { targets: [], aborted: true, reason: "implausible", wouldSignal: all, suspicious: [...suspicious] };
+  }
   if (suspicious.size > 0) {
-    return { targets: descendants, aborted: true, wouldSignal: all, suspicious: [...suspicious] };
+    const safe = descendants.filter((pid) => matched.has(pid));
+    return { targets: safe, aborted: true, reason: "older-than-spawn", wouldSignal: all, suspicious: [...suspicious] };
   }
   return { targets: all, aborted: false, wouldSignal: [], suspicious: [] };
 }
@@ -958,15 +986,24 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
           encoding: "utf8",
           timeout: 10_000,
         });
-        kernel = r.status === 0 ? r.stdout.split("\n").map(Number).filter(Number.isSafeInteger) : [];
+        // A failed check is no match at all: the record of descendants is all there is (never an empty match).
+        kernel = r.status === 0 ? r.stdout.split("\n").map(Number).filter(Number.isSafeInteger) : undefined;
       }
       const plan = planSweep({ rows, record, kernel, startedAt, uid, self: process.pid });
       if (plan.aborted) {
-        logger?.error("sandbox stop sweep aborted: the kernel match included processes older than the spawn", {
-          would_signal: commandsOf(plan.wouldSignal.slice(0, SWEEP_CAP)),
-          started_before_spawn: plan.suspicious,
-          falling_back_to: plan.targets,
-        });
+        logger?.error(
+          plan.reason === "implausible"
+            ? "sandbox stop sweep stopped: the attributed set is implausibly large, nothing was signalled"
+            : "sandbox stop sweep aborted: the kernel match included processes older than the spawn",
+          {
+            would_signal_count: plan.wouldSignal.length,
+            would_signal: commandsOf(plan.wouldSignal.slice(0, SWEEP_CAP)),
+            started_before_spawn: plan.suspicious,
+            falling_back_to: plan.targets,
+            sanity_max: SWEEP_SANITY_MAX,
+          },
+        );
+        if (plan.reason === "implausible") break;
       }
       const final = plan.targets;
       if (final.length === 0) break;

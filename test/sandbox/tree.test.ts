@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { planSweep, SWEEP_CAP } from "../../src/sandbox/index.js";
+import { planSweep, SWEEP_CAP, SWEEP_SANITY_MAX } from "../../src/sandbox/index.js";
 import { lstartMs, parsePs, TreeRecord } from "../../src/sandbox/tree.js";
 
 const S = "Thu Nov 26 01:00:00 2026";
@@ -60,27 +60,80 @@ describe("planSweep: the macOS stop sweep's guards", () => {
     uid: extra.uid ?? 501,
     start,
   });
+  /** The rest of the user's processes (unrelated, older than the spawn): a snapshot always has them. */
+  const others = (n: number) => Array.from({ length: n }, (_, i) => row(5000 + i, OLD));
 
   test("a fresh kernel match of this uid is a target; another uid's never is", () => {
-    const rows = [row(10, NEW), row(11, NEW, { uid: 0 })];
+    const rows = [row(10, NEW), row(11, NEW, { uid: 0 }), ...others(10)];
     const plan = planSweep({ rows, record: undefined, kernel: [10, 11], startedAt, uid: 501, self: 1 });
     expect(plan).toEqual({ targets: [10], aborted: false, wouldSignal: [], suspicious: [] });
   });
 
-  test("a kernel match that started before the spawn aborts the sweep to known descendants", () => {
+  test("a kernel match that started before the spawn aborts to known descendants the kernel also matches", () => {
     const record = new TreeRecord(20);
-    const rows = [row(20, NEW, { ppid: 5 }), row(21, NEW, { ppid: 20, pgid: 20 }), row(99, OLD)];
+    const rows = [row(20, NEW, { ppid: 5 }), row(21, NEW, { ppid: 20, pgid: 20 }), row(99, OLD), ...others(10)];
     record.observe(rows);
     const plan = planSweep({ rows, record, kernel: [21, 99], startedAt, uid: 501, self: 5 });
-    expect(plan.aborted).toBe(true);
-    expect(plan.suspicious).toEqual([99]);
-    expect(plan.targets.sort()).toEqual([20, 21]);
+    expect(plan).toMatchObject({ aborted: true, reason: "older-than-spawn", suspicious: [99] });
+    expect(plan.targets).toEqual([21]); // 20 is a known descendant, but the kernel does not match it
+  });
+
+  test("with the kernel match, every target carries the marker, the uid and (known or fresh)", () => {
+    const record = new TreeRecord(30);
+    const rows = [
+      row(30, NEW, { ppid: 5 }),
+      row(31, NEW, { ppid: 30, pgid: 30 }), // known, not matched: not signalled
+      row(32, NEW), // matched and fresh
+      row(33, NEW, { uid: 502 }), // matched, another uid
+      row(34, NEW), // fresh, not matched (an unrelated process started after the spawn)
+      ...others(20),
+    ];
+    record.observe(rows);
+    const plan = planSweep({ rows, record, kernel: [32, 33], startedAt, uid: 501, self: 5 });
+    expect(plan).toEqual({ targets: [32], aborted: false, wouldSignal: [], suspicious: [] });
+    // Without the kernel match (no python3, or its check failed) only recorded descendants are targets.
+    const tree = planSweep({ rows, record, kernel: undefined, startedAt, uid: 501, self: 5 });
+    expect(tree.targets.sort()).toEqual([30, 31]);
+  });
+
+  test("an implausibly large attributed set stops the sweep: more than 512, or more than half the uid's processes", () => {
+    const many = Array.from({ length: SWEEP_SANITY_MAX + 1 }, (_, i) => row(10_000 + i, NEW));
+    const big = planSweep({
+      rows: [...many, ...others(2_000)],
+      record: undefined,
+      kernel: many.map((r) => r.pid),
+      startedAt,
+      uid: 501,
+      self: 1,
+    });
+    expect(big).toMatchObject({ aborted: true, reason: "implausible", targets: [] });
+    expect(big.wouldSignal).toHaveLength(SWEEP_SANITY_MAX + 1);
+    const half = Array.from({ length: 11 }, (_, i) => row(20_000 + i, NEW));
+    const majority = planSweep({
+      rows: [...half, ...others(10)],
+      record: undefined,
+      kernel: half.map((r) => r.pid),
+      startedAt,
+      uid: 501,
+      self: 1,
+    });
+    expect(majority).toMatchObject({ aborted: true, reason: "implausible", targets: [] });
+    const fine = planSweep({
+      rows: [...half, ...others(11)],
+      record: undefined,
+      kernel: half.map((r) => r.pid),
+      startedAt,
+      uid: 501,
+      self: 1,
+    });
+    expect(fine).toMatchObject({ aborted: false });
+    expect(fine.targets).toHaveLength(11);
   });
 
   test("more than SWEEP_CAP fresh kernel matches are all targets: starting many processes never disables the sweep", () => {
     const rows = Array.from({ length: SWEEP_CAP + 1 }, (_, i) => row(1000 + i, NEW));
     const plan = planSweep({
-      rows,
+      rows: [...rows, ...others(200)],
       record: undefined,
       kernel: rows.map((r) => r.pid),
       startedAt,

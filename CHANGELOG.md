@@ -88,8 +88,10 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - A spawn's temp dir is renamed into a denied trash dir (`vpd-trash-<uid>`) before it is deleted, and deleted with
   `rm -rf`, never by a walk that follows links: a surviving child could otherwise swap a subdirectory for a link to
   your files and have the daemon delete them.
-- The macOS stop sweep no longer has a cap: every process the kernel attributes to the spawn, started after it, of
-  your uid, is killed (in batches). An agent that started more than 64 processes used to make the sweep give up.
+- The macOS stop sweep no longer gives up at 64: every process the kernel attributes to the spawn (its marker),
+  of your uid, known or started after the spawn, is killed in batches; nothing without all three is ever
+  signalled. An attributed set above 512, or above half of your uid's processes, stops the sweep with an error
+  instead of killing anything.
 - Killed daemons' `vpd-mark-<pid>-*` and `vpd-sess-<pid>-*` dirs are removed at the next start once their pid is
   gone and they have not changed for an hour. Marker dirs from earlier builds (`vpd-mark-XXXXXX`, no pid) are left
   alone; remove them by hand.

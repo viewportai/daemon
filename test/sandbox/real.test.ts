@@ -1058,6 +1058,72 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   );
 
   test.runIf(process.platform === "darwin")(
+    "macOS: stop never signals 100 unrelated processes of your uid, and still kills the spawn's detached children",
+    async () => {
+      // Your other processes: same uid, started AFTER the spawn begins (so "fresh" alone would match them), never
+      // in its sandbox. Started by this test, outside any sandbox, and killed at the end by exact pid.
+      const unrelated: ReturnType<typeof spawn>[] = [];
+      const count = 12;
+      const pidFile = path.join(cwd, `attributed-${Date.now()}.pids`);
+      const daemonize = [
+        "import os, time",
+        `for _ in range(${count}):`,
+        "    if os.fork() == 0:",
+        "        os.setsid()",
+        "        if os.fork() == 0:",
+        `            with open(${JSON.stringify(pidFile)}, "a") as f: f.write(str(os.getpid()) + "\\n")`,
+        "            time.sleep(120)",
+        "        os._exit(0)",
+        "time.sleep(120)",
+      ].join("\n");
+      const read = () =>
+        fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number) : [];
+      const alive = (p: number) => {
+        try {
+          process.kill(p, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      let attributed: number[] = [];
+      const session = await supervisor.start("command", { command: "/usr/bin/python3", args: ["-c", daemonize], cwd });
+      try {
+        for (let i = 0; i < 100; i++) {
+          unrelated.push(spawn("/bin/sleep", ["120"], { stdio: "ignore", detached: true }));
+        }
+        const others = unrelated.map((c) => c.pid!);
+        await waitFor(() => read().length === count, 30_000);
+        attributed = read();
+        for (const p of attributed) allowSignal(p); // our own grandchildren, read back from the file they wrote
+        const swept: number[] = [];
+        const restore = setSignaller((target, signal) => {
+          if (signal === "SIGKILL") swept.push(target);
+          process.kill(target, signal);
+        });
+        try {
+          await session.stop({ graceMs: 300 });
+        } finally {
+          restore();
+        }
+        expect(swept.filter((p) => others.includes(p) || others.includes(-p))).toEqual([]);
+        for (let t = 0; t < 100 && attributed.some(alive); t++) await delay(20);
+        expect(attributed.filter(alive)).toEqual([]);
+        expect(others.filter((p) => !alive(p))).toEqual([]); // every unrelated process is still running
+      } finally {
+        for (const p of attributed) {
+          try {
+            process.kill(p, "SIGKILL");
+          } catch {}
+        }
+        for (const c of unrelated) c.kill("SIGKILL"); // the test's own children, by their exact pids
+        fs.rmSync(pidFile, { force: true });
+      }
+    },
+    60_000,
+  );
+
+  test.runIf(process.platform === "darwin")(
     "macOS: stopping one session never touches another session's processes",
     async () => {
       const files = [1, 2].map((n) => path.join(cwd, `two-${n}-${Date.now()}.pid`));

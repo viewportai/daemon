@@ -259,9 +259,12 @@ which method is in use (`Stop sweep`), and `serve` logs it at startup.
   every process whose sandbox denies that marker, and each is SIGKILLed. The kernel does the attribution, so this
   survives a double fork, `setsid` and adoption by launchd. A process counts only if it is denied this spawn's
   marker and allowed its control file, runs as your uid, and is a known descendant or started after the spawn.
-  Every such process is killed, however many there are (in batches of 64, over up to 20 rounds that catch what
-  forked meanwhile), so an agent cannot switch the sweep off by starting more processes. A match older than the
-  spawn means the check itself is broken: that sweep falls back to known descendants and is logged as an error. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
+  Every signalled process meets all of these; a known descendant the kernel does not match is not signalled. Such
+  processes are killed however many there are (in batches of 64, over up to 20 rounds that catch what forked
+  meanwhile), so starting 65 processes no longer switches the sweep off. Two checks stop it instead: a match older
+  than the spawn means the check itself is broken (only known descendants the kernel also matches are killed), and
+  an attributed set of more than 512 processes, or more than half of your uid's processes, is implausible: nothing
+  is signalled and it is logged as an error. Every signal goes through one function, which the test suite guards. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
   processes: see the [postmortem](./postmortems/2026-11-26-sweep.mdx).
 - macOS without the Command Line Tools (`process-tree`, shown as "best effort" by `viewport-daemon status` and
   `viewport-daemon doctor`): a weaker sweep. A poller remembers every descendant of the spawn by parent ancestry,
