@@ -77,7 +77,7 @@ describe("planSweep: the macOS stop sweep's guards", () => {
     expect(plan.targets.sort()).toEqual([20, 21]);
   });
 
-  test("more than SWEEP_CAP targets aborts to known descendants", () => {
+  test("more than SWEEP_CAP fresh kernel matches are all targets: starting many processes never disables the sweep", () => {
     const rows = Array.from({ length: SWEEP_CAP + 1 }, (_, i) => row(1000 + i, NEW));
     const plan = planSweep({
       rows,
@@ -87,8 +87,8 @@ describe("planSweep: the macOS stop sweep's guards", () => {
       uid: 501,
       self: 1,
     });
-    expect(plan).toMatchObject({ aborted: true, targets: [] });
-    expect(plan.wouldSignal).toHaveLength(SWEEP_CAP + 1);
+    expect(plan).toMatchObject({ aborted: false, wouldSignal: [], suspicious: [] });
+    expect(plan.targets).toHaveLength(SWEEP_CAP + 1);
   });
 
   test("crafted rows: a reused group id with unrelated and root-owned members selects nothing", () => {

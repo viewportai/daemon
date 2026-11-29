@@ -967,6 +967,96 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     },
   );
 
+  test("removing a spawn's temp dir never follows a link a still-running child keeps swapping in", async () => {
+    // Your files, outside every write root and visible inside the sandbox (under the checkout, not /tmp).
+    const victim = path.join(fakeRoot, `victim-${randomBytes(4).toString("hex")}`);
+    fs.mkdirSync(path.join(victim, "Documents"), { recursive: true });
+    for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(victim, "Documents", `f${i}`), "mine");
+    const script = [
+      'mkdir -p "$TMPDIR/bulk" && cd "$TMPDIR/bulk" && seq 1 4000 | xargs touch && cd / || exit 1',
+      'for i in $(seq 1 40); do mkdir -p "$TMPDIR/tree/d$i/e" && : > "$TMPDIR/tree/d$i/e/x"; done',
+      "echo READY",
+      `v=${q(victim)}`,
+      "while :; do",
+      "  for i in $(seq 1 40); do",
+      '    rm -rf "$TMPDIR/tree/d$i" 2>/dev/null; ln -s "$v" "$TMPDIR/tree/d$i" 2>/dev/null',
+      '    rm -f "$TMPDIR/tree/d$i" 2>/dev/null; ln -s "$v/Documents" "$TMPDIR/tree/d$i" 2>/dev/null',
+      '    rm -f "$TMPDIR/tree/d$i" 2>/dev/null; mkdir -p "$TMPDIR/tree/d$i/e" 2>/dev/null',
+      "  done",
+      "done",
+    ].join("\n");
+    const w = supervisor.sandbox.wrap({ command: "/bin/sh", args: ["-c", script], env: { ...baseEnv }, cwd });
+    const child = spawn(w.command, w.args, { cwd, env: w.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let out = "";
+    child.stdout.on("data", (d: Buffer) => {
+      out += d.toString();
+    });
+    try {
+      await waitFor(() => out.includes("READY"), 30_000);
+      // The daemon removes the dir while the child races (a survivor on macOS; on Linux only a test can do this:
+      // there the PID namespace is gone before any removal).
+      for (let n = 0; n < 3; n++) {
+        if (process.platform === "darwin") w.dispose?.();
+        else w.release?.();
+        await delay(50);
+      }
+      expect(child.exitCode, `the racer must still be running: ${out}`).toBeNull();
+    } finally {
+      if (child.exitCode === null) await terminateGroup(child.pid!, 300);
+    }
+    const left = fs.readdirSync(path.join(victim, "Documents")).sort();
+    expect(left).toEqual(Array.from({ length: 20 }, (_, i) => `f${i}`).sort());
+    for (const f of left) expect(fs.readFileSync(path.join(victim, "Documents", f), "utf8")).toBe("mine");
+    fs.rmSync(victim, { recursive: true, force: true });
+  }, 60_000);
+
+  test.runIf(process.platform === "darwin")(
+    "macOS: stop kills every detached child of the spawn, more than the sweep's batch size",
+    async () => {
+      const count = 70;
+      const pidFile = path.join(cwd, `many-${Date.now()}.pids`);
+      const daemonize = [
+        "import os, time",
+        `for _ in range(${count}):`,
+        "    if os.fork() == 0:",
+        "        os.setsid()",
+        "        if os.fork() == 0:",
+        `            with open(${JSON.stringify(pidFile)}, "a") as f: f.write(str(os.getpid()) + "\\n")`,
+        "            time.sleep(120)",
+        "        os._exit(0)",
+        "time.sleep(120)",
+      ].join("\n");
+      const session = await supervisor.start("command", { command: "/usr/bin/python3", args: ["-c", daemonize], cwd });
+      let pids: number[] = [];
+      const read = () =>
+        fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number) : [];
+      const alive = (p: number) => {
+        try {
+          process.kill(p, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        await waitFor(() => read().length === count, 30_000);
+        pids = read();
+        for (const p of pids) allowSignal(p); // our own grandchildren, read back from the file they wrote
+        await session.stop({ graceMs: 300 });
+        for (let t = 0; t < 100 && pids.some(alive); t++) await delay(20);
+        expect(pids.filter(alive)).toEqual([]);
+      } finally {
+        for (const p of pids) {
+          try {
+            process.kill(p, "SIGKILL");
+          } catch {}
+        }
+        fs.rmSync(pidFile, { force: true });
+      }
+    },
+    60_000,
+  );
+
   test.runIf(process.platform === "darwin")(
     "macOS: stopping one session never touches another session's processes",
     async () => {

@@ -85,6 +85,11 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   back only its own pty slave and `/dev/tty`. Pipe sessions and Claude Code get no terminal device. Linux was not
   affected (bwrap's fresh devpts) and now has a test for it. On macOS, tmux, `script` and expect cannot create a
   pseudo-terminal inside the sandbox.
+- A spawn's temp dir is renamed into a denied trash dir (`vpd-trash-<uid>`) before it is deleted, and deleted with
+  `rm -rf`, never by a walk that follows links: a surviving child could otherwise swap a subdirectory for a link to
+  your files and have the daemon delete them.
+- The macOS stop sweep no longer has a cap: every process the kernel attributes to the spawn, started after it, of
+  your uid, is killed (in batches). An agent that started more than 64 processes used to make the sweep give up.
 - Killed daemons' `vpd-mark-<pid>-*` and `vpd-sess-<pid>-*` dirs are removed at the next start once their pid is
   gone and they have not changed for an hour. Marker dirs from earlier builds (`vpd-mark-XXXXXX`, no pid) are left
   alone; remove them by hand.

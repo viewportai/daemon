@@ -60,13 +60,15 @@ import {
 } from "./paths.js";
 import { lstartMs, type ProcRow, readPs, type TreeRecord, unwatchTree, watchTree } from "./tree.js";
 
-/** A stop sweep that would signal more processes than this is aborted to known descendants. */
+/** How many processes one stop-sweep round signals at a time (batches; never a limit on what is killed). */
 export const SWEEP_CAP = 64;
+/** At most this many snapshot-and-kill rounds per stop sweep. */
+export const SWEEP_ROUNDS = 20;
 
 export interface SweepPlan {
   /** What to SIGKILL. */
   targets: number[];
-  /** True when the full set was refused and only known descendants remain. */
+  /** True when the kernel match looked broken (it matched a process older than the spawn): only known descendants. */
   aborted: boolean;
   /** The full set that was refused, when aborted. */
   wouldSignal: number[];
@@ -78,8 +80,10 @@ export interface SweepPlan {
  * The macOS stop sweep's decision, from one process table snapshot. Targets are known
  * descendants (recorded by ancestry, still the same process, owned by `uid`) plus kernel matches (`kernel`: marker
  * denied, control allowed) owned by `uid` that are known descendants or started at or after `startedAt`. Group
- * membership never selects a process. A kernel match that started earlier and is not known, or more than
- * {@link SWEEP_CAP} targets, aborts to known descendants only.
+ * membership never selects a process. There is no cap on how many: a process that is attributed to this spawn by
+ * the kernel, started after it and runs as `uid` is always a target, so an agent cannot disable the sweep by
+ * starting many processes. Only a kernel match that started earlier and is not known (which no process of this
+ * spawn can be: it means the check itself is broken) aborts to known descendants.
  */
 export function planSweep(input: {
   rows: readonly ProcRow[];
@@ -104,7 +108,7 @@ export function planSweep(input: {
     else suspicious.add(pid);
   }
   const all = [...targets];
-  if (suspicious.size > 0 || all.length > SWEEP_CAP) {
+  if (suspicious.size > 0) {
     return { targets: descendants, aborted: true, wouldSignal: all, suspicious: [...suspicious] };
   }
   return { targets: all, aborted: false, wouldSignal: [], suspicious: [] };
@@ -241,8 +245,100 @@ function removeAtExit(dir: string): void {
   if (exitHooked) return;
   exitHooked = true;
   process.once("exit", () => {
-    for (const d of exitRemovals) fs.rmSync(d, { recursive: true, force: true });
+    for (const d of exitRemovals) disposeTree(d);
   });
+}
+
+const trashRoots = new Map<string, string>();
+
+/**
+ * The daemon's trash in `tmp`: `<tmp>/vpd-trash-<uid>`, a real 0700 directory of this uid (anything else there is
+ * never used; a fresh `vpd-trash-<uid>-XXXXXX` is). Every profile denies it, and no child can write the shared temp
+ * it sits in, so a directory renamed into it is out of every child's reach. Returns its real path.
+ */
+export function trashRoot(tmp: string = os.tmpdir()): string {
+  const base = realpathLoose(tmp);
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const ours = (p: string): boolean => {
+    try {
+      const st = fs.lstatSync(p);
+      return st.isDirectory() && !st.isSymbolicLink() && st.uid === uid && (st.mode & 0o777) === 0o700;
+    } catch {
+      return false;
+    }
+  };
+  const known = trashRoots.get(base);
+  if (known && ours(known)) return known;
+  const want = path.join(base, `vpd-trash-${uid}`);
+  try {
+    fs.mkdirSync(want, { mode: 0o700 });
+  } catch {
+    // exists: checked below
+  }
+  const root = ours(want) ? want : fs.mkdtempSync(path.join(base, `vpd-trash-${uid}-`));
+  trashRoots.set(base, root);
+  return root;
+}
+
+/**
+ * Delete a directory a sandboxed child could write, by its exact path, without ever following a symlink: a surviving
+ * child that swaps a subdirectory for a link to your files mid-delete must not make the daemon (you, unsandboxed)
+ * delete them. First one rename(2) moves it into {@link trashRoot} (a symlink at `dir` is moved as the link), out of
+ * every child's reach; only then is it removed, by `rm -rf` (fts, physical walk: it checks each directory's device
+ * and inode as it descends and never follows a link), or, without `/bin/rm`, a walk that lstats every entry. A dir
+ * that cannot be moved (gone, another filesystem) is left for the next start's sweep, never deleted in place.
+ */
+export function disposeTree(dir: string): void {
+  let moved: string;
+  try {
+    const trash = trashRoot(path.dirname(dir));
+    moved = path.join(trash, `${path.basename(dir)}-${randomBytes(4).toString("hex")}`);
+    fs.renameSync(dir, moved);
+  } catch {
+    return;
+  }
+  removeInTrash(moved);
+}
+
+function removeInTrash(target: string): void {
+  const rm = "/bin/rm";
+  // When rm itself fails (something still writing there), the rest stays in the trash for the next start's sweep:
+  // the fallback walk is only for a system without /bin/rm.
+  if (fs.existsSync(rm)) spawnSync(rm, ["-rf", "--", target], { stdio: "ignore", timeout: 60_000 });
+  else removeNoFollow(target, 0);
+}
+
+/** The fallback walk: lstat, unlink anything that is not a directory, recurse only into a directory still the same. */
+function removeNoFollow(p: string, depth: number): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return;
+  }
+  if (!st.isDirectory()) {
+    try {
+      fs.unlinkSync(p);
+    } catch {
+      // left for the next sweep
+    }
+    return;
+  }
+  if (depth > 256) return;
+  let names: string[];
+  try {
+    names = fs.readdirSync(p);
+    const again = fs.lstatSync(p);
+    if (!again.isDirectory() || again.dev !== st.dev || again.ino !== st.ino) return;
+  } catch {
+    return;
+  }
+  for (const name of names) removeNoFollow(path.join(p, name), depth + 1);
+  try {
+    fs.rmdirSync(p);
+  } catch {
+    // not empty or gone: left
+  }
 }
 
 /** Per-spawn temp dirs: `<os tmp>/vpd-sess-<daemon pid>-XXXXXX`. */
@@ -264,23 +360,22 @@ export function makeSessionTemp(tmp: string = os.tmpdir()): string {
   return dir;
 }
 
-/** Remove one session temp dir by its exact path. Symlinks inside are removed, never followed. Idempotent. */
+/** Remove one session temp dir by its exact path, through {@link disposeTree}. Idempotent. */
 export function removeSessionTemp(dir: string): void {
   exitRemovals.delete(dir);
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // a child left something undeletable: the exit backstop and the next start's sweep do not retry it either
-  }
+  disposeTree(dir);
 }
 
 const LEFTOVER = new RegExp(`^(?:${SESSION_TEMP_PREFIX}|${MARK_PREFIX})(\\d+)-[A-Za-z0-9]{6}$`);
+/** What {@link disposeTree} left in the trash when the daemon died mid-delete. */
+const TRASHED = new RegExp(`^(?:${SESSION_TEMP_PREFIX}|${MARK_PREFIX})(\\d+)-[A-Za-z0-9]{6}-[0-9a-f]{8}$`);
 
 /**
  * Leftovers of daemons killed before their exit hook ran: `vpd-sess-<pid>-*` and `vpd-mark-<pid>-*` directly in
  * `tmp`. One is removed only when its name matches exactly, it is a real directory (not a symlink) owned by this
  * uid, its pid is not running and it has not changed for {@link STALE_AFTER_MS}. Each goes by its exact path, never
- * a glob. Without a process list nothing is removed. Returns what was removed.
+ * a glob, through {@link disposeTree}. What a dead daemon left in the trash goes by the same rules. Without a
+ * process list nothing is removed. Returns what was removed.
  */
 export function sweepLeftovers(
   tmp: string = os.tmpdir(),
@@ -293,20 +388,35 @@ export function sweepLeftovers(
   } catch {
     return [];
   }
-  const candidates = names.filter((n) => LEFTOVER.test(n));
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  const trash = path.join(tmp, `vpd-trash-${uid}`);
+  let trashed: string[] = [];
+  try {
+    const st = fs.lstatSync(trash);
+    if (st.isDirectory() && !st.isSymbolicLink() && st.uid === uid) trashed = fs.readdirSync(trash);
+  } catch {
+    // no trash yet
+  }
+  const candidates = [
+    ...names
+      .filter((n) => LEFTOVER.test(n))
+      .map((n) => ({ dir: path.join(tmp, n), pid: LEFTOVER.exec(n)![1]!, inTrash: false })),
+    ...trashed
+      .filter((n) => TRASHED.test(n))
+      .map((n) => ({ dir: path.join(trash, n), pid: TRASHED.exec(n)![1]!, inTrash: true })),
+  ];
   if (candidates.length === 0) return [];
   const live = running();
   if (!live) return [];
-  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
   const removed: string[] = [];
-  for (const name of candidates) {
-    const pid = Number(LEFTOVER.exec(name)![1]);
+  for (const { dir, pid: name, inTrash } of candidates) {
+    const pid = Number(name);
     if (pid === process.pid || live.has(pid)) continue;
-    const dir = path.join(tmp, name);
     try {
       const st = fs.lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid || now - st.mtimeMs < STALE_AFTER_MS) continue;
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (inTrash) removeInTrash(dir);
+      else disposeTree(dir);
       removed.push(dir);
     } catch {
       // gone already, or not removable: left alone
@@ -744,6 +854,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   }
   const ok = probe as { ok: true; bwrap?: string };
   // What killed daemons left in temp (their exit hook never ran): once per process, at the first sandbox.
+  // Where finished spawns' temp dirs are moved before they are deleted: denied to every child.
+  const trash = trashRoot();
   if (!leftoversSwept) {
     leftoversSwept = true;
     sweepLeftovers();
@@ -836,7 +948,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   ): Promise<number> => {
     const uid = typeof process.getuid === "function" ? process.getuid() : -1;
     let killed = 0;
-    for (let round = 0; round < 5; round++) {
+    // Rounds until a snapshot finds nothing (what forked during a round is found in the next), at most SWEEP_ROUNDS.
+    for (let round = 0; round < SWEEP_ROUNDS; round++) {
       const rows = readPs();
       record?.observe(rows);
       let kernel: number[] | undefined;
@@ -849,24 +962,26 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       }
       const plan = planSweep({ rows, record, kernel, startedAt, uid, self: process.pid });
       if (plan.aborted) {
-        logger?.error("sandbox stop sweep aborted: it would have signalled processes it cannot attribute", {
-          would_signal: commandsOf(plan.wouldSignal),
+        logger?.error("sandbox stop sweep aborted: the kernel match included processes older than the spawn", {
+          would_signal: commandsOf(plan.wouldSignal.slice(0, SWEEP_CAP)),
           started_before_spawn: plan.suspicious,
-          cap: SWEEP_CAP,
           falling_back_to: plan.targets,
         });
       }
       const final = plan.targets;
       if (final.length === 0) break;
-      for (const pid of final) {
-        try {
-          sendSignal(pid, "SIGKILL");
-          killed++;
-        } catch (error) {
-          // Gone already is fine. Anything else (EPERM: it changed owner) skips that pid, never the rest.
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ESRCH") logger?.warn("sandbox stop sweep could not signal a process", { pid, code });
+      for (let at = 0; at < final.length; at += SWEEP_CAP) {
+        for (const pid of final.slice(at, at + SWEEP_CAP)) {
+          try {
+            sendSignal(pid, "SIGKILL");
+            killed++;
+          } catch (error) {
+            // Gone already is fine. Anything else (EPERM: it changed owner) skips that pid, never the rest.
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== "ESRCH") logger?.warn("sandbox stop sweep could not signal a process", { pid, code });
+          }
         }
+        await new Promise((resolve) => setImmediate(resolve)); // one batch per turn: the daemon stays responsive
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -938,7 +1053,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         const files = markFiles();
         const ownWrite = [...write, sessionTemp];
         const profile = sbplProfile({
-          deny: files ? [...denied, files.marker] : denied,
+          deny: [...denied, trash, ...(files ? [files.marker] : [])],
           write: ownWrite,
           writePrefix: uniqueReal(prefixes, realpath),
           readOnly,
@@ -1013,7 +1128,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const unseen = (p: string) => within(p, hostTmp) && !reachable.some((r) => within(p, r));
     const shadowed = new Set<string>();
     const deny: { path: string; directory: boolean }[] = [];
-    for (const d of denied) {
+    for (const d of [...denied, trash]) {
       if (unseen(d)) continue;
       const directory = isDirectory(d);
       if (directory !== undefined) {

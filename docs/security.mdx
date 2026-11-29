@@ -142,7 +142,11 @@ Each spawn gets a private temp dir, `vpd-sess-<daemon pid>-XXXXXX` (0700) in the
 writable: tools keep executable caches there (tsx's `$TMPDIR/tsx-<uid>`, compilers, package managers), and a
 sandboxed agent that could plant code in one would run it as you on your next unsandboxed run. The daemon removes
 the dir, by its exact path, when the spawn ends; a daemon that was killed leaves it behind, and the next daemon
-removes it once its pid is gone and it has not changed for an hour. A tool that writes to a hard-coded `/tmp/...`
+removes it once its pid is gone and it has not changed for an hour. Removal never follows a symlink: the dir is
+first renamed into the daemon's trash (`$TMPDIR/vpd-trash-<uid>`, 0700, denied to every child, in a temp dir no
+child can write), so a process that survived its session can no longer touch it, and only then deleted with
+`rm -rf` (a physical walk that checks each directory as it descends). A child that swaps a subdirectory for a link
+to your files mid-delete cannot make the daemon delete them. On Linux the PID namespace is gone before any removal. A tool that writes to a hard-coded `/tmp/...`
 path fails on macOS; on Linux it writes the private `/tmp`. On Linux nothing of the host's `/tmp` is visible except
 allowlisted sockets there (ssh-agent's `/tmp/ssh-*/agent.N`), which are bound into the private `/tmp`.
 
@@ -254,9 +258,10 @@ which method is in use (`Stop sweep`), and `serve` logs it at startup.
 - macOS (`kernel`): each spawn's profile denies reading its own marker file. After the grace, `sandbox_check` lists
   every process whose sandbox denies that marker, and each is SIGKILLed. The kernel does the attribution, so this
   survives a double fork, `setsid` and adoption by launchd. A process counts only if it is denied this spawn's
-  marker and allowed its control file, runs as your uid, and is a known descendant or started after the spawn. A
-  sweep that would signal more than 64 processes, or anything older than the spawn, is refused and logged as an
-  error. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
+  marker and allowed its control file, runs as your uid, and is a known descendant or started after the spawn.
+  Every such process is killed, however many there are (in batches of 64, over up to 20 rounds that catch what
+  forked meanwhile), so an agent cannot switch the sweep off by starting more processes. A match older than the
+  spawn means the check itself is broken: that sweep falls back to known descendants and is logged as an error. It needs the Xcode Command Line Tools' python3, which calls libsandbox. An earlier version killed unrelated
   processes: see the [postmortem](./postmortems/2026-11-26-sweep.mdx).
 - macOS without the Command Line Tools (`process-tree`, shown as "best effort" by `viewport-daemon status` and
   `viewport-daemon doctor`): a weaker sweep. A poller remembers every descendant of the spawn by parent ancestry,

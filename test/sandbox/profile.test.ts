@@ -16,13 +16,17 @@ import { terminateGroup } from "../../src/runners/command/process-group.js";
 import {
   BROWSER_PROFILE_ROOTS,
   CREDENTIAL_PATHS,
+  disposeTree,
   makeSessionTemp,
+  planSweep,
   removeSessionTemp,
   SOCKET_SCAN_BUDGET,
   STALE_AFTER_MS,
+  SWEEP_CAP,
   sandboxFor,
   sbplString,
   sweepLeftovers,
+  trashRoot,
 } from "../../src/sandbox/index.js";
 import {
   bwrapArgv,
@@ -1852,5 +1856,109 @@ describe("per-spawn temp and terminal", () => {
     fs.utimesSync(mine, old, old);
     expect(sweepLeftovers(base, Date.now(), () => new Set())).not.toContain(mine);
     removeSessionTemp(mine);
+  });
+});
+
+describe("removal and the stop sweep cannot be turned against you", () => {
+  const victimDir = () => {
+    const v = tmp();
+    fs.mkdirSync(path.join(v, "Documents"));
+    fs.writeFileSync(path.join(v, "Documents", "keep.txt"), "mine");
+    return v;
+  };
+  const intact = (v: string) => fs.readFileSync(path.join(v, "Documents", "keep.txt"), "utf8") === "mine";
+
+  test("a session dir is moved into the denied trash, then deleted without following a link inside", () => {
+    const base = tmp();
+    const victim = victimDir();
+    const dir = makeSessionTemp(base);
+    fs.mkdirSync(path.join(dir, "a", "b"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "a", "b", "f"), "x");
+    fs.symlinkSync(victim, path.join(dir, "a", "link")); // a link to your files, as a child would leave it
+    fs.symlinkSync(path.join(victim, "Documents"), path.join(dir, "docs"));
+    removeSessionTemp(dir);
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(intact(victim)).toBe(true);
+    const trash = trashRoot(base);
+    expect(path.dirname(trash)).toBe(fs.realpathSync(base));
+    expect(fs.statSync(trash).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(trash)).toEqual([]);
+  });
+
+  test("a session dir replaced by a link to your files: only the link goes", () => {
+    const base = tmp();
+    const victim = victimDir();
+    const dir = makeSessionTemp(base);
+    fs.rmSync(dir, { recursive: true });
+    fs.symlinkSync(victim, dir);
+    disposeTree(dir);
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(intact(victim)).toBe(true);
+  });
+
+  test("a trash path that is not ours (a symlink, another mode) is never used", () => {
+    const base = tmp();
+    const elsewhere = tmp();
+    fs.symlinkSync(elsewhere, path.join(base, `vpd-trash-${process.getuid!()}`));
+    const trash = trashRoot(base);
+    expect(trash).not.toBe(path.join(fs.realpathSync(base), `vpd-trash-${process.getuid!()}`));
+    expect(fs.lstatSync(trash).isSymbolicLink()).toBe(false);
+    const dir = makeSessionTemp(base);
+    removeSessionTemp(dir);
+    expect(fs.readdirSync(elsewhere)).toEqual([]);
+  });
+
+  test("every profile denies the trash", () => {
+    const dir = tmp();
+    fs.mkdirSync(path.join(dir, "home", "proj"), { recursive: true });
+    const w = sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: [path.join(dir, "home")],
+      env: { HOME: path.join(dir, "home") },
+      install: [],
+      packageRoot: null,
+      sweepHelper: null,
+    }).wrap({ command: "c", args: [], env: {}, cwd: path.join(dir, "home", "proj") });
+    w.release?.();
+    const profile = w.args[1]!;
+    const block = profile.slice(profile.lastIndexOf("(deny file-read* file-write*"));
+    expect(block).toContain(`(subpath ${sbplString(trashRoot())})`);
+  });
+
+  test("the sweep kills every fresh, kernel-attributed process of the uid, however many; only a broken match aborts", () => {
+    const start = "Sun Nov 29 15:00:00 2026";
+    const after = Date.UTC(2026, 10, 29, 15, 0, 0);
+    const rows = Array.from({ length: 3 * SWEEP_CAP + 7 }, (_, i) => ({
+      pid: 1000 + i,
+      ppid: 1,
+      pgid: 1000 + i,
+      uid: 501,
+      start,
+    }));
+    const kernel = rows.map((r) => r.pid);
+    const plan = planSweep({ rows, record: undefined, kernel, startedAt: after, uid: 501, self: 1 });
+    expect(plan.aborted).toBe(false);
+    expect(plan.targets.sort()).toEqual(kernel.sort());
+    // Another uid, or a process older than the spawn, is never a target; an older one means the check is broken.
+    const other = planSweep({
+      rows: rows.map((r) => ({ ...r, uid: 502 })),
+      record: undefined,
+      kernel,
+      startedAt: after,
+      uid: 501,
+      self: 1,
+    });
+    expect(other.targets).toEqual([]);
+    const old = [...rows, { pid: 9, ppid: 1, pgid: 9, uid: 501, start: "Sun Nov 29 14:00:00 2026" }];
+    const broken = planSweep({
+      rows: old,
+      record: undefined,
+      kernel: [...kernel, 9],
+      startedAt: after,
+      uid: 501,
+      self: 1,
+    });
+    expect(broken).toMatchObject({ aborted: true, targets: [], suspicious: [9] });
   });
 });
