@@ -6,7 +6,7 @@ recorded, risky tool calls gated, and sessions they can drive from another devic
 ## What it does
 
 A supervisor starts an agent session, an approval policy decides its tool calls before any human sees them, and
-the caller reads the messages and the result. From [`examples/ts/quickstart`](examples/ts/quickstart/main.ts),
+the caller reads the messages and the result. From [`examples/ts/quickstart`](https://github.com/viewportai/daemon/blob/main/examples/ts/quickstart/main.ts),
 which runs keyless with a scripted agent standing in for Claude Code:
 
 <!-- include examples/ts/quickstart/main.ts#imports,runner-types,supervisor,session -->
@@ -81,7 +81,24 @@ sandbox by default (see [Security](#security)).
 
 ## Install
 
-Packages are not on npm yet; install from source with Node 22.18 or later; on Node 25+, which ships without corepack, run `npm i -g corepack` first (check with `node --version`):
+Install the CLI and library from npm (Node 22 or later):
+
+```bash
+npm install -g @viewportai/daemon       # the CLI: viewport-daemon, alias vpd
+npm install @viewportai/daemon          # or as a library in your project (pnpm add works too)
+viewport-daemon --help
+```
+
+The package runs on Node 22.0 or later; CI checks that floor. On Node 22, WebCrypto X25519 prints an
+`ExperimentalWarning`; it is safe to ignore. macOS needs nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
+`viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
+token; the examples do not.
+
+Versions 0.31.x and earlier on npm are the earlier codebase with a different protocol; 0.32.0 is this code.
+
+### From source
+
+To run the examples or work on the daemon itself, build from a clone with Node 22.18 or later; on Node 25+, which ships without corepack, run `npm i -g corepack` first (check with `node --version`):
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -92,29 +109,16 @@ node dist/cli/bin.js --help
 ```
 
 Building needs Node 22.18 or later: older Node 22 releases bundle a corepack whose npm signing keys are out of date
-(`corepack pnpm install` fails with "Cannot find matching keyid"), and the build tools require 22.18. The built
-package runs on Node 22.0 or later; CI checks that floor. On Node 22, WebCrypto X25519 prints an
-`ExperimentalWarning`; it is safe to ignore. macOS needs nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
-`viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
-token; the examples do not.
-
-This rebuild will ship as `@viewportai/daemon` 0.32.0. Versions 0.31.x and earlier on npm are the earlier codebase
-with a different protocol; do not install them for this code.
+(`corepack pnpm install` fails with "Cannot find matching keyid"), and the build tools require 22.18.
 
 ## Getting started in 5 minutes
 
-From the clone above, with no API keys and no `claude` binary.
+From a source clone (see [From source](#from-source)), with no API keys and no `claude` binary.
 
-**Library.** Packages are not on npm yet, so to use the library in your own project, pack the clone and install the
-tarball, or install straight from the path:
+**Library.** In your own project, `npm install @viewportai/daemon` and import from it. To try the examples, use the
+clone from [From source](#from-source).
 
-```bash
-corepack pnpm exec tsup && npm pack          # in the clone: writes viewportai-daemon-<version>.tgz
-npm install /path/to/viewportai-daemon-<version>.tgz   # in your project
-# or: npm install /path/to/daemon
-```
-
-Run the quickstart, then open [`examples/ts/quickstart/main.ts`](examples/ts/quickstart/main.ts) and
+Run the quickstart, then open [`examples/ts/quickstart/main.ts`](https://github.com/viewportai/daemon/blob/main/examples/ts/quickstart/main.ts) and
 change the scripted steps or the approval policy:
 
 ```bash
@@ -190,10 +194,10 @@ The `claude-code` warning is expected without a token; the example uses only the
 into Console), or a Console page with `--console <url>`. `--role controller` makes a link that grants full control
 (start sessions, send input, answer approvals); the command prints the role first, so check it before you share. The part after `#` carries everything a viewer
 needs, so any viewer client can redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
-[`pair-direct`](examples/ts/pair-direct/main.ts) example does.
+[`pair-direct`](https://github.com/viewportai/daemon/blob/main/examples/ts/pair-direct/main.ts) example does.
 
-To use the CLI yourself, alias the build (`alias viewport-daemon="node $PWD/dist/cli/bin.js"`) and run the same
-commands from a project directory: a session cwd in the clone is refused, since agents may not write the daemon's
+To use the CLI yourself, run the same commands from a project directory (from a clone, first alias the build:
+`alias viewport-daemon="node $PWD/dist/cli/bin.js"`): a session cwd in the clone is refused, since agents may not write the daemon's
 own code. Installed from npm, the CLI is `viewport-daemon`, with the short alias `vpd`. Without `--home` or
 `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. The home must be short enough for its socket path
 (`<home>/daemon.sock`) to fit the kernel's limit, 103 bytes on macOS and 107 on Linux; `up`, `serve` and `doctor`
@@ -228,31 +232,31 @@ The commands, grouped as `viewport-daemon --help` lists them:
 A sandboxed session from start to stop: the session prints, the child sandbox refuses it the daemon home, and
 `run` exits with the session's own code.
 
-![Terminal: viewport-daemon up starts the daemon with isolation home; viewport-daemon run -- sh -c prints "building...", ls of ~/.viewport/daemon fails with "Operation not permitted", echo $? prints 7; viewport-daemon down stops the daemon.](docs/assets/daemon-session.gif)
+![Terminal: viewport-daemon up starts the daemon with isolation home; viewport-daemon run -- sh -c prints "building...", ls of ~/.viewport/daemon fails with "Operation not permitted", echo $? prints 7; viewport-daemon down stops the daemon.](https://github.com/viewportai/daemon/raw/main/docs/assets/daemon-session.gif)
 
 `viewport-daemon doctor` adds checks to the status: file modes in the home, the socket path length, Node, and a real
 PTY spawn.
 
-![Terminal: viewport-daemon doctor shows the running daemon's status, then checks for node, socket, home, token, identity, log, state and pid files, all ok, and "pty ok node-pty spawns terminal sessions (test shell ran)".](docs/assets/daemon-doctor.gif)
+![Terminal: viewport-daemon doctor shows the running daemon's status, then checks for node, socket, home, token, identity, log, state and pid files, all ok, and "pty ok node-pty spawns terminal sessions (test shell ran)".](https://github.com/viewportai/daemon/raw/main/docs/assets/daemon-doctor.gif)
 
 ## Use cases
 
 - **Drive a daemon from another device.** Pair a viewer by a single-use link, compare fingerprints, then reconnect
   by key alone and list sessions. The viewer client is browser-safe:
-  [`pair-direct`](examples/ts/pair-direct/main.ts).
+  [`pair-direct`](https://github.com/viewportai/daemon/blob/main/examples/ts/pair-direct/main.ts).
 - **Reach a daemon behind NAT.** The daemon opens no port; it registers on a relay, which routes ciphertext only.
-  Pairing and every request stay end to end: [`pair-relay`](examples/ts/pair-relay/main.ts).
+  Pairing and every request stay end to end: [`pair-relay`](https://github.com/viewportai/daemon/blob/main/examples/ts/pair-relay/main.ts).
 - **Stream Claude Code live.** A viewer starts a `claude-code` session and streams partial and final messages, tool
-  calls, usage and exit: [`claude-code-stream`](examples/ts/claude-code-stream/main.ts).
+  calls, usage and exit: [`claude-code-stream`](https://github.com/viewportai/daemon/blob/main/examples/ts/claude-code-stream/main.ts).
 - **Approve tool calls remotely.** A viewer allows one tool call and denies another. Every approval carries an
   `action_digest` of the exact action. Every allow must echo it, and a digest that does not match is refused with
   the approval left open: the answer is bound to one exact action, which catches mix-ups and races. The daemon
   cannot see what a viewer displayed, so showing the full action first is the viewer's job; `RemoteSession.approve`
   refuses to allow an action it has seen only truncated:
-  [`approval-round-trip`](examples/ts/approval-round-trip/main.ts).
+  [`approval-round-trip`](https://github.com/viewportai/daemon/blob/main/examples/ts/approval-round-trip/main.ts).
 - **Survive a crash.** The daemon dies mid-session; a new one opens the same home, marks the session interrupted
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:
-  [`crash-recovery`](examples/ts/crash-recovery/main.ts).
+  [`crash-recovery`](https://github.com/viewportai/daemon/blob/main/examples/ts/crash-recovery/main.ts).
 
 Each example runs end to end in `make check` (which the CI workflow runs on Node 22, 24 and 26, and against the built
 package on Node 22.0.0), keyless, on loopback.
@@ -290,7 +294,7 @@ Known gaps, stated plainly:
   them without a network namespace.
 - **macOS without the Xcode Command Line Tools** falls back to a best-effort stop sweep that polls the process
   tree. A fast double fork beats it. An earlier version of the kernel sweep killed unrelated processes; see the
-  [postmortem](docs/postmortems/2026-11-26-sweep.mdx).
+  [postmortem](https://github.com/viewportai/daemon/blob/main/docs/postmortems/2026-11-26-sweep.mdx).
 - **The network is open by default**, localhost included. `--sandbox-network none` cuts IP on both platforms, but
   it applies to the whole daemon (so `claude-code` cannot reach its API), and DNS lookups still resolve, which can
   carry data out. Brokered egress is planned for v0.2.
@@ -300,13 +304,13 @@ Known gaps, stated plainly:
 - **Claude Code reads no settings from the cwd.** `claude-code` runs in permission mode `default` with only the
   daemon's sanitized copy of your user settings, so repo or agent-written allow rules, `defaultMode`, hooks and MCP
   servers cannot skip approvals. A project's `CLAUDE.md` and `.mcp.json` do not load either
-  ([docs/approvals.mdx](docs/approvals.mdx#what-claude-code-asks-about)).
+  ([docs/approvals.mdx](https://github.com/viewportai/daemon/blob/main/docs/approvals.mdx#what-claude-code-asks-about)).
 - **Credentials are readable by default**, including your `~/.ssh` private keys and cloud and tool credentials
   (write-protected, not hidden). Set `sandbox.denyCredentials: true` to deny reading them. Agents can also edit
   anything under their cwd, including `.git/config`.
 - **Agents see part of the daemon's environment.** `viewport-daemon serve` and `up` pass only a minimal set
   (`PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `LANG` and `LC_*`, `TERM` and similar; the full list is in
-  [docs/security.mdx](docs/security.mdx#child-environment)), plus Claude Code's own auth variables to `claude-code`
+  [docs/security.mdx](https://github.com/viewportai/daemon/blob/main/docs/security.mdx#child-environment)), plus Claude Code's own auth variables to `claude-code`
   sessions. Anything you name with `--env-allow NAME` reaches every session, so prefer a session's own `env` for a
   credential one task needs. The library is different: `createSupervisor()` inherits the whole environment unless
   you pass `env: { inherit: "minimal" }`, so `AWS_*`, `GITHUB_TOKEN` and the like reach its children.
@@ -314,15 +318,15 @@ Known gaps, stated plainly:
   (no PID isolation; `KERN_PROCARGS2`), though not their environment. Never put a secret in a command line.
 
 The sandbox reduces risk; it is experimental in 0.1.0 and not a boundary for agents you do not trust. For those, run
-the daemon as a separate OS user, or in a VM or container. The full model, every rule and every gap: [docs/security.mdx](docs/security.mdx).
-Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
+the daemon as a separate OS user, or in a VM or container. The full model, every rule and every gap: [docs/security.mdx](https://github.com/viewportai/daemon/blob/main/docs/security.mdx).
+Report vulnerabilities privately: [SECURITY.md](https://github.com/viewportai/daemon/blob/main/SECURITY.md).
 
 ## How it fits with Viewport
 
 Viewport is a set of small open-source packages for building agents you can trust. The daemon is the piece that
 runs agents on real machines. It is designed to work with two siblings: the Viewport Console uses its viewer client
 (`@viewportai/daemon/client`; those tests live in the console repo), and the relay pairs with it under the shared
-wire contract ([docs/reference/wire-protocol.mdx](docs/reference/wire-protocol.mdx)). In CI the relay path runs against
+wire contract ([docs/reference/wire-protocol.mdx](https://github.com/viewportai/daemon/blob/main/docs/reference/wire-protocol.mdx)). In CI the relay path runs against
 `createTestRelay()`, an in-process relay speaking the real relay frames; an opt-in local test runs against a real
 relay build. The daemon depends on none of the other packages.
 
@@ -340,10 +344,10 @@ relay build. The daemon depends on none of the other packages.
 
 - [docs.getviewport.com/daemon](https://docs.getviewport.com/daemon), part of
   [docs.getviewport.com](https://docs.getviewport.com).
-- In this repo, [`docs/`](docs/README.md): [quickstart](docs/quickstart.mdx), [pairing](docs/pairing.mdx),
-  [sessions](docs/sessions.mdx), [approvals](docs/approvals.mdx), [recovery](docs/recovery.mdx),
-  [security](docs/security.mdx) and the normative [wire protocol](docs/reference/wire-protocol.mdx).
-- Design and build status: [DESIGN.md](DESIGN.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+- In this repo, [`docs/`](https://github.com/viewportai/daemon/blob/main/docs/README.md): [quickstart](https://github.com/viewportai/daemon/blob/main/docs/quickstart.mdx), [pairing](https://github.com/viewportai/daemon/blob/main/docs/pairing.mdx),
+  [sessions](https://github.com/viewportai/daemon/blob/main/docs/sessions.mdx), [approvals](https://github.com/viewportai/daemon/blob/main/docs/approvals.mdx), [recovery](https://github.com/viewportai/daemon/blob/main/docs/recovery.mdx),
+  [security](https://github.com/viewportai/daemon/blob/main/docs/security.mdx) and the normative [wire protocol](https://github.com/viewportai/daemon/blob/main/docs/reference/wire-protocol.mdx).
+- Design and build status: [DESIGN.md](https://github.com/viewportai/daemon/blob/main/DESIGN.md). Contributing: [CONTRIBUTING.md](https://github.com/viewportai/daemon/blob/main/CONTRIBUTING.md).
 
 ## Background
 
@@ -352,7 +356,7 @@ shaped by what I learned leading an agent platform in production.
 
 ## Status
 
-v0.1 rebuild, unreleased (daemon 0.32.0).
+v0.1 rebuild, released as `@viewportai/daemon` 0.32.0.
 
 | Area | Status |
 | --- | --- |
@@ -366,8 +370,9 @@ v0.1 rebuild, unreleased (daemon 0.32.0).
 | Runners: `codex`, `gemini-cli` | Planned |
 | Network isolation by default, brokered egress (v0.2) | Planned |
 | Windows sandbox backend | Planned |
-| npm release and release automation | Planned |
+| npm release (0.32.0) | Built |
+| Release automation | Planned |
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](https://github.com/viewportai/daemon/tree/main/LICENSE) and [NOTICE](https://github.com/viewportai/daemon/tree/main/NOTICE).

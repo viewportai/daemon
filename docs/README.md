@@ -1,6 +1,6 @@
 # Daemon docs
 
-Docs for `@viewportai/daemon` v0.1 (unreleased). The docs site renders these MDX pages and pulls every code snippet from
+Docs for `@viewportai/daemon` v0.1 (released as 0.32.0). The docs site renders these MDX pages and pulls every code snippet from
 [`../examples`](../examples) by region; no page contains copied TypeScript. `make docs` enforces that.
 
 | Page | What it covers |

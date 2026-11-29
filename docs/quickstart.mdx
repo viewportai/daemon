@@ -11,11 +11,16 @@ description: Run the daemon from the CLI or supervise agents from code, then pai
 - **Viewer** (`@viewportai/daemon/client`): pairs with a daemon by key and controls its sessions over an
   end-to-end encrypted channel. Browser-safe.
 
-Status: v0.1, unreleased. The CLI, the library, the server, the viewer client and the relay client work.
+Status: v0.1, released as `@viewportai/daemon` 0.32.0. The CLI, the library, the server, the viewer client and the relay client work.
 
 ## Install
 
-Packages are not on npm yet; install from source with Node 22.18 or later; on Node 25+, which ships without corepack, run `npm i -g corepack` first (check with `node --version`):
+```bash
+npm install -g @viewportai/daemon         # Node 22 or later; installs viewport-daemon and the alias vpd
+cd ~/your-project                         # sessions run in the current directory, never in the clone
+```
+
+To work from source instead, with Node 22.18 or later (on Node 25+, which ships without corepack, run `npm i -g corepack` first):
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -23,7 +28,7 @@ cd daemon
 corepack pnpm install
 corepack pnpm exec tsup                   # dist/, including the CLI at dist/cli/bin.js
 alias viewport-daemon="node $PWD/dist/cli/bin.js"
-cd ~/your-project                         # sessions run in the current directory, never in the clone
+cd ~/your-project
 ```
 
 Run sessions from a project directory, not from the clone: the daemon's own code is protected from its agents, so a
