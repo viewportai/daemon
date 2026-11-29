@@ -45,6 +45,9 @@ in the example. README.md cannot use `<include>` on GitHub, so its ts blocks sit
 - Tests never signal a process they did not create. `test/signal-guard.ts` enforces this in every test file and in
   every node process a test spawns; a refused signal fails the test.
 - The real-sandbox tests run on macOS locally and on Linux in the `Sandbox` workflow, which fails when they skip.
+  They need the checkout outside the OS temp dir (a sandbox write root) and a short enough path for a test socket.
+  A checkout that cannot host them fails `make check` with the reason; `VIEWPORT_ALLOW_SANDBOX_SKIP=1` skips them
+  knowingly, and the run still ends with a warning that the sandbox was not covered.
 - Nothing in `make check` or CI calls a model. The real Claude Code inside the sandbox is an opt-in pre-release
   check: `VIEWPORT_LIVE_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=<token> make live-claude`.
 

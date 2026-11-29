@@ -5,6 +5,7 @@
  */
 import fs from "node:fs";
 import { describeLeftovers, findLeftovers, killLeftovers, runTempDir } from "../scripts/leftovers.js";
+import { SKIP_WARNING } from "./sandbox/layout.js";
 
 export default function setup(): () => void {
   const { dir, spellings } = runTempDir("vpdr-");
@@ -23,6 +24,11 @@ export default function setup(): () => void {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
         left = findLeftovers(spellings);
       }
+    }
+    // Repeated after the run, where it cannot scroll away: the real sandbox suite did not run in this checkout.
+    if (SKIP_WARNING) {
+      const bar = "!".repeat(100);
+      process.stderr.write(`\n${bar}\n${SKIP_WARNING}\n${bar}\n\n`);
     }
     killLeftovers(left);
     fs.rmSync(dir, { recursive: true, force: true });

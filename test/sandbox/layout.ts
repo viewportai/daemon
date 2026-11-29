@@ -38,4 +38,20 @@ function problem(): string | undefined {
 
 /** Why the checkout cannot host these tests, or undefined when it can. */
 export const checkoutProblem = problem();
-if (checkoutProblem) console.warn(`sandbox tests that need the checkout outside temp are skipped: ${checkoutProblem}`);
+
+/**
+ * Whether a checkout that cannot host them may skip those tests. Off by default: a skipped real-sandbox suite looks
+ * like a green run, so `make check` fails instead (a test named for the reason) unless VIEWPORT_ALLOW_SANDBOX_SKIP=1.
+ */
+export const sandboxSkipAllowed = process.env.VIEWPORT_ALLOW_SANDBOX_SKIP === "1";
+
+export const SKIP_WARNING = checkoutProblem
+  ? `WARNING: real sandbox tests cannot run in this checkout (${checkoutProblem}). ` +
+    (sandboxSkipAllowed
+      ? "They are SKIPPED because VIEWPORT_ALLOW_SANDBOX_SKIP=1: this run does not cover the sandbox."
+      : "Clone it elsewhere, or set VIEWPORT_ALLOW_SANDBOX_SKIP=1 to skip them knowingly.")
+  : undefined;
+if (SKIP_WARNING) {
+  const bar = "!".repeat(100);
+  console.warn(`\n${bar}\n${SKIP_WARNING}\n${bar}\n`);
+}

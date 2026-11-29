@@ -15,17 +15,30 @@ import { createTestSupervisor, type TestSupervisor } from "../../src/testing/ind
 import { setSignaller } from "../../src/util/signal.js";
 import { listAbortingShell, waitFor, waitForForeground } from "../helpers.js";
 import { allowSignal } from "../signal-guard.js";
-import { checkoutProblem, ROOT } from "./layout.js";
+import { checkoutProblem, ROOT, SKIP_WARNING, sandboxSkipAllowed } from "./layout.js";
 
 /**
  * The real backend (sandbox-exec on macOS, bwrap on Linux) against a hostile but realistic layout under a fake
  * HOME, so no real profile is touched: HOME is a dotfiles-style symlink, `~/.claude` is a symlink, the session runs
  * in a project inside that HOME, and a `VIEWPORT_HOME` override sits inside the writable temp dir. Skipped where the
- * backend is missing, except when VIEWPORT_REQUIRE_SANDBOX=1 (the Linux CI job): then a missing backend fails.
+ * backend is missing, except when VIEWPORT_REQUIRE_SANDBOX=1 (the Linux CI job): then a missing backend fails. A
+ * checkout that cannot host the suite fails too, unless VIEWPORT_ALLOW_SANDBOX_SKIP=1 (see layout.ts).
  */
 const required = process.env.VIEWPORT_REQUIRE_SANDBOX === "1";
 const probe = sandboxFor({ env: process.env });
-const enabled = probe.available && probe.mode === "home" && checkoutProblem === undefined;
+const backend = probe.available && probe.mode === "home";
+const enabled = backend && checkoutProblem === undefined;
+
+// A backend that is there but a checkout that cannot host the suite (under the OS temp dir, or a path too long for a
+// test socket) must not pass silently: it fails, unless VIEWPORT_ALLOW_SANDBOX_SKIP=1 says the skip is intended.
+if (backend && checkoutProblem !== undefined) {
+  if (sandboxSkipAllowed)
+    test.skip(`real sandbox suite SKIPPED (VIEWPORT_ALLOW_SANDBOX_SKIP=1): ${checkoutProblem}`, () => {});
+  else
+    test(`real sandbox suite cannot run: ${checkoutProblem}`, () => {
+      expect.fail(SKIP_WARNING);
+    });
+}
 
 test.runIf(required)("the sandbox backend and node-pty are available (required in this job)", async () => {
   expect(probe.reason ?? "available").toBe("available");
