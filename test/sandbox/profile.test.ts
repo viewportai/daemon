@@ -916,8 +916,28 @@ describe("sandboxFor", () => {
       install: [],
       packageRoot: null,
     });
-    const argv = linux.wrap({ command: "c", args: [], env: {}, cwd: path.join(home, "proj") }).args.join(" ");
-    expect(argv).toContain(`--tmpfs ${fs.realpathSync(big)}`);
+    const w = linux.wrap({ command: "c", args: [], env: {}, cwd: path.join(home, "proj") });
+    w.release?.();
+    const argv = w.args.join(" ");
+    const realBig = fs.realpathSync(big);
+    if (underHostTmp(realBig)) {
+      // The run's temp is under the host's /tmp (Linux CI): the child never sees it, its own dir is mounted at /tmp
+      // and no bind exposes this one, so it gets no rule (a rule would only plant a stub in the private /tmp).
+      const sources = w.args.flatMap((a, i) => (a === "--bind" || a === "--ro-bind" ? [w.args[i + 1]!] : []));
+      expect(sources.filter((src) => realBig === src || realBig.startsWith(`${src}/`))).toEqual([]);
+      expect(mountsUnderHostTmp(w.args)).toEqual([]);
+    } else {
+      expect(argv).toContain(`--tmpfs ${realBig}`);
+    }
+    // Reachable under the host's /tmp: an over-budget dir there that a session writes (its cwd) stays visible, as in
+    // any temp root (a writable root is never covered; its sockets are logged as unsearched), and is bound on top.
+    const project = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "vpd-sbx-bigproj-")));
+    created.push(project);
+    for (let i = 0; i <= SOCKET_SCAN_BUDGET; i++) fs.writeFileSync(path.join(project, `f${i}`), "");
+    const inTmp = linux.wrap({ command: "c", args: [], env: {}, cwd: project });
+    inTmp.release?.();
+    expect(inTmp.args.join(" ")).toContain(`--bind ${project} ${project}`);
+    expect(inTmp.args.join(" ")).not.toContain(`--tmpfs ${project}`);
   });
 
   test("sandbox.network none: macOS denies network*, Linux unshares the network namespace", () => {
