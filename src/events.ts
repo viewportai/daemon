@@ -97,6 +97,8 @@ export function toTrajectory(
           decision: event.resolved_by === "handler" ? event.decision : "ask",
           status: event.resolved_by === "timeout" ? "expired" : event.decision === "allow" ? "approved" : "denied",
           decided_by: event.resolved_by,
+          // Like a tool call: started when it was asked (when that is known), latency until it was answered.
+          started_at: requested?.at ?? event.at,
           ...(requested ? { latency_ms: ms(requested.at, event.at) } : {}),
         });
         break;

@@ -392,7 +392,10 @@ describe("claude-code runner: exit and errors", () => {
   });
 
   test("a missing SDK fails start with runner_unavailable, and probe says why", async () => {
-    const missing = Object.assign(new Error("not found"), { code: "ERR_MODULE_NOT_FOUND" });
+    const missing = Object.assign(
+      new Error("Cannot find package '@anthropic-ai/claude-agent-sdk' imported from /x/dist/index.js"),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
     const runner = claudeCodeRunner({ loadQuery: () => Promise.reject(missing) });
     const probe = await runner.probe();
     expect(probe).toMatchObject({ name: "claude-code", available: false, capabilities: { approvals: true } });

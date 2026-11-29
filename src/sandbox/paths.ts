@@ -119,27 +119,44 @@ export interface DenyRootInput {
   denyCredentials?: boolean | undefined;
 }
 
+/** A deny root and what it is, as a clause for refusal messages ("Console's home, which children may not ..."). */
+export interface DenyRoot {
+  path: string;
+  what: string;
+}
+
 /**
  * What children may neither read nor write (wire 7): every daemon home (the configured one, `$VIEWPORT_HOME`, the
  * default `~/.viewport/daemon`), Console's home, `~/.viewport/viewer`, the browser profile roots of this OS, and
  * the configured extras. Literal paths, not yet resolved.
  */
 export function denyRoots(input: DenyRootInput): string[] {
+  return labeledDenyRoots(input).map((r) => r.path);
+}
+
+/** {@link denyRoots}, each with what it is. Same paths, same order. */
+export function labeledDenyRoots(input: DenyRootInput): DenyRoot[] {
   const { env, homes } = input;
-  const out: string[] = [];
-  if (input.daemonHome) out.push(path.resolve(input.daemonHome));
-  if (env.VIEWPORT_HOME) out.push(path.resolve(env.VIEWPORT_HOME));
-  if (env.VIEWPORT_CONSOLE_HOME) out.push(path.resolve(env.VIEWPORT_CONSOLE_HOME));
+  const out: DenyRoot[] = [];
+  const add = (p: string, what: string) => out.push({ path: p, what: `${what}, which children may not read or write` });
+  if (input.daemonHome) add(path.resolve(input.daemonHome), "the daemon home");
+  if (env.VIEWPORT_HOME) add(path.resolve(env.VIEWPORT_HOME), "the daemon home in $VIEWPORT_HOME");
+  if (env.VIEWPORT_CONSOLE_HOME) add(path.resolve(env.VIEWPORT_CONSOLE_HOME), "Console's home");
   for (const home of homes) {
-    out.push(
-      path.join(home, ".viewport", "daemon"),
-      path.join(home, ".viewport", "console"),
-      path.join(home, ".viewport", "viewer"),
-    );
-    for (const root of BROWSER_PROFILE_ROOTS[input.platform] ?? []) out.push(expandUnderHome(root, home, env));
-    if (input.denyCredentials) for (const root of CREDENTIAL_PATHS) out.push(expandUnderHome(root, home, env));
+    out.push({
+      path: path.join(home, ".viewport", "daemon"),
+      what: "the default daemon home, which is always protected, even with --home and even if it does not exist yet",
+    });
+    add(path.join(home, ".viewport", "console"), "Console's home");
+    add(path.join(home, ".viewport", "viewer"), "the local viewer's home");
+    for (const root of BROWSER_PROFILE_ROOTS[input.platform] ?? []) {
+      add(expandUnderHome(root, home, env), "a browser profile");
+    }
+    if (input.denyCredentials) {
+      for (const root of CREDENTIAL_PATHS) add(expandUnderHome(root, home, env), "a credential store");
+    }
   }
-  for (const extra of input.denyRead ?? []) out.push(path.resolve(extra));
+  for (const extra of input.denyRead ?? []) add(path.resolve(extra), "listed in sandbox.denyRead");
   return out;
 }
 

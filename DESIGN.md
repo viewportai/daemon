@@ -1,7 +1,6 @@
 # Viewport Daemon: design
 
-Status: v0.1 rebuild, unreleased; ships as `0.32.0` (breaking, from the earlier codebase's `0.31.0`); first release
-planned for December 2026.
+Status: v0.1 rebuild, unreleased; ships as `0.32.0` (breaking, from the earlier codebase's `0.31.0`).
 Wire contract: `docs/reference/wire-protocol.mdx` (normative). Relay: `viewportai/relay`, same contract.
 
 ## 0. What it is, in one sentence

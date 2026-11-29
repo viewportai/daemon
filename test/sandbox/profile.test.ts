@@ -265,6 +265,60 @@ describe("sandboxFor", () => {
     expect(sandboxFor({ childIsolation: "none" }).checkCwd("/")).toBeUndefined();
   });
 
+  test("a cwd refusal names the root that fired and why it is protected", () => {
+    // The daemon runs with --home elsewhere, the user's HOME has no ~/.viewport yet, and the cwd is the parent of
+    // HOME (like /Users). The default daemon home still protects the cwd, and the message has to say so.
+    const dir = tmp();
+    const users = path.join(dir, "Users");
+    const home = path.join(users, "me");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    const daemonHome = path.join(dir, "vpa");
+    const consoleHome = path.join(dir, "console");
+    const base = {
+      platform: "darwin" as const,
+      probe: ok,
+      homes: [home],
+      env: { HOME: home },
+      daemonHome,
+      install: [path.join(dir, "opt", "vpd")],
+    };
+    const sandbox = sandboxFor(base);
+    const why = (cwd: string, s = sandbox): string => {
+      try {
+        s.checkCwd(cwd);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return "allowed";
+    };
+    expect(fs.existsSync(path.join(home, ".viewport"))).toBe(false);
+    const parent = why(users);
+    expect(parent).toContain(`it contains ${path.join(home, ".viewport", "daemon")}, the default daemon home`);
+    expect(parent).toContain("always protected, even with --home and even if it does not exist yet");
+    expect(parent).not.toContain(daemonHome);
+    // The configured home is named as the daemon home, inside or above it.
+    expect(why(dir)).toContain(`it contains ${daemonHome}, the daemon home`);
+    expect(why(path.join(daemonHome, "sub"))).toContain(`it is inside ${daemonHome}, the daemon home`);
+    // Every other kind of root says what it is.
+    const consoleSandbox = sandboxFor({ ...base, env: { HOME: home, VIEWPORT_CONSOLE_HOME: consoleHome } });
+    expect(why(path.join(consoleHome, "x"), consoleSandbox)).toMatch(/inside .*console, Console's home/);
+    expect(why(path.join(home, ".viewport", "console", "x"))).toMatch(/inside .*console, Console's home/);
+    expect(why(path.join(home, ".viewport", "viewer", "x"))).toMatch(/viewer, the local viewer's home/);
+    expect(why(path.join(home, "Library", "Application Support", "Firefox", "p"))).toMatch(
+      /Firefox, a browser profile/,
+    );
+    expect(why(path.join(home, "Library", "LaunchAgents", "x"))).toMatch(/LaunchAgents, which runs code later/);
+    expect(why(path.join(dir, "opt", "vpd", "lib"))).toMatch(/vpd, the daemon's own install/);
+    expect(why(path.join(home, ".viewport", "state"))).toMatch(
+      /inside .*\.viewport, where daemon homes and runner state live/,
+    );
+    const extra = sandboxFor({ ...base, denyRead: [path.join(dir, "secret")] });
+    expect(why(path.join(dir, "secret", "x"), extra)).toMatch(/secret, listed in sandbox\.denyRead/);
+    const env = sandboxFor({ ...base, env: { HOME: home, VIEWPORT_HOME: path.join(dir, "envhome") } });
+    expect(why(path.join(dir, "envhome", "x"), env)).toMatch(/envhome, the daemon home in \$VIEWPORT_HOME/);
+    expect(why(path.join(home, "proj"))).toBe("allowed");
+  });
+
   test("toolchain dirs and the daemon's PATH are protected; caches beside them stay allowable", () => {
     const dir = tmp();
     const home = path.join(dir, "home");

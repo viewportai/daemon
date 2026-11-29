@@ -35,9 +35,9 @@ import {
 import { SANDBOX_EXEC, SWEEP_SOURCE, sandboxExecArgv, sbplProfile, sweepPython } from "./macos.js";
 import {
   ancestorsOf,
-  denyRoots,
   homesOf,
   installRoots,
+  labeledDenyRoots,
   persistencePaths,
   realpathLoose,
   tempRoots,
@@ -428,7 +428,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const realpath = options.realpath;
   const real = (p: string) => realpathLoose(p, realpath);
   const homes = options.homes ?? homesOf(env);
-  const denyLexical = denyRoots({
+  const denyLabeled = labeledDenyRoots({
     platform,
     homes,
     env,
@@ -436,11 +436,11 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     denyRead: options.denyRead,
     denyCredentials: options.denyCredentials,
   });
+  const denyLexical = denyLabeled.map((r) => r.path);
   const denied = outermost(uniqueReal(denyLexical, realpath));
-  const protectLexical = unique([
-    ...persistencePaths(platform, homes, env),
-    ...(options.install ?? installRoots(import.meta.url)),
-  ]).map((p) => path.resolve(p));
+  const persistence = persistencePaths(platform, homes, env);
+  const install = options.install ?? installRoots(import.meta.url);
+  const protectLexical = unique([...persistence, ...install]).map((p) => path.resolve(p));
   const protectedReal = outermost(uniqueReal(protectLexical, realpath)).filter(
     (p) => !denied.some((d) => within(p, d)),
   );
@@ -471,6 +471,17 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     ),
     ...cacheRootsFromEnv(env).flatMap((p) => [p, real(p)]),
   ]);
+  // What each root is, in both spellings, for refusals: the first label for a path wins (the configured home
+  // before the default one when they are the same directory).
+  const labels = new Map<string, string>();
+  const label = (p: string, what: string) => {
+    for (const form of [path.resolve(p), real(p)]) if (!labels.has(form)) labels.set(form, what);
+  };
+  for (const r of denyLabeled) label(r.path, r.what);
+  for (const p of persistence) label(p, "which runs code later, outside the sandbox");
+  for (const p of install) label(p, "the daemon's own install, which children may not write");
+  for (const p of viewportRoots) label(p, "where daemon homes and runner state live");
+  const describe = (root: string): string => `${root}, ${labels.get(root) ?? "which children may not write"}`;
   /** Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`. */
   const refusal = (p: string, strict = true): string | undefined => {
     const all = strict ? strictRoots : roots;
@@ -478,9 +489,9 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (form === path.parse(form).root) return "it is the filesystem root";
       if (homesAll.includes(form)) return "it is your home directory";
       const inside = all.find((r) => within(form, r));
-      if (inside) return `it is inside ${inside}, which children may not write`;
+      if (inside) return `it is inside ${describe(inside)}`;
       const contains = all.find((r) => within(r, form));
-      if (contains) return `it contains ${contains}, which children may not write`;
+      if (contains) return `it contains ${describe(contains)}`;
       const cache = cacheRoots.find((c) => within(c, form));
       if (cache) return `it is or contains ${cache}, which holds toolchain code and config`;
     }

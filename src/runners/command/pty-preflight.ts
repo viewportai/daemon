@@ -1,20 +1,21 @@
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DaemonError } from "../../errors.js";
 
 /**
  * node-pty 1.1.0 can ship its macOS `spawn-helper` without the executable bit, and every spawn then fails with
  * "posix_spawnp failed". The fix: restore the bit on the
- * package's own helper only, refusing symlinks or files outside the package.
+ * package's own helper only, refusing symlinks or files outside the package. `packageDir` is node-pty's directory as
+ * the ESM resolver finds it (never $NODE_PATH or the home's module dirs).
  */
 export function ensurePtyHelperExecutable(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  packageDir: string = path.dirname(fileURLToPath(import.meta.resolve("node-pty/package.json"))),
 ): void {
   if (platform !== "darwin") return;
-  const require = createRequire(import.meta.url);
-  const root = fs.realpathSync(path.dirname(require.resolve("node-pty/package.json")));
+  const root = fs.realpathSync(packageDir);
   const candidates = [
     path.join("prebuilds", `darwin-${arch}`, "spawn-helper"),
     path.join("build", "Release", "spawn-helper"),

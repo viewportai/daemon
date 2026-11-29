@@ -3,7 +3,7 @@
  * only over `<home>/daemon.sock`. `main` never calls `process.exit`; it returns the exit code.
  */
 import { DAEMON_VERSION } from "../server/serve.js";
-import { commandHelp, parseArgs } from "./args.js";
+import { commandHelp, GLOBAL_FLAGS, parseArgs } from "./args.js";
 import { claudeTokenCommand } from "./claude-token.js";
 import { type Command, doctorCommand, downCommand, serveCommand, statusCommand, upCommand } from "./daemon.js";
 import { CliError, EXIT, EXIT_CODES_HELP } from "./exit.js";
@@ -52,7 +52,7 @@ const GROUPS: [string, string[]][] = [
 export function overallHelp(): string {
   const width = Math.max(...Object.keys(COMMANDS).map((k) => k.length));
   const lines = [
-    `Usage: ${PROGRAM} <command> [flags]      (alias: vpd)`,
+    `Usage: ${PROGRAM} [--home <dir>] [--json] <command> [flags]      (alias: vpd)`,
     "",
     "Run and supervise agents on this machine, and pair viewers with it.",
   ];
@@ -62,7 +62,8 @@ export function overallHelp(): string {
   }
   lines.push(
     "",
-    "Every command takes --home <dir>, --json and --help. Home: --home, else $VIEWPORT_HOME, else ~/.viewport/daemon.",
+    "Every command takes --home <dir>, --json and --help, before or after the command name.",
+    "Home: --home, else $VIEWPORT_HOME, else ~/.viewport/daemon.",
     "",
     EXIT_CODES_HELP,
     "",
@@ -70,13 +71,52 @@ export function overallHelp(): string {
   return lines.join("\n");
 }
 
+/**
+ * Global flags given before the command name (`--home <dir> up`), moved to after it so the command's own parser
+ * sees them. Stops at the first token that is not a global flag. `--help` and `--version` stay where they are.
+ */
+function hoistGlobals(argv: readonly string[]): { lead: string[]; rest: string[] } {
+  const lead: string[] = [];
+  let i = 0;
+  for (; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (!arg.startsWith("--") || arg === "--") break;
+    const eq = arg.indexOf("=");
+    const name = arg.slice(2, eq < 0 ? undefined : eq);
+    const flag = GLOBAL_FLAGS[name];
+    if (!flag || name === "help") break;
+    if (flag.type === "string" && eq < 0) {
+      const value = argv[i + 1];
+      if (value === undefined || value === "--")
+        throw usageError(`--${name} needs a value${flag.value ? ` ${flag.value}` : ""}.`);
+      lead.push(arg, value);
+      i++;
+    } else lead.push(arg);
+  }
+  return { lead, rest: argv.slice(i) };
+}
+
+const usageError = (message: string): CliError => new CliError(message, EXIT.usage, "cli.usage");
+
 /** Run one command line. Returns the exit code. */
 export async function main(argv: readonly string[], io: CliIO): Promise<number> {
-  const json = argv.includes("--json");
+  // --json counts only before `--`: after it, the words belong to the session's program.
+  const dash = argv.indexOf("--");
+  const json = (dash < 0 ? argv : argv.slice(0, dash)).includes("--json");
   const out = new Output(io, json);
-  const first = argv[0];
+  let lead: string[];
+  let words: readonly string[];
+  try {
+    ({ lead, rest: words } = hoistGlobals(argv));
+  } catch (error) {
+    return report(error, out);
+  }
+  const first = words[0];
+  if (first === undefined && lead.length > 0) {
+    return report(usageError(`Name a command after the global flags. Run \`${PROGRAM} --help\`.`), out);
+  }
   if (first === undefined || first === "--help" || first === "-h" || first === "help") {
-    const topic = first === "help" ? argv.slice(1).join(" ") : "";
+    const topic = first === "help" ? words.slice(1).join(" ") : "";
     const command = COMMANDS[topic];
     io.stdout.write(command ? commandHelp(PROGRAM, command.spec) : overallHelp());
     return first === undefined ? EXIT.usage : EXIT.ok;
@@ -85,23 +125,24 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
     out.result({ version: DAEMON_VERSION }, DAEMON_VERSION);
     return EXIT.ok;
   }
-  const two = `${first} ${argv[1] ?? ""}`.trim();
-  const [name, args] = first === "peers" ? [COMMANDS[two] ? two : undefined, argv.slice(2)] : [first, argv.slice(1)];
+  if (first.startsWith("-")) {
+    return report(usageError(`Unknown flag ${first.split("=")[0]} before the command.`), out);
+  }
+  const two = `${first} ${words[1] ?? ""}`.trim();
+  const [name, tail] = first === "peers" ? [COMMANDS[two] ? two : undefined, words.slice(2)] : [first, words.slice(1)];
   const command = name ? COMMANDS[name] : undefined;
   if (!command) {
     return report(
-      new CliError(
+      usageError(
         first === "peers"
           ? "Use `peers ls` or `peers revoke <peer_id>`."
           : `Unknown command ${JSON.stringify(first)}. Run \`${PROGRAM} --help\`.`,
-        EXIT.usage,
-        "cli.usage",
       ),
       out,
     );
   }
   try {
-    const parsed = parseArgs(command.spec, args);
+    const parsed = parseArgs(command.spec, [...lead, ...tail]);
     if (parsed.flags.help) {
       io.stdout.write(commandHelp(PROGRAM, command.spec));
       return EXIT.ok;

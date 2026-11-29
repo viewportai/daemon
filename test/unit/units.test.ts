@@ -1,8 +1,11 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test, vi } from "vitest";
 import { systemClock } from "../../src/clock.js";
 import { childEnv, envSecret, MINIMAL_ENV_KEYS, takeEnvSecrets } from "../../src/env.js";
@@ -14,7 +17,7 @@ import { createSupervisor } from "../../src/index.js";
 import { silentLogger } from "../../src/logger.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { groupExists, terminateGroup } from "../../src/runners/command/process-group.js";
-import { type PtyHandle, type PtyModule, startPty } from "../../src/runners/command/pty.js";
+import { loadProblem, NOT_INSTALLED, type PtyHandle, type PtyModule, startPty } from "../../src/runners/command/pty.js";
 import { checkPty } from "../../src/runners/command/pty-check.js";
 import { ensurePtyHelperExecutable } from "../../src/runners/command/pty-preflight.js";
 import { resolveCommand } from "../../src/runners/command/resolve.js";
@@ -181,6 +184,105 @@ describe("util", () => {
   });
 });
 
+describe("node-pty load errors", () => {
+  const missing = (name: string) =>
+    Object.assign(new Error(`Cannot find module '${name}'\nRequire stack:\n- /x/node_modules/node-pty/lib/index.js`), {
+      code: "MODULE_NOT_FOUND",
+    });
+  test("only node-pty itself missing counts as not installed", () => {
+    expect(loadProblem(missing("node-pty"))).toBe(NOT_INSTALLED);
+    // A broken install (a dependency or the native build missing) is a failure doctor must show, not "not installed".
+    expect(loadProblem(missing("../build/Release/pty.node"))).toMatch(
+      /^node-pty could not be loaded: Cannot find module/,
+    );
+    expect(loadProblem(new Error("dlopen failed"))).toBe("node-pty could not be loaded: dlopen failed");
+    // The ESM resolver's wording for a missing package.
+    const esm = Object.assign(new Error("Cannot find package 'node-pty' imported from /x/pty.js"), {
+      code: "ERR_MODULE_NOT_FOUND",
+    });
+    expect(loadProblem(esm)).toBe(NOT_INSTALLED);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "node-pty planted in $NODE_PATH or ~/.node_modules is never loaded",
+    async () => {
+      // The loader bundled alone into a dir with no node_modules above it, run with a HOME and NODE_PATH that each
+      // hold a fake node-pty. CommonJS lookup would load either one as native code in the daemon.
+      const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "vpd-ptyres-")));
+      try {
+        const plant = async (at: string, marker: string) => {
+          await fs.mkdir(path.join(at, "node-pty"), { recursive: true });
+          await fs.writeFile(path.join(at, "node-pty", "package.json"), '{"name":"node-pty","main":"index.js"}');
+          await fs.writeFile(
+            path.join(at, "node-pty", "index.js"),
+            `require("fs").writeFileSync(${JSON.stringify(marker)}, "loaded"); exports.spawn = () => {};`,
+          );
+        };
+        const home = path.join(dir, "home");
+        const nodePath = path.join(dir, "np");
+        const app = path.join(dir, "app");
+        await plant(path.join(home, ".node_modules"), path.join(dir, "home-loaded"));
+        await plant(nodePath, path.join(dir, "node-path-loaded"));
+        await fs.mkdir(app);
+        // esbuild through tsup's own dependency: a clean pnpm install links no bin for a transitive package.
+        const fromTsup = createRequire(createRequire(import.meta.url).resolve("tsup/package.json"));
+        const esbuild = (await import(pathToFileURL(fromTsup.resolve("esbuild")).href)) as {
+          build(options: Record<string, unknown>): Promise<{ errors: unknown[] }>;
+        };
+        const bundle = await esbuild.build({
+          entryPoints: [path.resolve("src/runners/command/pty.ts")],
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          outfile: path.join(app, "pty.mjs"),
+          logLevel: "silent",
+        });
+        expect(bundle.errors).toEqual([]);
+        const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, NODE_PATH: nodePath };
+        const node = (code: string) =>
+          spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: app, env, encoding: "utf8" });
+        // The plants work: a plain CommonJS require from the same place finds them.
+        const control = node(`import { createRequire } from "node:module"; createRequire("${app}/x.js")("node-pty");`);
+        expect(control.status, control.stderr).toBe(0);
+        expect(await fs.readFile(path.join(dir, "node-path-loaded"), "utf8")).toBe("loaded");
+        await fs.rm(path.join(dir, "node-path-loaded"));
+        const ran = node(
+          `const m = await import("${app}/pty.mjs"); process.stdout.write(JSON.stringify(await m.nodePtyStatus()));`,
+        );
+        expect(ran.status, ran.stderr).toBe(0);
+        expect(JSON.parse(ran.stdout)).toEqual({ problem: NOT_INSTALLED });
+        for (const marker of ["home-loaded", "node-path-loaded"]) {
+          await expect(fs.access(path.join(dir, marker)), marker).rejects.toThrow();
+        }
+        // Without NODE_PATH the home plant is the one CommonJS finds; the loader still refuses it.
+        const homeOnly = spawnSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `const m = await import("${app}/pty.mjs"); process.stdout.write(JSON.stringify(await m.nodePtyStatus()));`,
+          ],
+          { cwd: app, env: { PATH: env.PATH, HOME: home }, encoding: "utf8" },
+        );
+        expect(JSON.parse(homeOnly.stdout)).toEqual({ problem: NOT_INSTALLED });
+        await expect(fs.access(path.join(dir, "home-loaded"))).rejects.toThrow();
+        // "Not installed" is not cached: node-pty installed next to the loader later is found without a restart.
+        await fs.writeFile(path.join(app, "package.json"), '{"type":"module"}');
+        const later = node(
+          `const m = await import("${app}/pty.mjs"); const before = await m.nodePtyStatus();` +
+            `const fs = await import("node:fs"); fs.cpSync("${nodePath}/node-pty", "${app}/node_modules/node-pty", { recursive: true });` +
+            `const after = await m.nodePtyStatus(); process.stdout.write(JSON.stringify({ before, after: typeof after.pty?.spawn }));`,
+        );
+        expect(later.status, later.stderr).toBe(0);
+        expect(JSON.parse(later.stdout)).toEqual({ before: { problem: NOT_INSTALLED }, after: "function" });
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+});
+
 describe("toTrajectory", () => {
   const at = (s: number) => `2026-01-01T00:00:0${s}.000Z`;
   test("approval outcomes map to trajectory approval events; works without info", () => {
@@ -224,6 +326,7 @@ describe("toTrajectory", () => {
         decision: "ask",
         status: "expired",
         decided_by: "timeout",
+        started_at: at(0),
         latency_ms: 5000,
       },
       {
@@ -232,6 +335,7 @@ describe("toTrajectory", () => {
         decision: "ask",
         status: "approved",
         decided_by: "local",
+        started_at: at(6),
       },
     ]);
     expect(t).toMatchObject({
@@ -241,6 +345,8 @@ describe("toTrajectory", () => {
       started_at: at(0),
     });
     expect(toTrajectory([]).events).toEqual([]);
+    // Every trajectory event has a start time: the request when it is known, else the resolution.
+    for (const e of t.events) expect(e.started_at, String(e.approval_id)).toEqual(expect.any(String));
   });
 });
 

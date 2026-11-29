@@ -536,6 +536,14 @@ describe("pairing", () => {
     const stopped = await pairing;
     expect(stopped.code).toBe(EXIT.interrupted);
     expect(stopped.err).toContain("The link stays valid until");
+    expect(stopped.err).toContain("Waiting for a controller to pair");
+    expect(stopped.err).not.toContain("viewer");
+    // The waiting line names the role the link grants.
+    const vt = terminal();
+    const asViewer = run(["pair", "--role", "viewer"], vt);
+    await until(() => vt.stdout().includes("#v=1"));
+    vt.interrupt();
+    expect((await asViewer).err).toContain("Waiting for a viewer to pair");
     // With --confirm, Ctrl-C leaves nobody to confirm: the message says the link now refuses viewers.
     const ct = terminal();
     const confirming = run(["pair", "--confirm"], ct);

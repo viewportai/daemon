@@ -150,15 +150,15 @@ export const pairCommand: Command = {
       }
       if (!wait) return EXIT.ok;
       // What Ctrl-C leaves behind. Without --confirm the offer stays redeemable. With it, this connection is the
-      // only one that can confirm, so once it goes the daemon refuses every viewer of this link until it expires.
+      // only one that can confirm, so once it goes the daemon refuses everyone who opens this link until it expires.
       const expires = when(offer.expires_at);
       const afterStop = confirm
-        ? `Nobody is left to confirm, so the daemon refuses every viewer of this link until it expires (${expires}). Run pair again for a new link.`
-        : `The link stays valid until ${expires}: a viewer can still pair with it (see peers ls).`;
+        ? `Nobody is left to confirm, so the daemon refuses everyone who opens this link until it expires (${expires}). Run pair again for a new link.`
+        : `The link stays valid until ${expires}: a ${shownRole} can still pair with it (see peers ls).`;
       out.note(
         confirm
-          ? "Waiting for a viewer... (Ctrl-C stops waiting and refuses this link: nobody is left to confirm)"
-          : "Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)",
+          ? `Waiting for a ${shownRole} to pair... (Ctrl-C stops waiting and refuses this link: nobody is left to confirm)`
+          : `Waiting for a ${shownRole} to pair... (Ctrl-C stops waiting; the link stays valid until it expires)`,
       );
       expiry = setTimeout(() => emit({ type: "expired" }), Math.max(0, Date.parse(offer.expires_at) - Date.now()));
 
@@ -169,7 +169,11 @@ export const pairCommand: Command = {
         carried = undefined;
         switch (event.type) {
           case "expired":
-            throw new CliError("The link expired before a viewer paired.", EXIT.error, "daemon.pair_offer_invalid");
+            throw new CliError(
+              `The link expired before a ${shownRole} paired.`,
+              EXIT.error,
+              "daemon.pair_offer_invalid",
+            );
           case "interrupted":
             out.note(`Stopped waiting. ${afterStop}`);
             return EXIT.interrupted;

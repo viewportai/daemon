@@ -41,7 +41,7 @@ function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code:
 }
 
 try {
-  const up = await vpd(["up", "--direct", "127.0.0.1:0"]);
+  const up = await vpd(["up", "--name", "demo", "--direct", "127.0.0.1:0"]);
   assert.equal(up.code, 0, up.out);
   assert.match(up.out, /^Isolation +home$/m);
 

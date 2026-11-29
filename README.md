@@ -76,9 +76,7 @@ sandbox by default (see [Security](#security)).
 
 ## Install
 
-Not yet published; the first release is planned for December 2026. This rebuild ships as `@viewportai/daemon`
-0.32.0. Versions 0.31.x and earlier on npm are the earlier codebase with a different protocol; do not install them
-for this code. Until then, install from source:
+Packages are not on npm yet; install from source:
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -92,6 +90,9 @@ Node 22 or later (on Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; 
 nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
 `viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
 token; the examples do not.
+
+This rebuild will ship as `@viewportai/daemon` 0.32.0. Versions 0.31.x and earlier on npm are the earlier codebase
+with a different protocol; do not install them for this code.
 
 ## Getting started in 5 minutes
 
@@ -115,19 +116,20 @@ prints that command's own stdout and stderr unchanged:
 corepack pnpm exec tsx scripts/run-examples.ts cli-quickstart
 ```
 
-Output, copied from a run (the home is a temp dir, so its path is long). The one line starting with `#` is added by
-the script to show `run`'s exit code; everything else is the CLI's own output:
+Output, copied from a run, with the temp home's path shortened to `<tmp>` and the pairing link's key and secret
+elided. The one line starting with `#` is added by the script to show `run`'s exit code; everything else is the
+CLI's own output:
 
 ```text
 == cli-quickstart: ok
-   $ viewport-daemon up --direct 127.0.0.1:0
-   Started the daemon (pid 73613); log /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi/daemon.log.
+   $ viewport-daemon up --name demo --direct 127.0.0.1:0
+   Started the daemon (pid 73613); log <tmp>/vpd-plBJPi/daemon.log.
    Daemon     running (pid 73613)
    ID         vpd_6osiagoapf2woittw643jm4gut
-   Name       Mac
+   Name       demo
    Version    0.32.0
-   Home       /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi
-   Socket     /var/folders/jn/wbw584hj74nbbw2ql1ncsscc0000gn/T/vpde-G5crXa/vpd-plBJPi/daemon.sock
+   Home       <tmp>/vpd-plBJPi
+   Socket     <tmp>/vpd-plBJPi/daemon.sock
    Direct     ws://127.0.0.1:57038/v1/connect
    Relay      off
    Isolation  home
@@ -150,9 +152,9 @@ the script to show `run`'s exit code; everything else is the CLI's own output:
    $ viewport-daemon stop ses_01M8FA6REV8B42G3MAC70GSHV9
    ses_01M8FA6REV8B42G3MAC70GSHV9 stopped
    $ viewport-daemon pair --role viewer
-   http://127.0.0.1:7071/pair#v=1&k=T_cV97TXzGC15ML-FV7ujAByGM9eHjxHQW_jVSyJGig&o=off_01M8FA6S5T5YA1DA18NK9NASG2&s=tpDsBcSMl01878vm-J0zf51TghtLtfWEOsMY7wUi99Q&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=Mac
+   http://127.0.0.1:7071/pair#v=1&k=<daemon key>&o=off_...&s=<secret>&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=demo
    Single use, viewer, expires 2026-11-27 15:22:34. Treat it like a password.
-   Waiting for a viewer... (Ctrl-C stops waiting; the link stays valid until it expires)
+   Waiting for a viewer to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
    Paired with phone (viewer)
    $ viewport-daemon peers ls
    PEER                            ROLE    NAME   PAIRED               LAST SEEN
@@ -203,6 +205,16 @@ The commands, grouped as `viewport-daemon --help` lists them:
 | Sessions | `run`, `start`, `ls`, `attach`, `stop`, `approve`, `deny` |
 | Pairing | `pair`, `peers ls`, `peers revoke` |
 | Agents | `claude-token`: store a Claude Code token (from `claude setup-token`, read from stdin) in the daemon home, 0600, for the sandboxed `claude-code` runner |
+
+A sandboxed session from start to stop: the session prints, the child sandbox refuses it the daemon home, and
+`run` exits with the session's own code.
+
+![Terminal: viewport-daemon up starts the daemon with isolation home; viewport-daemon run -- sh -c prints "building...", ls of ~/.viewport/daemon fails with "Operation not permitted", echo $? prints 3; viewport-daemon down stops the daemon.](docs/assets/daemon-session.gif)
+
+`viewport-daemon doctor` adds checks to the status: file modes in the home, the socket path length, Node, and a real
+PTY spawn.
+
+![Terminal: viewport-daemon doctor shows the running daemon's status, then checks for node, socket, home, token, identity, log, state and pid files, all ok, and "pty ok node-pty spawns terminal sessions (test shell ran)".](docs/assets/daemon-doctor.gif)
 
 ## Use cases
 

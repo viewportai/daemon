@@ -207,7 +207,10 @@ describe("lazySdk", () => {
   });
 
   test("a missing package is runner_unavailable with the install command, and a later call retries", async () => {
-    const missing = Object.assign(new Error("Cannot find package"), { code: "ERR_MODULE_NOT_FOUND" });
+    const missing = Object.assign(
+      new Error("Cannot find package '@anthropic-ai/claude-agent-sdk' imported from /x/dist/index.js"),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
     const load = vi.fn().mockRejectedValueOnce(missing).mockResolvedValueOnce("sdk");
     const get = lazySdk("claude-code", "@anthropic-ai/claude-agent-sdk", load);
     const error = await get().catch((e: unknown) => e);
@@ -226,9 +229,18 @@ describe("lazySdk", () => {
       message: "The my-agent runner could not load my-agent-sdk: bad export",
     });
     const commonJs = lazySdk("x", "p", () =>
-      Promise.reject(Object.assign(new Error("m"), { code: "MODULE_NOT_FOUND" })),
+      Promise.reject(Object.assign(new Error("Cannot find module 'p'\nRequire stack:"), { code: "MODULE_NOT_FOUND" })),
     );
     await expect(commonJs()).rejects.toThrow(/needs p/);
+    // A dependency missing inside an installed package is a broken install, not "install p".
+    const broken = lazySdk("x", "p", () =>
+      Promise.reject(
+        Object.assign(new Error("Cannot find package 'zod' imported from /x/node_modules/p/index.js"), {
+          code: "ERR_MODULE_NOT_FOUND",
+        }),
+      ),
+    );
+    await expect(broken()).rejects.toThrow("The x runner could not load p: Cannot find package 'zod' imported from");
   });
 });
 

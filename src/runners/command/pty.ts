@@ -1,6 +1,9 @@
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DaemonError } from "../../errors.js";
-import { describeModule, withFunction } from "../../util/interop.js";
+import { describeModule, isSelfMissing, withFunction } from "../../util/interop.js";
 import type { RunnerExit, RunnerIO, RunnerProcess } from "../types.js";
 import { OutputChunker } from "./output.js";
 import { terminateGroup } from "./process-group.js";
@@ -37,34 +40,65 @@ export interface NodePtyStatus {
 }
 
 /**
- * Load node-pty once through its native CommonJS entry point. Concurrent dynamic imports can expose a partially
- * initialized namespace on Node 24. Keep export-shape validation so a malformed installation reports its shape
- * instead of failing every terminal session later.
+ * Load node-pty through its native CommonJS entry point, resolved with ESM rules. Concurrent dynamic imports can
+ * expose a partially initialized namespace on Node 24, so the entry is required synchronously. The ESM resolver
+ * looks only in node_modules above this package: a plain `require("node-pty")` would also search $NODE_PATH,
+ * ~/.node_modules, ~/.node_libraries and $PREFIX/lib/node, and whatever it found there would run as native code in
+ * the unsandboxed daemon. Export shapes are validated so a malformed install reports its shape. A success is cached
+ * for the process; a failure is not, so installing node-pty later works without a restart.
  */
 export function nodePtyStatus(): Promise<NodePtyStatus> {
-  cached ??= (async (): Promise<NodePtyStatus> => {
+  if (cached) return cached;
+  const loading = (async (): Promise<NodePtyStatus> => {
     if (process.platform === "win32") return { problem: "terminal sessions are not supported on Windows" };
+    let entry: string;
     let mod: unknown;
     try {
-      // node-pty is CommonJS. Load it synchronously so concurrent SDK probes cannot
-      // expose a partially initialized ESM namespace on Node 24.
-      mod = createRequire(import.meta.url)("node-pty");
+      entry = resolveNodePty();
+      mod = createRequire(import.meta.url)(entry);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND"
-        ? { problem: NOT_INSTALLED }
-        : { problem: `node-pty could not be loaded: ${(error as Error).message}` };
+      return { problem: loadProblem(error) };
     }
     const pty = withFunction(mod, "spawn") as PtyModule | undefined;
     if (!pty) return { problem: `node-pty loaded without a spawn() function (${describeModule(mod)})` };
     try {
-      ensurePtyHelperExecutable();
+      ensurePtyHelperExecutable(process.platform, process.arch, packageRoot(entry));
     } catch (error) {
       return { problem: (error as Error).message };
     }
     return { pty };
   })();
-  return cached;
+  cached = loading;
+  void loading.then((status) => {
+    if (!status.pty && cached === loading) cached = undefined;
+  });
+  return loading;
+}
+
+/** node-pty's entry file, by the ESM resolver (node_modules only, never $NODE_PATH or the home's module dirs). */
+export function resolveNodePty(resolve: (specifier: string) => string = (s) => import.meta.resolve(s)): string {
+  return fileURLToPath(resolve("node-pty"));
+}
+
+/** The directory of the package.json that owns `file`. */
+function packageRoot(file: string): string {
+  let dir = path.dirname(file);
+  while (!fs.existsSync(path.join(dir, "package.json"))) {
+    const up = path.dirname(dir);
+    if (up === dir) throw new DaemonError("daemon.runner_unavailable", `node-pty at ${file} has no package.json.`);
+    dir = up;
+  }
+  return dir;
+}
+
+/**
+ * Why loading node-pty failed. Only node-pty itself missing is "not installed" (pipes, a supported setup); a
+ * missing dependency or native build inside it is a broken install, reported with its message.
+ */
+export function loadProblem(error: unknown): string {
+  if (isSelfMissing(error, "node-pty")) return NOT_INSTALLED;
+  const message = error instanceof Error ? error.message : String(error);
+  return `node-pty could not be loaded: ${message.split("\n")[0]}`;
 }
 
 /** node-pty if it is installed and usable here; `undefined` otherwise (the runner falls back to pipes). */

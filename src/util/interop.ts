@@ -32,3 +32,16 @@ export function describeModule(mod: unknown): string {
   const record = (mod ?? {}) as Record<string, unknown>;
   return `exports ${keys(mod)}, default ${keys(record.default)}`;
 }
+
+/**
+ * Whether a load error says `pkg` itself is missing (not installed), as opposed to a broken install: a dependency,
+ * a file or a native build inside it missing. Matches both resolvers: CommonJS ("Cannot find module 'pkg'") and
+ * ESM ("Cannot find package 'pkg' imported from ...").
+ */
+export function isSelfMissing(error: unknown, pkg: string): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") return false;
+  const message = error instanceof Error ? error.message : String(error);
+  const name = pkg.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  return new RegExp(`^Cannot find (?:module|package) '${name}(?:/package\\.json)?'`).test(message);
+}

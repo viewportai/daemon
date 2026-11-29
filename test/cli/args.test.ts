@@ -203,3 +203,43 @@ describe("main", () => {
     }
   });
 });
+
+describe("global flags before the command", () => {
+  test("--home and --json go before or after the command name", async () => {
+    const home = "/nonexistent/vpd-home";
+    for (const args of [
+      ["--home", home, "status", "--json"],
+      [`--home=${home}`, "--json", "status"],
+      ["--json", "status", "--home", home],
+      ["--home", home, "--json", "peers", "ls"],
+    ]) {
+      const ran = await cli(args);
+      expect({ args, code: ran.code }).toEqual({ args, code: EXIT.notRunning });
+      expect(ran.json[0], args.join(" ")).toMatchObject(
+        args.includes("ls") ? { error: { code: "cli.not_running" } } : { running: false, home },
+      );
+    }
+    // Before `--` they are global; after it they belong to the session's program.
+    const run = await cli(["--home", home, "--json", "run", "--", "echo", "--json"]);
+    expect(run.code).toBe(EXIT.notRunning);
+    expect(run.json[0]).toMatchObject({ error: { code: "cli.not_running", message: expect.stringContaining(home) } });
+    const plain = await cli(["--home", home, "run", "--", "echo", "--json"]);
+    expect(plain.json).toEqual([]);
+    expect(plain.err).toContain(home);
+  });
+
+  test("help and usage errors around leading global flags", async () => {
+    expect((await cli(["--home", "/x", "--help"])).out).toContain(
+      "Usage: viewport-daemon [--home <dir>] [--json] <command>",
+    );
+    expect((await cli(["--json", "pair", "--help"])).out).toContain("Usage: viewport-daemon pair");
+    expect((await cli(["--home", "/a", "status", "--home", "/b"])).err).toContain("--home was given twice");
+    expect((await cli(["--home"])).err).toContain("--home needs a value");
+    const unknown = await cli(["--dance", "status"]);
+    expect(unknown.code).toBe(EXIT.usage);
+    expect(unknown.err).toContain("Unknown flag --dance");
+    const missing = await cli(["--home", "/x"]);
+    expect(missing.code).toBe(EXIT.usage);
+    expect(missing.err).toContain("Name a command");
+  });
+});
