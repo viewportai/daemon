@@ -90,7 +90,9 @@ A Console started with its own home (`--home ~/vpc-try`) while the daemon's envi
 `$VIEWPORT_CONSOLE_HOME` would sit outside these roots, and an agent could read its CLI token. So the Console sends
 its home as `console_home` in its local `pair.offer`. The daemon resolves it by real path, requires an existing
 directory (never `/`, a home directory or an ancestor of one), denies it to every child spawned from then on, and
-keeps it in `<home>/console-homes.json` (0600), so it stays denied after a restart. This only ever adds a deny root,
+keeps it in `<home>/console-homes.json` (0600), so it stays denied after a restart. That file fails closed: if it
+exists but is damaged, a symlink, owned by another user or open to other users, the daemon refuses to start and
+names the file. This only ever adds a deny root,
 and only the local socket can do it: a direct or relay peer that sends `console_home` is refused. Children already
 running when the Console pairs keep the policy they started with; pair the Console before starting agents, or
 restart them. `hello.isolation` lists the real paths of the deny roots that hold viewer and Console secrets, so a

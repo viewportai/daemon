@@ -5,7 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { sandboxFor } from "../../src/sandbox/index.js";
 import type { Hub } from "../../src/server/connection.js";
 import { Connection } from "../../src/server/connection.js";
@@ -75,6 +75,65 @@ describe("pair.offer console_home", () => {
     const second = await daemon(home);
     expect(second.supervisor.sandbox.denied).toContain(consoleHome);
     expect((await second.owner.ok("hello", { protocols: ["viewport.daemon/v1"] })).isolation).toContain(consoleHome);
+  });
+
+  test("a damaged, foreign or loose console-homes.json stops the daemon from starting (fail closed)", async () => {
+    const home = await dir();
+    const file = path.join(home, CONSOLE_HOMES_FILE);
+    const start = async () => {
+      const supervisor = createTestSupervisor({ home, sandbox: { probe: () => ({ ok: true }), install: [] } });
+      try {
+        const server = await serve(supervisor, { home, direct: false, clock: supervisor.clock });
+        await server.close();
+        return undefined;
+      } catch (error) {
+        return error as { code?: string; message: string };
+      } finally {
+        await supervisor.close();
+      }
+    };
+    expect(await start()).toBeUndefined(); // no file: no extra homes
+    const cases: [string, () => void][] = [
+      ["not JSON", () => fs.writeFileSync(file, '{"console_homes": [', { mode: 0o600 })],
+      ["wrong shape", () => fs.writeFileSync(file, JSON.stringify({ console_homes: ["relative"] }), { mode: 0o600 })],
+      ["not a list", () => fs.writeFileSync(file, JSON.stringify({ homes: [] }), { mode: 0o600 })],
+      [
+        "readable by others",
+        () => {
+          fs.writeFileSync(file, JSON.stringify({ console_homes: [] }), { mode: 0o600 });
+          fs.chmodSync(file, 0o644);
+        },
+      ],
+      [
+        "a symlink",
+        () => {
+          fs.writeFileSync(`${file}.real`, JSON.stringify({ console_homes: [] }), { mode: 0o600 });
+          fs.symlinkSync(`${file}.real`, file);
+        },
+      ],
+      ["a directory", () => fs.mkdirSync(file)],
+    ];
+    for (const [what, make] of cases) {
+      fs.rmSync(file, { recursive: true, force: true });
+      fs.rmSync(`${file}.real`, { force: true });
+      make();
+      const error = await start();
+      expect({ what, code: error?.code }).toEqual({ what, code: "daemon.store_corrupt" });
+      expect(error!.message).toContain(file);
+    }
+    if (typeof process.getuid === "function") {
+      fs.rmSync(file, { recursive: true, force: true });
+      fs.writeFileSync(file, JSON.stringify({ console_homes: [] }), { mode: 0o600 });
+      const uid = process.getuid();
+      const spy = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+      try {
+        const error = await start();
+        expect(error).toMatchObject({ code: "daemon.store_corrupt", message: expect.stringContaining("another user") });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await start()).toBeUndefined();
+    }
   });
 
   test("a relative path, a missing path, a file or a home directory is refused and changes nothing", async () => {
