@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import {
   CLAUDE_AUTH_FIX,
@@ -58,6 +58,25 @@ describe("stored Claude token", () => {
     fs.chmodSync(file, 0o644);
     expect(readClaudeToken(daemonHome)).toBeUndefined(); // never trust a file other users can read
     expect(readClaudeToken(undefined)).toBeUndefined();
+    fs.chmodSync(file, 0o600);
+    expect(readClaudeToken(daemonHome)).toBe(TOKEN);
+    if (typeof process.getuid === "function") {
+      // A file another user owns is refused even at 0600 (that user could rewrite it), as readToken does.
+      const real = fs.fstatSync;
+      const spy = vi
+        .spyOn(fs, "fstatSync")
+        .mockImplementation(((fd: number) => Object.assign(real(fd), { uid: process.getuid!() + 1 })) as never);
+      try {
+        expect(readClaudeToken(daemonHome)).toBeUndefined();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(readClaudeToken(daemonHome)).toBe(TOKEN);
+    }
+    // A symlink in its place is not followed.
+    fs.renameSync(file, `${file}.real`);
+    fs.symlinkSync(`${file}.real`, file);
+    expect(readClaudeToken(daemonHome)).toBeUndefined();
     expect(() => writeClaudeToken(daemonHome, "short")).toThrow(/token/);
     expect(() => writeClaudeToken(daemonHome, "has space in it 0123456789")).toThrow(/token/);
   });

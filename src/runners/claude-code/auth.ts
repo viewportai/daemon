@@ -21,17 +21,32 @@ export function writeClaudeToken(daemonHome: string, token: string): string {
   return file;
 }
 
-/** The stored token, or undefined. A file readable by other users is ignored, never trusted. */
+/**
+ * The stored token, or undefined. Like `readToken` for the daemon token: a file owned by another user, or readable
+ * by other users, is ignored, never trusted. The checks and the read use one open descriptor, so the file checked is
+ * the file read.
+ */
 export function readClaudeToken(daemonHome: string | undefined): string | undefined {
   if (!daemonHome) return undefined;
+  let fd: number;
   try {
-    const file = claudeTokenPath(daemonHome);
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) return undefined;
-    const value = fs.readFileSync(file, "utf8").trim();
+    fd = fs.openSync(claudeTokenPath(daemonHome), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    if (process.platform !== "win32") {
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return undefined;
+      if ((stat.mode & 0o077) !== 0) return undefined;
+    }
+    const value = fs.readFileSync(fd, "utf8").trim();
     return value.length > 0 ? value : undefined;
   } catch {
     return undefined;
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
