@@ -15,6 +15,9 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - `approval.respond` with `decision: "allow"` (and `RemoteSession.approve`) requires `action_digest` at every size,
   not only above 16 KiB. Echo the `action_digest` from `approval_requested`, `pending_approvals` or `approval.get`.
   Without it, the daemon refuses with `daemon.approval_action_mismatch`. In-process `Session.approve()` supplies it.
+  The digest binds an answer to one exact action; it cannot prove what a viewer displayed. Showing the full action
+  before allowing is the client's job, and `RemoteSession.approve` now refuses to allow an action it has seen only
+  truncated until `session.approval(id)` fetched it.
 
 ### Added
 

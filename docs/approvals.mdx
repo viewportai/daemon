@@ -60,8 +60,14 @@ event  exited
 When an action's args exceed 16 KiB, `approval_requested` carries `args: {}` and `args_truncated: true`. Fetch the
 full action with `session.approval(approvalId)`, which joins the chunks and checks the digest, show it, and answer
 with its `actionDigest`. Inside a `SessionInfo` (`pending_approvals`, `session.updated`), args over 2 KiB are blanked
-the same way, with the digest kept. Since every allow carries the digest of the whole action (`tool_name`, `args`,
-`call_id`), nobody approves args they never saw.
+the same way, with the digest kept.
+
+What the digest does and does not do: every allow carries the digest of the whole action (`tool_name`, `args`,
+`call_id`), so the answer is bound to that one exact action, and a mix-up between approvals or a changed action is
+refused. The daemon cannot know what a viewer displayed, so it cannot stop a viewer from echoing the digest of args
+it showed as `{}`. Showing the full action before allowing is the viewer's duty: never allow an action whose args
+you showed truncated without fetching it first. `RemoteSession.approve` enforces this: it refuses, before sending
+anything, to allow an approval this connection has seen only truncated until `session.approval(id)` fetched it.
 
 ## Changing the input
 

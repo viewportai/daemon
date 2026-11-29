@@ -179,3 +179,69 @@ describe("connect and pair failures", () => {
     expect(parsePairLink((await server.pair()).link).directUrl).toBe(server.directUrl);
   });
 });
+
+describe("RemoteSession.approve and truncated actions", () => {
+  test("refuses to allow an action seen only with args truncated, until approval() fetched it in full", async () => {
+    const big = { content: "x".repeat(4_000) }; // over the 2 KiB a SessionInfo inlines, under the event's 16 KiB
+    const sup = createTestSupervisor({
+      runners: [fakeRunner("writer", [callTool("Write", big, { approval: true }), exit(0)])],
+    });
+    const srv = await serve(sup, { direct: { port: 0 }, name: "box2" });
+    const viewer2 = await viewer();
+    const c = await pair((await srv.pair()).link, { identity: viewer2.identity, store: viewer2.store });
+    try {
+      // Watching session.updated only: the pending entry arrives with args: {} and args_truncated.
+      const entry = new Promise<{ approval_id: string; action_digest: string; args_truncated?: boolean }>((resolve) => {
+        const off = c.onPush((push) => {
+          if (push.type === "session.updated" && push.session.pending_approvals.length > 0) {
+            off();
+            resolve(push.session.pending_approvals[0]!);
+          }
+        });
+      });
+      const remote = await c.startSession({ runner: "writer", cwd: "/tmp" });
+      const pending = await entry;
+      expect(pending.args_truncated).toBe(true);
+      await expect(remote.approve(pending.approval_id, { actionDigest: pending.action_digest })).rejects.toMatchObject({
+        code: "daemon.invalid_request",
+        message: expect.stringContaining("session.approval(id)"),
+      });
+      expect((await sup.get(remote.id))!.info.pending_approvals).toHaveLength(1); // nothing was sent
+      const full = await remote.approval(pending.approval_id);
+      expect(full.action.args).toEqual(big);
+      await expect(remote.approve(pending.approval_id, { actionDigest: full.actionDigest })).resolves.toMatchObject({
+        decision: "allow",
+      });
+    } finally {
+      c.close();
+      await srv.close();
+      await sup.close();
+    }
+  });
+
+  test("an approval_requested event with the full args counts as seen in full", async () => {
+    const big = { content: "y".repeat(4_000) };
+    const sup = createTestSupervisor({
+      runners: [fakeRunner("writer", [callTool("Write", big, { approval: true }), exit(0)])],
+    });
+    const srv = await serve(sup, { direct: { port: 0 }, name: "box3" });
+    const viewer3 = await viewer();
+    const c = await pair((await srv.pair()).link, { identity: viewer3.identity, store: viewer3.store });
+    try {
+      const remote = await c.startSession({ runner: "writer", cwd: "/tmp" });
+      for await (const event of remote.events()) {
+        if (event.type === "approval_requested") {
+          expect(event.action.args).toEqual(big);
+          await expect(remote.approve(event.approval_id, { actionDigest: event.action_digest })).resolves.toMatchObject(
+            { decision: "allow" },
+          );
+          break;
+        }
+      }
+    } finally {
+      c.close();
+      await srv.close();
+      await sup.close();
+    }
+  });
+});

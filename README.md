@@ -229,7 +229,9 @@ PTY spawn.
   calls, usage and exit: [`claude-code-stream`](examples/ts/claude-code-stream/main.ts).
 - **Approve tool calls remotely.** A viewer allows one tool call and denies another. Every approval carries an
   `action_digest` of the exact action. Every allow must echo it, and a digest that does not match is refused with
-  the approval left open, so nobody approves an action they were not shown:
+  the approval left open: the answer is bound to one exact action, which catches mix-ups and races. The daemon
+  cannot see what a viewer displayed, so showing the full action first is the viewer's job; `RemoteSession.approve`
+  refuses to allow an action it has seen only truncated:
   [`approval-round-trip`](examples/ts/approval-round-trip/main.ts).
 - **Survive a crash.** The daemon dies mid-session; a new one opens the same home, marks the session interrupted
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:

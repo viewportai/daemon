@@ -82,6 +82,12 @@ export class DaemonClient {
   readonly #streams = new Map<string, number>();
   #closedWith: ErrorShape | undefined;
   #closed = false;
+  /**
+   * How this connection has seen each approval's action: only truncated (`args_truncated`, or an event cut with
+   * `truncated`), or in full (an untruncated copy, or fetched with `approval.get`). `RemoteSession.approve` refuses
+   * to allow an action seen only truncated.
+   */
+  readonly #shown = new Map<string, "truncated" | "full">();
   readonly closed: Promise<ErrorShape | undefined>;
   #resolveClosed!: (reason: ErrorShape | undefined) => void;
 
@@ -128,17 +134,66 @@ export class DaemonClient {
         if (message.type === "result") {
           const waiter = this.#pending.get(message.id);
           this.#pending.delete(message.id);
+          if (message.ok) this.#observe(message.data);
           if (message.ok) waiter?.resolve(message.data);
           else waiter?.reject(daemonError(message.error));
           continue;
         }
         if (message.type === "bye") reason = message.reason;
+        this.#observe(message);
         for (const listener of this.#listeners) listener(message);
       }
     } catch (error) {
       reason = isDaemonError(error) ? error.toJSON() : { code: "channel.protocol_error", message: String(error) };
     }
     this.#finish(reason ?? this.#pipe.closeReason);
+  }
+
+  /** Record every approval action a result or push carries, and whether it was truncated. */
+  #observe(value: unknown): void {
+    const record = (item: unknown) => {
+      if (typeof item !== "object" || item === null) return;
+      const entry = item as {
+        type?: unknown;
+        approval_id?: unknown;
+        action?: unknown;
+        args_truncated?: unknown;
+        truncated?: unknown;
+      };
+      if (typeof entry.approval_id !== "string" || typeof entry.action !== "object" || entry.action === null) return;
+      if (entry.type !== undefined && entry.type !== "approval_requested") return;
+      const cut = entry.args_truncated === true || entry.truncated === true;
+      this.markShown(entry.approval_id, cut ? "truncated" : "full");
+    };
+    const info = (session: unknown) => {
+      const pending = (session as { pending_approvals?: unknown } | null)?.pending_approvals;
+      if (Array.isArray(pending)) pending.forEach(record);
+    };
+    const data = value as {
+      type?: string;
+      event?: unknown;
+      session?: unknown;
+      sessions?: unknown;
+      events?: unknown;
+    } | null;
+    if (typeof data !== "object" || data === null) return;
+    if (data.type === "event") record(data.event);
+    info(data.session);
+    if (Array.isArray(data.sessions)) data.sessions.forEach(info);
+    if (Array.isArray(data.events)) data.events.forEach(record);
+  }
+
+  /** @internal How this connection has seen an approval's action (`RemoteSession.approve` checks it). */
+  markShown(approvalId: string, how: "truncated" | "full"): void {
+    if (this.#shown.get(approvalId) === "full") return; // a full copy, once seen, stays seen
+    this.#shown.delete(approvalId);
+    if (this.#shown.size >= 10_000) this.#shown.delete(this.#shown.keys().next().value!);
+    this.#shown.set(approvalId, how);
+  }
+
+  /** @internal */
+  shown(approvalId: string): "truncated" | "full" | undefined {
+    return this.#shown.get(approvalId);
   }
 
   #finish(reason: ErrorShape | undefined): void {
@@ -373,7 +428,20 @@ export class RemoteSession {
     return session;
   }
 
-  approve(approvalId: string, options: AnswerOptions & { updatedInput?: unknown } = {}) {
+  /**
+   * Allow a tool call, with the `actionDigest` of what you showed. Refused here, before anything is sent, when this
+   * connection has seen the action only truncated (`args_truncated`): fetch it with {@link approval} and show it
+   * first. The daemon cannot know what a viewer displayed; showing the full action is the viewer's job.
+   */
+  async approve(approvalId: string, options: AnswerOptions & { updatedInput?: unknown } = {}) {
+    if (this.#client.shown(approvalId) === "truncated") {
+      throw new DaemonError(
+        "daemon.invalid_request",
+        `Approval ${approvalId} was only seen with its args truncated. Fetch the full action with ` +
+          "session.approval(id), show it, then allow with its actionDigest.",
+        { details: { approval_id: approvalId } },
+      );
+    }
     return this.#answer(approvalId, "allow", options);
   }
 
@@ -396,8 +464,10 @@ export class RemoteSession {
    * The full action of an approval (wire 3.8 step 9): joins `approval.get` chunks, parses them and checks the
    * digest. Answer with the returned `actionDigest`.
    */
-  approval(approvalId: string): Promise<{ action: Action; actionDigest: string }> {
-    return fetchApproval(this.#client, approvalId);
+  async approval(approvalId: string): Promise<{ action: Action; actionDigest: string }> {
+    const full = await fetchApproval(this.#client, approvalId);
+    this.#client.markShown(approvalId, "full");
+    return full;
   }
 }
 

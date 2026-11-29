@@ -117,7 +117,10 @@ describe("role table (wire 3.2)", () => {
     ).toEqual({ approval_id: approvalId, decision: "allow", resolved_by: "local" });
   });
 
-  test("args a SessionInfo blanks (over 2 KiB) are allowed only by echoing the digest it still carries", async () => {
+  // The daemon cannot know what a client displayed: the digest binds the answer to one exact action (and catches
+  // mix-ups and races). Fetching and showing blanked args before allowing is the client's duty (RemoteSession.approve
+  // enforces it; see test/client/client.test.ts).
+  test("blanked args keep their digest; an allow needs it and binds to that exact action", async () => {
     const big = { command: "x".repeat(4_000) };
     const { owner } = await setup({ localApprovals: true }, [callTool("Bash", big, { approval: true }), exit(0)]);
     await owner.ok("session.start", { runner: "agent", cwd: "/tmp" });
