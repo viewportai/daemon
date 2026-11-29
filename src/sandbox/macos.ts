@@ -54,6 +54,8 @@ export interface SbplRules {
    * applies (DNS through mDNSResponder). Default `host`.
    */
   network?: "host" | "none";
+  /** TCP ports the child may not bind on any address (the Console's port: a child there could catch a pair link). */
+  denyBind?: readonly number[];
 }
 
 const list = (paths: readonly string[], filter: string): string =>
@@ -102,6 +104,10 @@ export function sbplProfile(rules: SbplRules): string {
     if (names.length > 0) lines.push(`(allow mach-lookup\n  ${names.join("\n  ")})`);
   }
   if (rules.network === "none") lines.push("(deny network*)");
+  const ports = [...new Set(rules.denyBind ?? [])].filter((p) => Number.isInteger(p) && p > 0 && p < 65536);
+  if (ports.length > 0) {
+    lines.push(`(deny network-bind\n  ${ports.map((p) => `(local ip "*:${p}")`).join("\n  ")})`);
+  }
   if (rules.unixSockets) {
     lines.push("(deny network-outbound (remote unix-socket))");
     const allowed = rules.unixSockets.map(

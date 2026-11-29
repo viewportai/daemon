@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { consolePort } from "../channel/link.js";
 import { ENV_NAME, takeEnvSecrets } from "../env.js";
 import { isDaemonError } from "../errors.js";
 import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/atomic.js";
@@ -74,7 +75,7 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
   console: {
     type: "string",
     value: "<url>",
-    description: "Console base URL for pair links (default http://127.0.0.1:7071)",
+    description: "Console base URL for pair links (default: viewport://pair links, paste them into Console)",
   },
   "child-isolation": {
     type: "string",
@@ -164,6 +165,8 @@ export interface DaemonConfig {
     allowMachServices: string[];
     network?: "host" | "none";
     denyCredentials: boolean;
+    /** The Console URL's port: children may not listen on it (macOS). */
+    denyListen: number[];
   };
   logLevel: "debug" | "info" | "warn" | "error";
   /**
@@ -248,6 +251,9 @@ export function daemonConfig(ctx: Context): DaemonConfig {
       allowMachServices: (ctx.flags["sandbox-allow-mach"] as string[] | undefined) ?? [],
       ...(network ? { network: network as "host" | "none" } : {}),
       denyCredentials: bool(ctx, "sandbox-deny-credentials"),
+      denyListen: [consoleUrl === undefined ? undefined : consolePort(consoleUrl)].filter(
+        (p): p is number => p !== undefined,
+      ),
     },
     logLevel: level as DaemonConfig["logLevel"],
     env: { inherit: "minimal", allow: [...new Set(envAllow)] },

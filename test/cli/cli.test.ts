@@ -354,7 +354,8 @@ describe("pairing", () => {
     expect(offer).toEqual({
       type: "offer",
       offer_id: expect.stringMatching(/^off_/),
-      link: expect.stringContaining("http://127.0.0.1:7071/pair#v=1&"),
+      // No Console URL configured: the scheme form, never an http link a local listener could catch.
+      link: expect.stringMatching(/^viewport:\/\/pair#v=1&/),
       expires_at: expect.any(String),
       role: "viewer",
     });

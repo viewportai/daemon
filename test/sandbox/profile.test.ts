@@ -773,6 +773,26 @@ describe("sandboxFor", () => {
     expect(linux("none")).toContain("--unshare-net");
   });
 
+  test("macOS: children may never bind the Console's port (7071, plus denyListen), on any address", () => {
+    const home = path.join(tmp(), "home");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    const base = { homes: [home], env: { HOME: home }, install: [], packageRoot: null, platform: "darwin" as const };
+    const profile = (denyListen?: number[]) =>
+      sandboxFor({ ...base, probe: ok, ...(denyListen ? { denyListen } : {}) }).wrap({
+        command: "c",
+        args: [],
+        env: {},
+        cwd: path.join(home, "proj"),
+      }).args[1]!;
+    expect(profile()).toContain('(deny network-bind\n  (local ip "*:7071"))');
+    expect(profile([8080, 7071])).toContain('(deny network-bind\n  (local ip "*:7071")\n  (local ip "*:8080"))');
+    // Other ports stay open: dev servers keep working.
+    expect(profile()).not.toMatch(/\(deny network-bind[^)]*\*:3000/);
+    expect(
+      sbplProfile({ deny: [], write: [], writePrefix: [], readOnly: [], denyBind: [0, 70000, 1.5] }),
+    ).not.toContain("network-bind");
+  });
+
   test("the daemon's own package: never a cwd unless listed; its code paths stay read-only even then", () => {
     const dir = tmp();
     const home = path.join(dir, "home");

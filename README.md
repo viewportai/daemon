@@ -154,7 +154,7 @@ CLI's own output:
    $ viewport-daemon stop ses_01M8FA6REV8B42G3MAC70GSHV9
    ses_01M8FA6REV8B42G3MAC70GSHV9 stopped
    $ viewport-daemon pair --role viewer
-   http://127.0.0.1:7071/pair#v=1&k=<daemon key>&o=off_...&s=<secret>&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=demo
+   viewport://pair#v=1&k=<daemon key>&o=off_...&s=<secret>&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=demo
    Single use, viewer, expires 2026-11-27 15:22:34. Treat it like a password.
    Waiting for a viewer to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
    Paired with phone (viewer)
@@ -171,13 +171,14 @@ examples: 1/1 passed
 ```
 
 The `claude-code` warning is expected without a token; the example uses only the `command` runner.
-`viewport-daemon pair` prints a single-use link for a viewer: the link points at a Viewport Console page
-(`127.0.0.1:7071` by default, `--console <url>` for another), and the part after `#` carries everything a viewer
+`viewport-daemon pair` prints a single-use link for a viewer: `viewport://pair#...` by default (paste it into
+Console), or a Console page with `--console <url>`. The part after `#` carries everything a viewer
 needs, so any viewer client can redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
 [`pair-direct`](examples/ts/pair-direct/main.ts) example does.
 
 To use the CLI yourself, alias the build (`alias viewport-daemon="node $PWD/dist/cli/bin.js"`) and run the same
-commands. Installed from npm, the CLI is `viewport-daemon`, with the short alias `vpd`. Without `--home` or
+commands from a project directory: a session cwd in the clone is refused, since agents may not write the daemon's
+own code. Installed from npm, the CLI is `viewport-daemon`, with the short alias `vpd`. Without `--home` or
 `$VIEWPORT_HOME` the daemon lives in `~/.viewport/daemon`. The home must be short enough for its socket path
 (`<home>/daemon.sock`) to fit the kernel's limit, 103 bytes on macOS and 107 on Linux; `up`, `serve` and `doctor`
 say so when it does not. Every example at once: `make examples`.

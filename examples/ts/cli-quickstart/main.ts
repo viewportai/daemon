@@ -16,6 +16,8 @@ import { createIdentity, memoryPairedDaemonStore, pair } from "@viewportai/daemo
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../src/cli/bin.ts");
 const home = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-"));
+// Sessions run in the CLI's cwd: a project dir, never the daemon's own checkout (its code is protected from agents).
+const project = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-project-"));
 // The repo runs this file through tsx; its TSX_* settings (a relative tsconfig path) must not reach the daemon.
 const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TSX_")));
 const env = { ...inherited, VIEWPORT_HOME: home, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
@@ -28,6 +30,7 @@ function vpd(args: string[], onStdout?: (text: string) => void): Promise<{ code:
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), BIN, ...args], {
       env,
+      cwd: project,
       stdio: ["ignore", "pipe", "inherit"],
     });
     let out = "";
@@ -79,4 +82,5 @@ try {
   const down = await vpd(["down"]);
   assert.equal(down.code, 0);
   await fs.rm(home, { recursive: true, force: true });
+  await fs.rm(project, { recursive: true, force: true });
 }

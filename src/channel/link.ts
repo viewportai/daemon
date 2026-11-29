@@ -17,8 +17,28 @@ export interface PairLink {
   name?: string;
 }
 
-/** Default base for pair links: the local Console (wire 5.2). */
+/** The local Console's pair page (wire 5.2). Links use it only when the Console URL is configured. */
 export const DEFAULT_CONSOLE_PAIR_URL = "http://127.0.0.1:7071/pair";
+
+/** The local Console's default port. Sandboxed children may never listen on it (they could catch a link opened there). */
+export const DEFAULT_CONSOLE_PORT = 7071;
+
+/**
+ * The base of a link when no Console URL is configured: the scheme form, which no local server receives. A link
+ * opened as `http://127.0.0.1:7071/pair` with no Console listening would hand its secret to whatever listens there.
+ */
+export const DEFAULT_PAIR_LINK_BASE = "viewport://pair";
+
+/** The TCP port of an http(s) Console URL, or undefined when it does not parse. */
+export function consolePort(url: string): number | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  } catch {
+    return undefined;
+  }
+}
 
 const invalid = (message: string): DaemonError => new DaemonError("daemon.invalid_pair_link", message);
 const WS_URL = /^wss?:\/\/[^\s#]+$/;
@@ -50,7 +70,7 @@ function validate(link: PairLink): void {
 }
 
 /** `<base>#v=1&k=..&o=..&s=..&r=..&t=..&d=..&n=..`. Values are percent-encoded. */
-export function encodePairLink(link: PairLink, base: string = DEFAULT_CONSOLE_PAIR_URL): string {
+export function encodePairLink(link: PairLink, base: string = DEFAULT_PAIR_LINK_BASE): string {
   validate(link);
   const params: [string, string | undefined][] = [
     ["v", "1"],

@@ -29,7 +29,7 @@ viewport-daemon pair --confirm                              # compare fingerprin
 ```
 
 ```text
-http://127.0.0.1:7071/pair#v=1&k=...&o=off_01...&s=...&d=ws%3A%2F%2F127.0.0.1%3A7070%2Fv1%2Fconnect&n=build-box
+viewport://pair#v=1&k=...&o=off_01...&s=...&d=ws%3A%2F%2F127.0.0.1%3A7070%2Fv1%2Fconnect&n=build-box
 Single use, controller, expires 2026-11-25 10:47:00. Treat it like a password.
 Waiting for a controller to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
 Paired with phone (controller)
@@ -38,6 +38,11 @@ Paired with phone (controller)
 `--no-wait` prints the link and exits. With `--json` the steps are JSON lines: `{"type":"offer",...}`, then
 `{"type":"pending",...}` with `--confirm`, then `{"type":"paired","peer":{...}}`. No QR code is printed yet; open the
 link on the other device or paste it into Console.
+
+Without `--console` (or the daemon's `console_url`) the link is `viewport://pair#...`: paste it into Console, or
+pass `--console http://127.0.0.1:7071` to get a link that opens your local Console. The default is not an http URL
+because a sandboxed agent listening on that port would read the secret from the link (see
+[Security](./security.mdx)). On macOS agents can never listen on the Console's port.
 
 With `--confirm`, the daemon holds the viewer's first request and the CLI shows both full fingerprints in groups of
 4. Answer `y` only if every group matches what the viewer shows, within 120 seconds:

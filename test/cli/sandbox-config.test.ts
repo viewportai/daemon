@@ -39,7 +39,14 @@ describe("daemon sandbox config (CLI)", () => {
       allowCwd: [],
       allowMachServices: [],
       denyCredentials: true,
+      denyListen: [],
     });
+  });
+
+  test("--console: children may not listen on the Console's port", () => {
+    expect(daemonConfig(ctxFor(["--console", "http://127.0.0.1:8080"])).sandbox.denyListen).toEqual([8080]);
+    expect(daemonConfig(ctxFor(["--console", "https://console.example.com"])).sandbox.denyListen).toEqual([443]);
+    expect(daemonConfig(ctxFor([])).sandbox.denyListen).toEqual([]);
   });
 
   test("--sandbox-network none reaches the config; the default leaves it to the sandbox (host)", () => {
@@ -56,6 +63,7 @@ describe("daemon sandbox config (CLI)", () => {
       allowCwd: [],
       allowMachServices: [],
       denyCredentials: false,
+      denyListen: [],
     });
   });
 });

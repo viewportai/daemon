@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_CONSOLE_PORT } from "../channel/link.js";
 import { DaemonError } from "../errors.js";
 import type { Logger } from "../logger.js";
 import { sendSignal } from "../util/signal.js";
@@ -150,6 +151,12 @@ export interface SandboxConfig {
    * unix-socket allowlist (DNS, ssh-agent) still works. claude-code needs the network for the model API.
    */
   network?: "host" | "none";
+  /**
+   * More TCP ports children may not listen on, beyond the Console's default 7071 (the daemon adds the configured
+   * Console URL's port). macOS only: Linux children share the host network unless `network` is `none`. A child
+   * listening where you open a pair link would read its secret.
+   */
+  denyListen?: readonly number[];
   /** Also deny `~/.ssh`, cloud CLI configs and other tool credentials ({@link CREDENTIAL_PATHS}). Default `false`. */
   denyCredentials?: boolean;
   /**
@@ -811,6 +818,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
         // What the child writes itself (build outputs, `go run` binaries in temp) runs in this same sandbox.
         exec: outermost(unique([...execBase, ...write, ...uniqueReal(prefixes, realpath)])),
         network: options.network ?? "host",
+        denyBind: [DEFAULT_CONSOLE_PORT, ...(options.denyListen ?? [])],
       });
       return {
         command: SANDBOX_EXEC,

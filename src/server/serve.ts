@@ -6,7 +6,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { type AcceptHooks, acceptChannel } from "../channel/handshake.js";
 import { daemonIdOf, type Identity } from "../channel/identity.js";
-import { DEFAULT_CONSOLE_PAIR_URL, encodePairLink } from "../channel/link.js";
+import { DEFAULT_PAIR_LINK_BASE, encodePairLink } from "../channel/link.js";
 import type { FramePipe } from "../channel/pipe.js";
 import type { SecureChannel } from "../channel/secure-channel.js";
 import { CHANNEL_CLOSE_CODE, type WebSocketLike, WS_INBOX_BYTES, webSocketPipe } from "../channel/ws-pipe.js";
@@ -62,7 +62,10 @@ export interface ServeOptions {
   localApprovals?: boolean;
   /** `local_pairing`: the local token may call `pair.offer`. Default true (wire 5.2). */
   localPairing?: boolean;
-  /** `console_url`: base of pair links. Default `http://127.0.0.1:7071`. */
+  /**
+   * `console_url`: base of pair links (`<console_url>/pair#...`). Unset, links use `viewport://pair#...`: never an
+   * http URL on this machine that a sandboxed child could be listening on.
+   */
   consoleUrl?: string;
   /** The viewer relay token put in links as `t`, when a relay target is offered. */
   relayToken?: string;
@@ -641,7 +644,7 @@ class Server implements DaemonServer {
           ...(reachableDirect ? { directUrl: reachableDirect } : {}),
           name,
         },
-        this.#o.consoleUrl ? `${this.#o.consoleUrl.replace(/\/+$/, "")}/pair` : DEFAULT_CONSOLE_PAIR_URL,
+        this.#o.consoleUrl ? `${this.#o.consoleUrl.replace(/\/+$/, "")}/pair` : DEFAULT_PAIR_LINK_BASE,
       );
     } catch (error) {
       this.#offers.cancel(offer.offerId);

@@ -1295,6 +1295,28 @@ await supervisor.close();
     },
   );
 
+  test.runIf(process.platform === "darwin")(
+    "macOS: a child cannot listen on the Console's port 7071 (any address); other ports still work",
+    async () => {
+      const listen = (host: string, port: number) =>
+        `const s = require("node:net").createServer(); s.on("error", (e) => { console.log("REFUSED ${host} ${port} " + e.code); }); s.listen(${port}, ${JSON.stringify(host)}, () => { console.log("LISTENING ${host} " + s.address().port); s.close(); });`;
+      const script = [
+        ["127.0.0.1", 7071],
+        ["0.0.0.0", 7071],
+        ["::1", 7071],
+        ["127.0.0.1", 0],
+      ]
+        .map(([h, p]) => `${q(process.execPath)} -e ${q(listen(h as string, p as number))}`)
+        .join("; ");
+      const r = await sh(script);
+      expect(r.out).toMatch(/REFUSED 127\.0\.0\.1 7071 EPERM/);
+      expect(r.out).toMatch(/REFUSED 0\.0\.0\.0 7071 EPERM/);
+      expect(r.out).toMatch(/REFUSED ::1 7071 EPERM/);
+      expect(r.out).toMatch(/LISTENING 127\.0\.0\.1 \d+/);
+      expect(r.out).not.toContain("LISTENING 127.0.0.1 7071");
+    },
+  );
+
   test("network none: an outbound TCP connect fails; with host it works (and on Linux, abstract sockets too)", async () => {
     const server = net.createServer((c) => c.on("error", () => {}).end("hi")).listen(0, "127.0.0.1");
     await new Promise((resolve) => server.once("listening", resolve));

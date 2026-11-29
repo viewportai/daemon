@@ -413,7 +413,8 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
   the handshake `name`, is at most 128 characters with no control, bidi or zero-width format characters. `t` is the relay
   token a viewer presents to the relay, present when `r` is (unless the relay is open); it is an operator credential
   and grants no access to the daemon. The console base URL comes from config
-  (`console_url`, default `http://127.0.0.1:7071`); `viewport://` is for native apps. The CLI prints the link and
+  (`console_url`). Without one the link is `viewport://pair#...`, never an http URL on the daemon's machine, where a
+  sandboxed child could be listening; `viewport://` is also the form for native apps. The CLI prints the link and
   a QR code of it.
 - Before printing, the CLI probes every target (relay reachable and hub admitted, direct URL answering) with a 3
   second budget and prints only reachable ones. If none is reachable, no offer is created and the command fails

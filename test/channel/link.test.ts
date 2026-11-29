@@ -1,6 +1,15 @@
 import { describe, expect, test } from "vitest";
 import { toHex } from "../../src/channel/bytes.js";
-import { decodePairLink, derivePairPsk, encodePairLink, type PairLink } from "../../src/channel/link.js";
+import {
+  consolePort,
+  DEFAULT_CONSOLE_PAIR_URL,
+  DEFAULT_CONSOLE_PORT,
+  DEFAULT_PAIR_LINK_BASE,
+  decodePairLink,
+  derivePairPsk,
+  encodePairLink,
+  type PairLink,
+} from "../../src/channel/link.js";
 
 const OFFER = "off_01JDQ7ZZZZZZZZZZZZZZZZZZZZ";
 const link: PairLink = {
@@ -16,11 +25,22 @@ const link: PairLink = {
 describe("pair links", () => {
   test("round trip with every field, from a full URL or the fragment", () => {
     const text = encodePairLink(link);
-    expect(text.startsWith("http://127.0.0.1:7071/pair#v=1&k=")).toBe(true);
+    expect(text.startsWith("viewport://pair#v=1&k=")).toBe(true); // no http URL unless a Console is configured
     expect(text).toContain("&t=tok_abc.123&");
     expect(decodePairLink(text)).toEqual(link);
     expect(decodePairLink(text.slice(text.indexOf("#")))).toEqual(link);
-    expect(decodePairLink(encodePairLink(link, "viewport://pair"))).toEqual(link);
+    expect(decodePairLink(encodePairLink(link, DEFAULT_CONSOLE_PAIR_URL))).toEqual(link);
+  });
+
+  test("the default base is viewport://pair; Console's pair URL keeps its meaning; consolePort", () => {
+    expect(DEFAULT_PAIR_LINK_BASE).toBe("viewport://pair");
+    expect(DEFAULT_CONSOLE_PAIR_URL).toBe("http://127.0.0.1:7071/pair");
+    expect(consolePort(DEFAULT_CONSOLE_PAIR_URL)).toBe(DEFAULT_CONSOLE_PORT);
+    expect(consolePort("https://console.example.com/")).toBe(443);
+    expect(consolePort("http://localhost/")).toBe(80);
+    expect(consolePort("http://[::1]:8080/x")).toBe(8080);
+    expect(consolePort("viewport://pair")).toBeUndefined();
+    expect(consolePort("not a url")).toBeUndefined();
   });
 
   test("minimal link with a direct target only", () => {
