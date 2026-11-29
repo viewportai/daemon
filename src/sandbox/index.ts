@@ -199,6 +199,21 @@ export interface RunnerState {
 }
 
 /**
+ * Directories removed when the process exits. One shared `exit` listener for every sandbox, so creating many
+ * sandboxes (a test suite, a long-lived host) never piles up listeners.
+ */
+const exitRemovals = new Set<string>();
+let exitHooked = false;
+function removeAtExit(dir: string): void {
+  exitRemovals.add(dir);
+  if (exitHooked) return;
+  exitHooked = true;
+  process.once("exit", () => {
+    for (const d of exitRemovals) fs.rmSync(d, { recursive: true, force: true });
+  });
+}
+
+/**
  * Where a runner keeps its state, from the daemon's own home and environment. Never from the session's `env`: a
  * controller could otherwise point `CLAUDE_CONFIG_DIR` at `~/Library/LaunchAgents` and make it writable. It may
  * create and seed the directories it returns; it runs once per spawn.
@@ -625,7 +640,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     if (!markDir) {
       const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-mark-")));
       markDir = dir;
-      process.once("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+      removeAtExit(dir);
     }
     const marker = path.join(markDir, randomBytes(16).toString("hex"));
     const control = path.join(markDir, randomBytes(16).toString("hex"));

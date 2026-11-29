@@ -177,6 +177,25 @@ describe("sandboxFor", () => {
     expect(failed).toMatchObject({ available: false, reason: "no bwrap", backend: "bwrap" });
   });
 
+  test("macOS: sandboxes share one exit hook for their marker dirs (no MaxListenersExceededWarning)", () => {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    fs.mkdirSync(path.join(home, "proj"), { recursive: true });
+    const before = process.listenerCount("exit");
+    for (let i = 0; i < 15; i++) {
+      const sandbox = sandboxFor({
+        platform: "darwin",
+        probe: ok,
+        homes: [home],
+        env: { HOME: home },
+        daemonHome: path.join(dir, `daemon-${i}`),
+        sweepHelper: "/usr/bin/python3", // only its presence matters: each sandbox makes a marker dir on first wrap
+      });
+      sandbox.wrap({ command: "/bin/echo", args: [], env: {}, cwd: path.join(home, "proj") });
+    }
+    expect(process.listenerCount("exit") - before).toBeLessThanOrEqual(1);
+  });
+
   test("macOS: real paths, symlinked roots resolved, nested roots folded, ancestors and persistence write-denied", () => {
     const dir = tmp();
     const home = path.join(dir, "home");

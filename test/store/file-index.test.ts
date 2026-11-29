@@ -185,8 +185,8 @@ describe("fileStore reads seek through a sparse index", () => {
 
   test("after a crash the index is rebuilt lazily from the log, tolerating a torn final line", async () => {
     const crashDir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-index-crash-"));
+    const before = fileStore(crashDir);
     try {
-      const before = fileStore(crashDir);
       await before.open();
       await before.createSession({ ...info, status: "running" });
       await before.appendEvents(
@@ -206,6 +206,8 @@ describe("fileStore reads seek through a sparse index", () => {
       expect((await after.readEvents(SESSION, { afterSeq: 199, limit: 1 })).events[0]!.seq).toBe(200);
       await after.close();
     } finally {
+      // The crashed store's log descriptor, closed explicitly instead of on garbage collection (DEP0137).
+      await before.close();
       await fs.rm(crashDir, { recursive: true, force: true });
     }
   });

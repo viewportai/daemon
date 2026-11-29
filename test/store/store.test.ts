@@ -215,6 +215,9 @@ describe("fileStore durability", () => {
     ]);
     expect(await after.getSession(info(2).id)).toMatchObject({ status: "exited" });
     await after.close();
+    // The crashed process's log descriptor would otherwise be closed on garbage collection (DEP0137). Its lock is
+    // gone already, so this only closes the descriptor.
+    await before.close();
   });
 
   test("a torn final line is cut and appends continue cleanly", async () => {
