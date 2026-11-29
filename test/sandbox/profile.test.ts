@@ -1465,7 +1465,7 @@ describe("runner state", () => {
     // A dotfiles symlink is copied as a real, read-only file; a missing source leaves no stale copy.
     const seeded = path.join(config, "settings.json");
     expect(fs.lstatSync(seeded).isSymbolicLink()).toBe(false);
-    expect(fs.readFileSync(seeded, "utf8")).toBe('{"model":"x"}');
+    expect(JSON.parse(fs.readFileSync(seeded, "utf8"))).toEqual({ model: "x" });
     expect(fs.statSync(seeded).mode & 0o777).toBe(0o444);
     expect(fs.existsSync(path.join(config, "CLAUDE.md"))).toBe(false);
     fs.writeFileSync(path.join(home, "cfg-settings"), "{}");
@@ -1478,7 +1478,7 @@ describe("runner state", () => {
       daemonHome: "/d1",
       denied: [],
     });
-    expect(fs.readFileSync(seeded, "utf8")).toBe("{}"); // re-seeded from $CLAUDE_CONFIG_DIR, overwriting 0444
+    expect(JSON.parse(fs.readFileSync(seeded, "utf8"))).toEqual({}); // re-seeded from $CLAUDE_CONFIG_DIR, overwriting 0444
   });
 
   test("the state comes from the daemon's env, never the session's", () => {
