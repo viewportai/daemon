@@ -169,7 +169,7 @@ describe("SBPL strings and profile", () => {
   });
 
   test.runIf(process.platform === "darwin")(
-    "terminal shim: a non-tty, or a hostile env, never reaches the profile",
+    "macOS: terminal shim: a non-tty, or a hostile env, never reaches the profile",
     () => {
       // fd 0 is not a terminal here: the placeholder becomes a path that does not exist. The env tries to replace
       // /usr/bin/tty with a function and turn on xtrace; bash -p ignores both.
