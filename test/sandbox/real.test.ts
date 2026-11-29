@@ -162,6 +162,8 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const nested = path.join(fixtures, "vpd-b");
     fs.mkdirSync(nested, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(nested, "token"), "nested-daemon-token\n", { mode: 0o600 });
+    // The registry and the deny list hold real paths; `cwd` goes through the symlinked HOME.
+    const nestedReal = fs.realpathSync(nested);
     await registerDaemonHome(daemonHomesDir(baseEnv), nested);
     try {
       const attempts = [
@@ -178,15 +180,16 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       expect(r.out.split("\n").filter((l) => l.startsWith("DID"))).toEqual([]);
       expect(r.out).toContain("WROTE"); // the project itself is an ordinary cwd
       expect(fs.readFileSync(path.join(nested, "token"), "utf8")).toBe("nested-daemon-token\n");
-      expect(supervisor.daemonHomes).toContain(nested);
+      expect(supervisor.daemonHomes).toContain(nestedReal);
+      expect(supervisor.sandbox.denied).toContain(nestedReal);
     } finally {
       fs.rmSync(fixtures, { recursive: true, force: true });
       fs.rmSync(path.join(cwd, "beside.txt"), { force: true });
     }
     // Gone: the stale entry hides nothing and refuses nothing.
     await sh("true");
-    expect(supervisor.daemonHomes).not.toContain(nested);
-    expect(supervisor.sandbox.denied).not.toContain(nested);
+    expect(supervisor.daemonHomes).not.toContain(nestedReal);
+    expect(supervisor.sandbox.denied).not.toContain(nestedReal);
   });
 
   test("a child cannot read <home>/token, the VIEWPORT_HOME override, or a browser profile", async () => {
