@@ -648,9 +648,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (homesAll.includes(form)) return "it is your home directory";
       const inside = all.find((r) => within(form, r) && !(cwd === "listed" && selfForms.includes(r)));
       if (inside) return `it is inside ${describe(inside)}`;
-      const contains = all.find(
-        (r) => within(r, form) && !(cwd && (selfAll.includes(r) || registryOnly.includes(r))),
-      );
+      const contains = all.find((r) => within(r, form) && !(cwd && (selfAll.includes(r) || registryOnly.includes(r))));
       if (contains) return `it contains ${describe(contains)}`;
       const cache = cacheRoots.find((c) => within(c, form));
       if (cache) return `it is or contains ${cache}, which holds toolchain code and config`;
