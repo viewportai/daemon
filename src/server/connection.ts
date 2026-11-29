@@ -45,6 +45,8 @@ export interface Hub {
   records?: EventRecordCache;
   /** `pair.offer`. `hooks` come from the requesting connection when it asked for `watch` or `confirm`. */
   offer(request: RequestOf<"pair.offer">, hooks?: OfferHooks): Promise<ResultDataOf<"pair.offer">>;
+  /** `hello.isolation`, or undefined to leave it out. */
+  isolation?(): string[] | undefined;
   peers(): PeerInfo[];
   /** Remove a peer and close its channels, except `keep` (closed by its caller after the result). */
   revoke(peerId: string, options?: { keep?: Connection }): Promise<void>;
@@ -299,6 +301,12 @@ export class Connection {
       case "approval.get":
         return this.#approval(request);
       case "pair.offer":
+        // Only the local socket may add a deny root: a channel peer (direct or relay) never names a Console home.
+        if (request.console_home !== undefined && this.peerId !== undefined) {
+          throw new DaemonError("daemon.forbidden", "console_home is accepted on the local socket only.", {
+            details: { type: "pair.offer" },
+          });
+        }
         return this.#hub.offer(request, this.#offerHooks(request));
       case "pair.confirm": {
         const pending = this.#confirms.get(request.offer_id);
@@ -366,6 +374,10 @@ export class Connection {
       role: this.role,
       runners: await this.#hub.supervisor.runners(),
       child_isolation: this.#hub.childIsolation,
+      ...(() => {
+        const isolation = this.#hub.isolation?.();
+        return isolation ? { isolation } : {};
+      })(),
     };
   }
 

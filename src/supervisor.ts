@@ -111,6 +111,11 @@ export interface Supervisor {
    * before the first session starts: `daemon.invalid_request` after.
    */
   configureSandbox(config: SandboxConfig): void;
+  /**
+   * Add read-deny roots at any time, also after sessions started: they apply to every spawn from now on (running
+   * children keep the policy they started with). Additive only: nothing can remove a deny root this way.
+   */
+  addDenyRead(paths: readonly string[]): void;
   /** Stop every session, then release the store. */
   close(options?: { graceMs?: number }): Promise<void>;
 }
@@ -230,6 +235,14 @@ class SupervisorImpl implements Supervisor, SessionControl {
     }
     this.#sandboxOptions = { ...this.#sandboxOptions, ...config };
     this.#sandbox = undefined;
+  }
+
+  addDenyRead(paths: readonly string[]): void {
+    const current = this.#sandboxOptions.denyRead ?? [];
+    const added = paths.filter((p) => !current.includes(p));
+    if (added.length === 0) return;
+    this.#sandboxOptions = { ...this.#sandboxOptions, denyRead: [...current, ...added] };
+    this.#sandbox = undefined; // rebuilt on next use; sessions already running keep theirs
   }
 
   identity(): Promise<Identity> {

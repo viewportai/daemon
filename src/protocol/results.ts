@@ -26,6 +26,11 @@ export const ResultData = {
     role: Role,
     runners: z.array(RunnerInfo),
     child_isolation: z.enum(["home", "none"]),
+    /**
+     * Additive in v1, optional: under `child_isolation: "home"`, the absolute, realpath-resolved read-deny roots that
+     * hold viewer and Console secrets (the daemon home, every known Console home, the local viewer's key store).
+     */
+    isolation: z.array(z.string()).optional(),
   }),
   "sessions.list": z.object({ sessions: z.array(SessionInfo), more: z.boolean() }),
   "session.subscribe": z.object({ session: SessionInfo, earliest_seq: SeqCursor, latest_seq: SeqCursor }),

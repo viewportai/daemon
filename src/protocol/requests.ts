@@ -118,6 +118,11 @@ export const PairOfferRequest = request("pair.offer", {
   watch: z.boolean().optional(),
   /** Local socket: this connection confirms the pairing (`pair.pending`, then `pair.confirm`); implies `watch`. */
   confirm: z.boolean().optional(),
+  /**
+   * Local socket only: the absolute path of the requesting Console's home. The daemon adds it to the child sandbox's
+   * read-deny roots (persisted, additive only) before the offer exists, so agents cannot read the Console's tokens.
+   */
+  console_home: z.string().min(1).max(4096).optional(),
 });
 
 /** The operator's answer to a `pair.pending` push, from the connection that made the offer with `confirm`. */

@@ -477,6 +477,11 @@
             },
             "confirm": {
               "type": "boolean"
+            },
+            "console_home": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
             }
           },
           "required": [

@@ -21,11 +21,13 @@ import { MAX_PAIR_TTL_MS, MIN_PAIR_TTL_MS, PAIR_CONFIRM_TIMEOUT_MS } from "../pr
 import type { DaemonInfo, PeerInfo } from "../protocol/info.js";
 import type { RequestOf } from "../protocol/requests.js";
 import type { ResultDataOf } from "../protocol/results.js";
+import { realpathLoose } from "../sandbox/paths.js";
 import type { Supervisor } from "../supervisor.js";
 import { deferred } from "../util/queue.js";
 import { socketPathTooLong } from "../util/socket-path.js";
 import { VERSION } from "../version.js";
 import { Connection, type Hub, type OfferHooks } from "./connection.js";
+import { readConsoleHomes, resolveConsoleHome, writeConsoleHomes } from "./console-homes.js";
 import { type Offer, OfferStore, offerExpiresAt } from "./offers.js";
 import type { BackpressureLimits, L3Sink } from "./outbound.js";
 import { type PeerRecord, PeerStore, peerInfoOf } from "./peers.js";
@@ -142,6 +144,11 @@ export interface DaemonServer {
   /** Scrub `value` from children's environments (wire 7), e.g. a relay token. */
   addSecret(value: string): void;
   /**
+   * Deny a Console's home (absolute, an existing directory) to children from now on and across restarts, as
+   * `pair.offer` `console_home` does on the local socket. Resolves to its real path. Additive only.
+   */
+  addConsoleHome(consoleHome: string): Promise<string>;
+  /**
    * Accept one channel on any `FramePipe` (the relay client and tests use it). `buffered` reports bytes the
    * transport holds but has not written, for backpressure (wire 3.5).
    */
@@ -225,6 +232,9 @@ class Server implements DaemonServer {
   #daemon!: DaemonInfo;
   #hooks!: AcceptHooks;
   #token: string | undefined;
+  /** Console homes from local pairing (`console_home`), real paths, persisted in the home; only ever grows. */
+  #consoleHomes: string[] = [];
+  #consoleHomesWrite: Promise<void> = Promise.resolve();
   directUrl: string | undefined;
   socketPath: string | undefined;
   #closed = false;
@@ -257,6 +267,11 @@ class Server implements DaemonServer {
   }
 
   async start(): Promise<void> {
+    // Console homes learned from earlier pairings are denied before the sandbox is first built.
+    if (this.#home) {
+      this.#consoleHomes = await readConsoleHomes(this.#home);
+      if (this.#consoleHomes.length > 0) this.#supervisor.addDenyRead(this.#consoleHomes);
+    }
     if (this.#o.childIsolation !== undefined && this.#o.childIsolation !== this.#supervisor.sandbox.mode) {
       this.#supervisor.configureSandbox({ childIsolation: this.#o.childIsolation });
     }
@@ -294,6 +309,7 @@ class Server implements DaemonServer {
       ...(this.#o.backpressure ? { backpressure: this.#o.backpressure } : {}),
       records: new EventRecordCache(),
       offer: (request, hooks) => this.#offerRequest(request, hooks),
+      isolation: () => this.#isolation(),
       peers: () => this.#peers.list(),
       revoke: (peerId, o) => this.#revoke(peerId, o?.keep),
     };
@@ -507,7 +523,48 @@ class Server implements DaemonServer {
     if (!ok) throw new DaemonError("daemon.pair_not_confirmed", "The operator did not confirm this pairing.");
   }
 
-  #offerRequest(request: RequestOf<"pair.offer">, hooks?: OfferHooks): Promise<ResultDataOf<"pair.offer">> {
+  /**
+   * Deny a Console's home to children from now on, and remember it across restarts. Validated (absolute, an existing
+   * directory, by real path) before anything changes; adding a home already listed is a no-op.
+   */
+  async addConsoleHome(given: string): Promise<string> {
+    const real = await resolveConsoleHome(given);
+    if (this.#consoleHomes.includes(real)) return real;
+    this.#consoleHomes.push(real);
+    this.#supervisor.addDenyRead([real]); // denied for every spawn from here on, before the write
+    const home = this.#home;
+    if (home) {
+      const write = this.#consoleHomesWrite.then(() => writeConsoleHomes(home, this.#consoleHomes));
+      this.#consoleHomesWrite = write.catch(() => {});
+      await write;
+    }
+    this.#logger.info("console home denied to children", { console_home: real });
+    return real;
+  }
+
+  /** `hello.isolation`: the real read-deny roots that hold viewer and Console secrets, under a working sandbox. */
+  #isolation(): string[] | undefined {
+    const sandbox = this.#supervisor.sandbox;
+    if (sandbox.mode !== "home" || !sandbox.available) return undefined;
+    const env = process.env;
+    const homes = [...new Set([os.homedir(), ...(env.HOME && path.isAbsolute(env.HOME) ? [env.HOME] : [])])];
+    const candidates = [
+      ...(this.#home ? [this.#home] : []),
+      ...(env.VIEWPORT_HOME ? [env.VIEWPORT_HOME] : []),
+      ...(env.VIEWPORT_CONSOLE_HOME ? [env.VIEWPORT_CONSOLE_HOME] : []),
+      ...homes.flatMap((h) => ["daemon", "console", "viewer"].map((d) => path.join(h, ".viewport", d))),
+      ...this.#consoleHomes,
+    ];
+    const inside = (p: string, root: string) => {
+      const rel = path.relative(root, p);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    };
+    const real = candidates.map((p) => realpathLoose(path.resolve(p)));
+    return [...new Set(real)].filter((p) => sandbox.denied.some((root) => inside(p, root)));
+  }
+
+  async #offerRequest(request: RequestOf<"pair.offer">, hooks?: OfferHooks): Promise<ResultDataOf<"pair.offer">> {
+    if (request.console_home !== undefined) await this.addConsoleHome(request.console_home);
     return this.pair({
       ...(request.role ? { role: request.role } : {}),
       ...(request.ttl_ms ? { ttlMs: request.ttl_ms } : {}),
