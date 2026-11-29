@@ -167,8 +167,9 @@ shell startup files (`.zshrc`, `.zshenv`, `.zprofile`, `.bashrc`, `.bash_profile
 `~/.config/systemd`, `~/.local/share/systemd`, `~/.config/autostart` and `environment.d` on Linux, `~/.claude`,
 `~/.claude.json` and a custom `$CLAUDE_CONFIG_DIR`, `~/.local/bin` and `~/bin`, every directory on the daemon's PATH
 (except a project's own `node_modules/.bin`) with its prefix, toolchain shims, versions and env files
-(`TOOLCHAIN_PATHS`), the daemon's own package wherever it lives (a source checkout too) with the Node.js install
-that runs it (`PERSISTENCE_PATHS`, `TOOLCHAIN_PATHS` and `PACKAGE_CODE_PATHS` in `src/sandbox/paths.ts`). That list cannot be complete: editors, language toolchains and
+(`TOOLCHAIN_PATHS`), the daemon's own package wherever it lives (a source checkout too) with every runtime
+dependency it loads or execs and the Node.js install that runs it (`PERSISTENCE_PATHS`, `TOOLCHAIN_PATHS`,
+`PACKAGE_CODE_PATHS` and `dependencyClosure` in `src/sandbox/paths.ts`). That list cannot be complete: editors, language toolchains and
 package managers load code from many more places in your home. So the real rule is the write allowlist above, plus
 where a cwd may be. On Linux, bwrap also sets `no_new_privs`, so setuid helpers such as `crontab` cannot run.
 
@@ -184,13 +185,48 @@ paths pass the same protected-root checks, so a state dir that resolves to your 
 The daemon's own package is the directory holding its `package.json`: the clone when you run from source, the
 package directory (`node_modules/@viewportai/daemon`) when installed. Its `dist`, `node_modules` and `package.json`
 run as you, outside the sandbox, the next time you run a daemon command, restart it or import it, so no child ever
-writes them. A session cwd that is the package or is inside it is refused with a message that says so. A cwd that
-contains it is fine: a project that installed the package, or a directory holding the clone, is an ordinary cwd, and
-the package's `dist`, `node_modules` and `package.json` stay read-only inside the sandbox (so an agent's `npm install`
-cannot replace that one package). To let agents work on the daemon's own source, list the clone in
-`sandbox.allowCwd`: the cwd is then allowed, and `dist`, `node_modules` and `package.json` stay read-only, so build
-outside the session. A cwd inside `dist` or `node_modules` is refused even then. For a session elsewhere the whole
-package is read-only.
+writes them. An installed copy (any directory under a `node_modules`) is read-only whole, its not-yet-existing
+`node_modules` included: a package created there would shadow its hoisted dependencies. A session cwd that is the
+package or is inside it is refused with a message that says so. A cwd that contains it is fine: a project that
+installed the package, or a directory holding the clone, is an ordinary cwd. To let agents work on the daemon's own
+source, list the clone in `sandbox.allowCwd`: the cwd is then allowed, and `dist`, `node_modules` and `package.json`
+stay read-only, so build outside the session. A cwd inside `dist` or `node_modules` is refused even then, and an
+installed copy is never a cwd. For a session elsewhere the whole package is read-only.
+
+**The daemon's dependencies.** `npm install @viewportai/daemon` in a project hoists its dependencies (ws, zod,
+node-pty, the Claude Agent SDK and theirs) into the project's own `node_modules`, inside the session cwd. The daemon
+loads them as you, outside the sandbox: ws and zod at the next start, node-pty and the SDK at the first session that
+needs them, and node-pty's `spawn-helper` is exec'd outside the sandbox at every terminal spawn. So when the sandbox
+is created the daemon computes its runtime dependency closure the way Node resolves it: from its package root, every
+package in `dependencies`, `optionalDependencies` and `peerDependencies` (not `devDependencies`, and not the vitest
+peer, which only your own test process loads), transitively, each found by walking the `node_modules` directories
+above the dependent's real root. Every spawn write-protects:
+
+- the real root of every package in the closure, and node-pty's `spawn-helper` by name;
+- each pnpm virtual-store directory that holds one (`node_modules/.pnpm/<id>/node_modules`, whose entries are the
+  symlinks pnpm resolves through), and any other symlink entry that leads to one (`npm link`);
+- every place Node looks before the place a package was found (a scope directory's `node_modules`, such as
+  `node_modules/@viewportai/node_modules/ws`), and every place it would look for a dependency that is not installed,
+  such as the optional Claude SDK peer or ws's optional `bufferutil`: a package planted there would load instead.
+
+On macOS each is a `file-write*` deny, existing or not, and renaming any directory above one is denied. On Linux each
+existing one is a read-only bind over the writable ones, verified by the relay like the others. A path that does not
+exist yet gets an empty placeholder directory, bound read-only: the topmost missing directory above it (an empty
+`node_modules` or scope directory changes no resolution), or an empty directory with the package's name when the
+package is not installed anywhere (Node treats it as not installed, as before). Placeholders stay after the spawn,
+since removing one could unmount it under another running spawn. A session cwd inside any of these paths is refused.
+
+The set is computed once, at sandbox creation, and checked before every spawn: if a dependency now resolves somewhere
+else, or a package appeared where Node would look first (you installed the SDK in the project while the daemon ran),
+the spawn is refused with `daemon.runner_unavailable` until the daemon restarts and protects the new layout.
+
+The tradeoff, decided: only these listed paths are protected, never a project's `node_modules` as a whole. An agent's
+`npm install` in the project can still add, change and remove every other package, which is what agents need to work
+on the project. It cannot change the daemon's own dependencies, and it fails if it would (an upgrade of ws, a newly
+installed Claude SDK or `bufferutil` while the daemon runs from that project). Removing or renaming the project's
+`node_modules` itself is denied too. The binaries in `node_modules/.bin` and the project's own code and scripts are
+project files like any other (see "Your projects" below): a command you run from the project later runs what the
+agent left there.
 
 **`allowWrite` is a tradeoff the owner makes, not a safe setting.** It is daemon config only: no request, viewer or
 session can set it. Each entry logs a warning at startup: code written here may run outside the sandbox later.
@@ -216,7 +252,8 @@ above. Every other category that has led to an escape is deny-by-default with an
   `sandbox.allowWrite` entries, and the devices listed above.
 - **Executables** run only from the system roots (`/bin`, `/sbin`, `/usr`, `/System`, the Xcode tools, Homebrew, the
   Nix store), toolchain managers under your home (rustup, pyenv, nvm, the claude CLI's versions and others), the
-  daemon's PATH and its bin prefixes, the daemon's own Node and its `node_modules`, the cwd and the spawn's own
+  daemon's PATH and its bin prefixes, the daemon's own Node, its `node_modules` and its dependencies' read-only
+  roots (Claude Code's binary in the SDK's platform package), the cwd and the spawn's own
   temp dir, and `sandbox.allowExec`. A program the child writes runs in the same sandbox, which is why the cwd and
   its temp dir stay allowed. This blocks starting other installed programs: apps outside `/System`, downloads, other checkouts.
 - **Mach services**: only nine exact names, each with its reason, such as directory lookups, FSEvents, TLS trust

@@ -35,6 +35,16 @@ Beyond that:
   listen on 7071 or on your Console URL's port. If the Console URL points at this machine, keep the Console running
   before you open a link (a port it already holds cannot be taken), or paste the link into Console instead of
   opening it, or use `--sandbox-network none`.
+- **The daemon's dependencies in a project, and what that costs the agent.** When the daemon is installed in a
+  project (`npm install @viewportai/daemon`), npm hoists its dependencies into the project's `node_modules`, inside the
+  session cwd. Every spawn write-protects the daemon's runtime dependency closure (each package's real root,
+  node-pty's `spawn-helper`, pnpm's per-package store directories, and every place Node would look for one of them
+  first or for one that is not installed), never the project's `node_modules` as a whole, so an agent's `npm install`
+  still manages every other package. It fails if it would change one of the daemon's own (or install the missing
+  Claude SDK peer). On Linux, empty placeholder directories mark the not-yet-existing paths and stay after the
+  session. The closure is computed when the daemon starts; if it changes on disk, sessions are refused until a
+  restart. The project's own code and its `node_modules/.bin` shims stay ordinary project files. See
+  [docs/security.mdx](docs/security.mdx), "The daemon's dependencies".
 - **Linux mount verification.** The in-sandbox relay checks every writable bind, pin, read-only rebind and the cwd
   by device and inode before the command runs. Shadow-tmpfs entries and socket rebinds are read-only and are not
   verified.
