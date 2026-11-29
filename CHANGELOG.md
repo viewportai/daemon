@@ -54,6 +54,25 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - JSON Schemas for every wire message in `spec/schemas`, seven keyless examples, docs and a security model with
   its known gaps.
 
+### Known limits
+
+- After a long write outage, the first batch that is written again carries one placeholder `error` event
+  (`daemon.store_corrupt`, `details.lost_seq`) per lost seq, all in that one batch, so a long outage makes one
+  large write and a long run of placeholders for viewers.
+- No session retention: every session's record loads at open and event logs grow without limit. Remove old
+  sessions under `<home>/sessions/` by hand while the daemon is stopped.
+- The limits in [SECURITY.md, Known limits](SECURITY.md#known-limits) and
+  [docs/security.mdx](docs/security.mdx#what-the-sandbox-does-not-protect).
+
+### Fixed during review
+
+- A whole final event that lost only its trailing newline in a crash is kept at recovery instead of cut.
+- Temp files of atomic writes left by a crash are removed when the store opens (in `sessions/` and `intents/`;
+  in the home itself, only ones older than 10 minutes, since the server may be writing there).
+- A failed save of `peers.json` or `console-homes.json` is retried by the next request instead of reported done.
+- The direct endpoint refuses browser pages from unknown origins (403) before they take a handshake slot. New:
+  `serve({ allowedOrigins })` and `--allow-origin`.
+
 ### Removed
 
 - The YAML workflow engine, Context Vault, hosted pairing and team features, the old relay bridge and its

@@ -21,6 +21,33 @@ reporters in the release notes unless you prefer otherwise.
 Security fixes land on the latest minor release. `0.31.0` and earlier on npm are the previous codebase, with the
 pre-rebuild protocol, and are not supported.
 
+## Known limits
+
+These are known and accepted for this release. What the child sandbox does not protect is listed in
+[docs/security.mdx, "What the sandbox does not protect"](docs/security.mdx#what-the-sandbox-does-not-protect).
+Beyond that:
+
+- **A Linux deny root under `/` that does not exist is skipped.** When a configured deny path (for example
+  `--sandbox-deny-read /secrets`) does not exist and its nearest existing parent is `/`, bwrap gets no rule for it,
+  without a warning. A directory created there later is readable by agents. This is operator configuration; create
+  the path before starting the daemon.
+- **`console_home` refuses only `os.homedir()`.** A `console_home` that is or contains a home directory is refused,
+  but the check compares against `os.homedir()` (the passwd entry), not `$HOME`. With `$HOME` pointing elsewhere,
+  `console_home` could name `$HOME` or a parent of it, which would deny every session's cwd under it. The local
+  socket (owner only) is the only way to set it.
+- **The session env reaches launchers before the sandbox exists.** `session.start` `env` is applied to `/bin/sh`
+  and bwrap on Linux, and to node-pty's `spawn-helper` on macOS, before they enter the sandbox. Only `LD_*` and
+  `DYLD_*` are refused. Variables such as `BASH_ENV`, `ENV` or `IFS` reach those launchers. Only a controller or the
+  owner can start sessions, and a controller can already run any command inside the sandbox.
+- **macOS stop-sweep pid reuse.** On macOS, stop sweeps a session's detached children by listing pids, then sending
+  SIGKILL. A pid that exits and is reused by an unrelated process of the same user between the listing and the
+  signal is killed. The window is milliseconds.
+
+Fixed in this release, so no longer limits: a failed `peers.revoke` or pairing save no longer leaves a key
+authorized after a restart, a failed Console-home save is retried, and a peer re-paired with another role (or
+revoked) while one of its connections is mid-handshake no longer keeps the old role on that connection: the role is
+checked again when the connection becomes tracked.
+
 ## Scope
 
 In scope: this package (supervisor, runners, local socket, channel, pairing, relay client) and the wire protocol it
