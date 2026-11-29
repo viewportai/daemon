@@ -1190,6 +1190,53 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     60_000,
   );
 
+  test.runIf(process.platform === "linux")(
+    "Linux: stop never signals 100 unrelated processes of your uid, and still ends the spawn's detached children",
+    async () => {
+      // Your other processes: same uid, started by this test outside the sandbox after the spawn, killed at the end
+      // by exact pid. The spawn's own processes carry a unique argument, so the host's ps can find them (their pids
+      // inside the PID namespace mean nothing out here).
+      const tag = `vpd-unrel-${randomBytes(4).toString("hex")}`;
+      const tagged = () =>
+        spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" })
+          .stdout.split("\n")
+          .filter((l) => l.includes(tag) && !l.includes("ps -axo"));
+      const script = `for i in 1 2 3 4 5; do setsid /bin/sh -c 'sleep 120; :' ${tag} & done; /bin/sh -c 'sleep 120; :' ${tag}`;
+      const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", script], cwd });
+      const unrelated: ReturnType<typeof spawn>[] = [];
+      const alive = (p: number) => {
+        try {
+          process.kill(p, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        for (let i = 0; i < 100; i++) unrelated.push(spawn("/bin/sleep", ["120"], { stdio: "ignore", detached: true }));
+        const others = unrelated.map((c) => c.pid!);
+        await waitFor(() => tagged().length >= 6, 30_000);
+        const signalled: number[] = [];
+        const restore = setSignaller((target, signal) => {
+          if (signal !== 0) signalled.push(target);
+          process.kill(target, signal);
+        });
+        try {
+          await session.stop({ graceMs: 300 });
+        } finally {
+          restore();
+        }
+        expect(signalled.filter((t) => others.includes(Math.abs(t)))).toEqual([]);
+        for (let t = 0; t < 100 && tagged().length > 0; t++) await delay(20);
+        expect(tagged()).toEqual([]); // the spawn's detached children ended with its PID namespace
+        expect(others.filter((p) => !alive(p))).toEqual([]); // every unrelated process is still running
+      } finally {
+        for (const c of unrelated) c.kill("SIGKILL"); // the test's own children, by their exact pids
+      }
+    },
+    60_000,
+  );
+
   test.runIf(process.platform === "darwin")(
     "macOS: stopping one session never touches another session's processes",
     async () => {

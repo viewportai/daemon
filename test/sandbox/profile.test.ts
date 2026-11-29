@@ -937,7 +937,13 @@ describe("sandboxFor", () => {
       // and no bind exposes this one, so it gets no rule (a rule would only plant a stub in the private /tmp).
       const sources = w.args.flatMap((a, i) => (a === "--bind" || a === "--ro-bind" ? [w.args[i + 1]!] : []));
       expect(sources.filter((src) => realBig === src || realBig.startsWith(`${src}/`))).toEqual([]);
-      expect(mountsUnderHostTmp(w.args)).toEqual([]);
+      // Nothing is mounted at or under it. (The cwd here is under the host /tmp too, and its bind is correct: the
+      // session works there. Only the over-budget dir, which no bind exposes, must get no rule.)
+      const atBig = mountsUnderHostTmp(w.args).filter((m) => {
+        const dest = m.slice(m.indexOf(" ") + 1);
+        return dest === realBig || dest.startsWith(`${realBig}/`);
+      });
+      expect(atBig).toEqual([]);
     } else {
       expect(argv).toContain(`--tmpfs ${realBig}`);
     }
