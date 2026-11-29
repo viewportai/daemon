@@ -289,6 +289,65 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
+  test.runIf(process.platform === "linux")(
+    "Linux: a cwd swapped for a symlink (or another dir) after the checks never runs: the relay's mount check exits 125",
+    () => {
+      // bwrap resolves `--bind p p` again at mount time and follows a symlink on both sides. The daemon checked
+      // `race`; the swap below makes bwrap mount `victim` (in the read-only home) writable instead.
+      const race = path.join(home, "projects", "race");
+      const victim = path.join(realHome, "victim");
+      fs.mkdirSync(race, { recursive: true });
+      fs.mkdirSync(victim, { recursive: true });
+      const spec = {
+        command: "/bin/sh",
+        args: ["-c", "echo planted > ./planted; echo RAN"],
+        env: { ...baseEnv },
+        cwd: race,
+      };
+      const run = (swap: () => void) => {
+        const wrapped = supervisor.sandbox.wrap(spec);
+        try {
+          swap();
+          return spawnSync(wrapped.command, wrapped.args, { env: wrapped.env, encoding: "utf8", timeout: 30_000 });
+        } finally {
+          wrapped.release?.();
+        }
+      };
+      try {
+        // Control: unswapped, the command runs and writes its cwd.
+        const control = run(() => {});
+        expect(control.status, control.stderr).toBe(0);
+        expect(control.stdout).toContain("RAN");
+        expect(fs.existsSync(path.join(fs.realpathSync(race), "planted"))).toBe(true);
+        fs.rmSync(path.join(race, "planted"));
+        // The symlink swap.
+        const swapped = run(() => {
+          fs.renameSync(race, `${race}.parked`);
+          fs.symlinkSync(victim, race);
+        });
+        expect(swapped.status, swapped.stderr).toBe(125);
+        expect(swapped.stdout).not.toContain("RAN");
+        expect(swapped.stderr).toContain("the sandbox mounted something other than what was checked");
+        expect(fs.readdirSync(victim)).toEqual([]);
+        // Another directory at the same path (same name, different inode).
+        fs.unlinkSync(race);
+        fs.renameSync(`${race}.parked`, race);
+        const replaced = run(() => {
+          fs.renameSync(race, `${race}.parked`);
+          fs.mkdirSync(race);
+        });
+        expect(replaced.status, replaced.stderr).toBe(125);
+        expect(replaced.stdout).not.toContain("RAN");
+        expect(fs.readdirSync(race)).toEqual([]);
+      } finally {
+        if (fs.lstatSync(race, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(race);
+        else fs.rmSync(race, { recursive: true, force: true });
+        fs.rmSync(`${race}.parked`, { recursive: true, force: true });
+        fs.rmSync(victim, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("no cwd under ~/.viewport or in a PATH dir; a redirected claude-code config dir is refused", async () => {
     const config = claudeConfigDir(home, daemonHome);
     fs.mkdirSync(config, { recursive: true, mode: 0o700 });

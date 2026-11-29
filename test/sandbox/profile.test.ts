@@ -26,6 +26,10 @@ import {
   findBwrap,
   inferSignal,
   installHint,
+  MOUNT_CHECK_SOURCE,
+  MOUNT_MISMATCH_EXIT,
+  type MountIdentity,
+  mountIdentity,
   parseStatus,
   probeBwrap,
   RELAY_SOURCE,
@@ -527,7 +531,16 @@ describe("sandboxFor", () => {
       expect(argv[chdir + 5]).toBe(RELAY_SOURCE);
       expect(argv[chdir + 6]).toMatch(/vpd-exit-[^/]+\/[0-9a-f]{32}\.json$/);
       created.push(path.dirname(argv[chdir + 6]!)); // the daemon's status dir for this test daemon
-      expect(argv.slice(chdir + 7)).toEqual(["/bin/sh", "-c", "x"]);
+      // Every writable bind, every pin and the cwd go to the relay with the identity captured now.
+      const verify = JSON.parse(argv[chdir + 7]!) as { path: string; dev: string; ino: string; cwd?: boolean }[];
+      const writable = new Set(argv.flatMap((a, i) => (a === "--bind" ? [argv[i + 1]!] : [])));
+      expect(new Set(verify.filter((v) => !v.cwd && !("optional" in v)).map((v) => v.path))).toEqual(writable);
+      for (const v of verify.filter((e) => !e.cwd)) {
+        const st = fs.statSync(v.path, { bigint: true });
+        expect(v, v.path).toMatchObject({ dev: String(st.dev), ino: String(st.ino) });
+      }
+      expect(verify.at(-1)).toMatchObject({ path: cwd, cwd: true });
+      expect(argv.slice(chdir + 8)).toEqual(["/bin/sh", "-c", "x"]);
       // The daemon's own roots exist (0700) before the child starts.
       for (const own of [path.join(home, ".viewport", "viewer"), path.join(home, ".viewport", "daemon")]) {
         expect(fs.statSync(own).mode & 0o777).toBe(0o700);
@@ -1028,16 +1041,87 @@ describe("helpers", () => {
     const dir = tmp();
     const file = path.join(dir, "status.json");
     const run = (script: string) =>
-      spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, process.execPath, "-e", script], {
+      spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, "[]", process.execPath, "-e", script], {
         env: { ...process.env, NODE_OPTIONS: "--no-warnings", VPD_NODE_OPTIONS: "" },
       });
     expect(run("process.exit(130)").status).toBe(130);
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ code: 130, signal: null });
     expect(run("process.kill(process.pid, 'SIGTERM')").status).toBe(143);
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ code: null, signal: "SIGTERM" });
-    const out = spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, "/definitely/missing"], { encoding: "utf8" });
+    const out = spawnSync(process.execPath, ["-e", RELAY_SOURCE, file, "[]", "/definitely/missing"], {
+      encoding: "utf8",
+    });
     expect(out.status).toBe(127);
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ error: "ENOENT" });
+  });
+
+  describe("mount check (bwrap re-resolves binds: a swapped path must never start the command)", () => {
+    type Check = (list: MountIdentity[], f: typeof fs, cwd: () => string) => string | undefined;
+    const check = new Function(`return ${MOUNT_CHECK_SOURCE}`)() as Check;
+    const layout = () => {
+      const dir = tmp();
+      for (const d of ["proj", "home"]) fs.mkdirSync(path.join(dir, d));
+      fs.writeFileSync(path.join(dir, "proj", "f"), "x");
+      return dir;
+    };
+
+    test("mountIdentity reads dev and inode from an fd whose path is the path; a symlink anywhere is refused", () => {
+      const dir = layout();
+      const proj = path.join(dir, "proj");
+      const st = fs.statSync(proj, { bigint: true });
+      expect(mountIdentity(proj)).toEqual({ path: proj, dev: String(st.dev), ino: String(st.ino) });
+      expect(mountIdentity(path.join(proj, "f")).path).toBe(path.join(proj, "f"));
+      fs.symlinkSync(path.join(dir, "home"), path.join(dir, "link"));
+      expect(() => mountIdentity(path.join(dir, "link"))).toThrow(expect.objectContaining({ mismatch: true }));
+      fs.symlinkSync(dir, path.join(dir, "up"));
+      expect(() => mountIdentity(path.join(dir, "up", "proj"))).toThrow(expect.objectContaining({ mismatch: true }));
+      expect(() => mountIdentity(path.join(dir, "missing"))).toThrow(expect.objectContaining({ code: "ENOENT" }));
+    });
+
+    test("passes on the same paths; fails on a swapped symlink, a replaced directory, a moved cwd", () => {
+      const dir = layout();
+      const proj = path.join(dir, "proj");
+      const ids = [mountIdentity(proj), mountIdentity(path.join(proj, "f"))];
+      expect(check(ids, fs, () => proj)).toBeUndefined();
+      expect(check([{ ...mountIdentity(proj), cwd: true }], fs, () => proj)).toBeUndefined();
+      // The race: the project is swapped for a symlink to the home after the daemon looked.
+      fs.renameSync(proj, `${proj}.parked`);
+      fs.symlinkSync(path.join(dir, "home"), proj);
+      expect(check(ids, fs, () => proj)).toMatch(/proj \(resolves to .*home\)/);
+      expect(check([{ ...ids[0]!, cwd: true }], fs, () => path.join(dir, "home"))).toMatch(/resolves to .*home/);
+      // A different directory at the same path.
+      fs.unlinkSync(proj);
+      fs.mkdirSync(proj);
+      expect(check([ids[0]!], fs, () => proj)).toMatch(/another directory or file/);
+      // Missing: refused, unless the entry is optional (hidden by a later deny mount).
+      fs.rmdirSync(proj);
+      expect(check([ids[0]!], fs, () => proj)).toMatch(/ENOENT/);
+      expect(check([{ ...ids[0]!, optional: true }], fs, () => proj)).toBeUndefined();
+    });
+
+    test("the relay refuses to start the command on a mismatch, exits 125 and says why", () => {
+      const dir = layout();
+      const proj = path.join(dir, "proj");
+      const file = path.join(dir, "status.json");
+      const marker = path.join(dir, "ran");
+      const relay = (ids: MountIdentity[]) =>
+        spawnSync(
+          process.execPath,
+          ["-e", RELAY_SOURCE, file, JSON.stringify(ids), "/bin/sh", "-c", `echo ran > ${JSON.stringify(marker)}`],
+          { cwd: proj, encoding: "utf8", env: { ...process.env, NODE_OPTIONS: "--no-warnings" } },
+        );
+      const good = { ...mountIdentity(proj), cwd: true };
+      expect(relay([good]).status).toBe(0);
+      expect(fs.existsSync(marker)).toBe(true);
+      fs.rmSync(marker);
+      const bad = relay([{ ...good, ino: "1" }]);
+      expect(bad.status).toBe(MOUNT_MISMATCH_EXIT);
+      expect(bad.stderr).toContain(
+        `refusing to run the command: the sandbox mounted something other than what was checked: ${proj}`,
+      );
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ code: 125, signal: null });
+    });
   });
 
   test("stop race: a SIGTERM during relay startup never leaves the command running", async () => {
@@ -1068,7 +1152,7 @@ describe("helpers", () => {
       fs.rmSync(marker, { force: true });
       const relay = spawn(
         process.execPath,
-        ["-e", RELAY_SOURCE, file, "/bin/sh", "-c", `echo $$ > ${JSON.stringify(marker)}; exec sleep 30`],
+        ["-e", RELAY_SOURCE, file, "[]", "/bin/sh", "-c", `echo $$ > ${JSON.stringify(marker)}; exec sleep 30`],
         { detached: true, stdio: "ignore", env: { ...process.env, VPD_RELAY_DEBUG: timeline } },
       );
       const exited = new Promise<[number | null, string | null]>((resolve) =>

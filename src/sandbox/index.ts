@@ -24,6 +24,8 @@ import {
   type ExitLabel,
   inferSignal,
   type LinuxProbeOptions,
+  type MountIdentity,
+  mountIdentity,
   type ProbeResult,
   probeBwrap,
   readRelayStatus,
@@ -907,22 +909,43 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     statusDir ??= statusRoot(statusKey);
     const statusFile = statusFileIn(statusDir);
     const pin = realAncestors.filter((a) => exists(a) && writable(a) && !binds.includes(a));
+    const readOnlyBinds = unique([
+      ...readOnly.map(real),
+      ...[...protectedReal, ...selfWhole.map(real)].filter(writable),
+    ]).filter(exists);
+    const cwd = real(spec.cwd);
+    // What each writable mount, read-only rebind and the cwd are now, by device and inode: the relay checks the same
+    // inside the sandbox after bwrap resolved them again, and refuses to start the command on any difference.
+    const changed = (p: string, cause: unknown) =>
+      new DaemonError(
+        "daemon.runner_unavailable",
+        (cause as { mismatch?: boolean }).mismatch
+          ? `The sandbox path ${p} changed while the session was starting.`
+          : `The sandbox path ${p} cannot be opened: ${(cause as Error).message}`,
+        { details: { path: p }, cause },
+      );
+    const identity = (p: string, required: boolean): MountIdentity | undefined => {
+      try {
+        return mountIdentity(p);
+      } catch (error) {
+        if (required || (error as { mismatch?: boolean }).mismatch) throw changed(p, error);
+        return undefined; // unreadable (a socket, no permission): bwrap's own bind is all there is
+      }
+    };
+    const verify: MountIdentity[] = [
+      ...[...binds, ...pin].map((p) => identity(p, true)!),
+      ...readOnlyBinds.flatMap((p) => {
+        const id = identity(p, false);
+        return id ? [{ ...id, optional: true }] : [];
+      }),
+      { ...identity(cwd, true)!, cwd: true },
+    ];
     const argv = bwrapArgv(
-      {
-        shadow,
-        write: binds,
-        pin,
-        readOnly: unique([
-          ...readOnly.map(real),
-          ...[...protectedReal, ...selfWhole.map(real)].filter(writable),
-        ]).filter(exists),
-        deny,
-        rebind,
-      },
-      real(spec.cwd),
+      { shadow, write: binds, pin, readOnly: readOnlyBinds, deny, rebind },
+      cwd,
       spec.command,
       spec.args,
-      { relay: { node: options.node ?? process.execPath, statusFile }, network: options.network ?? "host" },
+      { relay: { node: options.node ?? process.execPath, statusFile, verify }, network: options.network ?? "host" },
     );
     const launch = bwrapLauncher(ok.bwrap ?? linux.bwrap ?? "bwrap", argv);
     const env = { ...childEnv };

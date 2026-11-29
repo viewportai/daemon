@@ -29,6 +29,73 @@ export interface BwrapRules {
   rebind?: readonly string[];
 }
 
+/**
+ * What the daemon saw at a path it is about to mount, by device and inode (decimal strings: they can exceed 2^53).
+ * `cwd`: the entry is the session cwd, checked as the process's working directory. `optional`: a path a later deny
+ * mount may hide, so a missing path inside the sandbox passes.
+ */
+export interface MountIdentity {
+  path: string;
+  dev: string;
+  ino: string;
+  cwd?: boolean;
+  optional?: boolean;
+}
+
+/**
+ * The in-sandbox mount check, as JavaScript source (a function expression) the relay runs after bwrap mounted
+ * everything and before it starts the command. bwrap resolves `--bind p p` again at mount time and follows symlinks
+ * on both sides, so a path component swapped between the daemon's checks and the mount could mount another
+ * directory (your home) writable. Each entry must still be its own real path and have the device and inode the
+ * daemon captured. Returns undefined, or what failed. Mounts are stable once made: a rename of a mount point from
+ * outside detaches it, which only removes access.
+ */
+export const MOUNT_CHECK_SOURCE = [
+  "(list, fs, cwd) => {",
+  "  for (const m of list) {",
+  "    let st; let where;",
+  "    try {",
+  "      where = m.cwd ? fs.realpathSync(cwd()) : fs.realpathSync(m.path);",
+  "      st = fs.statSync(m.cwd ? cwd() : m.path, { bigint: true });",
+  "    } catch (e) {",
+  '      if (m.optional && e && e.code === "ENOENT") continue;',
+  '      return m.path + " (" + ((e && e.code) || String(e)) + ")";',
+  "    }",
+  '    if (where !== m.path) return m.path + " (resolves to " + where + ")";',
+  '    if (String(st.dev) !== m.dev || String(st.ino) !== m.ino) return m.path + " (another directory or file)";',
+  "  }",
+  "  return undefined;",
+  "}",
+].join("\n");
+
+/** The exit code of a command the relay refused to start because a mount check failed. */
+export const MOUNT_MISMATCH_EXIT = 125;
+
+/**
+ * The device and inode of `p` right now, read from an open file descriptor whose own path is `p`: the fd pins one
+ * directory or file, and `/proc/self/fd/N` names where that one really is, so a symlink anywhere in the path (or a
+ * swap during the call) is caught rather than followed. Without `/proc` (tests on macOS) the path is checked by
+ * realpath and stat against the fd. Throws `{ mismatch: true }` when `p` is not where it resolved; any other error
+ * is the open's.
+ */
+export function mountIdentity(p: string, procFd: string | undefined = "/proc/self/fd"): MountIdentity {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY);
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    let where: string;
+    if (procFd !== undefined && fs.existsSync(procFd)) where = fs.readlinkSync(path.join(procFd, String(fd)));
+    else {
+      where = fs.realpathSync(p);
+      const again = fs.statSync(p, { bigint: true });
+      if (again.dev !== st.dev || again.ino !== st.ino) where = `${where} (changed)`;
+    }
+    if (where !== p) throw Object.assign(new Error(`${p} resolves to ${where}`), { mismatch: true });
+    return { path: p, dev: String(st.dev), ino: String(st.ino) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Signals the launcher ignores so bwrap's monitor survives them; the relay's child gets them by default again. */
 export const FORWARDED_SIGNALS = ["INT", "TERM", "HUP", "QUIT"] as const;
 
@@ -50,6 +117,8 @@ export const FORWARDED_SIGNALS = ["INT", "TERM", "HUP", "QUIT"] as const;
  * first event-loop turn after spawn may predate the fork, so that one is forwarded too (a rare duplicate beats a
  * command that keeps running after a stop). If the relay exits while the command still runs, it SIGKILLs the
  * command (its group, without a terminal): bwrap's pid 1 would otherwise keep waiting for an orphan.
+ * Before anything else it runs {@link MOUNT_CHECK_SOURCE} on the identities the daemon captured (its second
+ * argument, JSON): on a mismatch the command never starts, the relay exits {@link MOUNT_MISMATCH_EXIT} and says why.
  * `VPD_RELAY_DEBUG=<file>` appends a timeline of these steps to that file (tests use it to diagnose races).
  */
 export const RELAY_SOURCE = [
@@ -70,7 +139,8 @@ export const RELAY_SOURCE = [
   'note("handlers");',
   'const { spawn } = require("node:child_process"); const fs = require("node:fs"); const os = require("node:os");',
   'tty = [0, 1, 2].some((fd) => require("node:tty").isatty(fd));',
-  "const [file, cmd, ...args] = process.argv.slice(1);",
+  "const [file, checks, cmd, ...args] = process.argv.slice(1);",
+  `const verify = ${MOUNT_CHECK_SOURCE};`,
   "const done = (status, code) => {",
   '  note("done", JSON.stringify(status));',
   "  try { fs.writeFileSync(file, JSON.stringify(status)); } catch {}",
@@ -78,6 +148,12 @@ export const RELAY_SOURCE = [
   "};",
   "setImmediate(() => {",
   "  if (early) return done({ code: null, signal: early }, 128 + os.constants.signals[early]);",
+  "  const bad = verify(JSON.parse(checks), fs, () => process.cwd());",
+  "  if (bad !== undefined) {",
+  '    note("mount check failed", bad);',
+  '    try { process.stderr.write("viewport-daemon: refusing to run the command: the sandbox mounted something other than what was checked: " + bad + "\\n"); } catch {}',
+  `    return done({ code: ${MOUNT_MISMATCH_EXIT}, signal: null }, ${MOUNT_MISMATCH_EXIT});`,
+  "  }",
   "  const env = { ...process.env }; if (env.VPD_NODE_OPTIONS !== undefined) { env.NODE_OPTIONS = env.VPD_NODE_OPTIONS; }",
   "  delete env.VPD_NODE_OPTIONS; delete env.VPD_RELAY_DEBUG;",
   '  note("spawn start, tty", tty);',
@@ -227,7 +303,10 @@ export function bwrapArgv(
   cwd: string,
   command: string,
   args: readonly string[],
-  options: { relay?: { node: string; statusFile: string }; network?: "host" | "none" } = {},
+  options: {
+    relay?: { node: string; statusFile: string; verify?: readonly MountIdentity[] };
+    network?: "host" | "none";
+  } = {},
 ): string[] {
   const argv = [
     "--die-with-parent",
@@ -260,7 +339,10 @@ export function bwrapArgv(
   }
   for (const p of rules.rebind ?? []) argv.push("--bind", p, p);
   argv.push("--chdir", cwd, "--");
-  if (options.relay) argv.push(options.relay.node, "-e", RELAY_SOURCE, options.relay.statusFile);
+  if (options.relay) {
+    const { node, statusFile, verify = [] } = options.relay;
+    argv.push(node, "-e", RELAY_SOURCE, statusFile, JSON.stringify(verify));
+  }
   argv.push(command, ...args);
   return argv;
 }
