@@ -26,6 +26,12 @@ The `claude-code` runner starts Claude Code in permission mode `default`, so eve
   ignored too under that setting: the daemon asks instead. On a machine whose administrator ships managed settings,
   Claude Code drops these unless the administrator opts in, and the administrator's policy governs hooks and rules.
 - **No MCP servers from disk** (`strictMcpConfig`): `.mcp.json` and the config dir's `.claude.json` start nothing.
+- **No definitions a session wrote.** The config dir's `agents/`, `skills/`, `commands/`, `rules/`,
+  `output-styles/`, `themes/`, `workflows/`, `monitors/`, `routines/`, `hooks/`, `plugins/` and `dev-mods/` are
+  recreated empty and read-only at every spawn, so a subagent file with `permissionMode: acceptEdits`, or a skill
+  with `allowed-tools`, that one session planted never reaches the next. `CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG=1`
+  is set as well (after the session's `env`, so it cannot be unset): user-scope agents cannot widen their
+  permission mode or define MCP servers, and user-scope skills and commands cannot pre-approve tools.
 
 Only the in-process controller can widen this, on purpose: the `permissionMode` and `allowedTools` runner options
 are not on the wire (`session.start` drops unknown fields), so no viewer or remote controller can set them.

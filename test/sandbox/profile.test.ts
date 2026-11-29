@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "vitest";
 import {
   claudeCodeState,
   claudeConfigDir,
+  PROTECTED_CLAUDE_DIRS,
   SEEDED_CLAUDE_FILES,
   sandboxedClaudeSpawn,
 } from "../../src/runners/claude-code/index.js";
@@ -341,7 +342,7 @@ describe("sandboxFor", () => {
     const wrapped = sandbox.wrap({
       command: "/bin/echo",
       args: ["hi"],
-      env: { X: "1", CLAUDE_CONFIG_DIR: "/evil" },
+      env: { X: "1", CLAUDE_CONFIG_DIR: "/evil", CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "0" },
       cwd,
       state: claudeCodeState,
     });
@@ -350,7 +351,14 @@ describe("sandboxFor", () => {
     const config = claudeConfigDir(home, path.join(dir, "daemon-link"));
     const own = wrapped.env.TMPDIR!;
     // The state wins over the session; temp is the spawn's own dir.
-    expect(wrapped.env).toEqual({ X: "1", CLAUDE_CONFIG_DIR: config, TMPDIR: own, TMP: own, TEMP: own });
+    expect(wrapped.env).toEqual({
+      X: "1",
+      CLAUDE_CONFIG_DIR: config,
+      CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "1",
+      TMPDIR: own,
+      TMP: own,
+      TEMP: own,
+    });
     expect(path.basename(own)).toMatch(new RegExp(`^vpd-sess-${process.pid}-[A-Za-z0-9]{6}$`));
     expect(path.dirname(own)).toBe(fs.realpathSync(os.tmpdir()));
     expect(fs.statSync(own).mode & 0o777).toBe(0o700);
@@ -1567,8 +1575,8 @@ describe("runner state", () => {
     expect(claudeConfigDir(home, undefined)).toBe(path.join(home, ".viewport", "state", "default", "claude-code"));
     expect(state).toEqual({
       writable: [config],
-      readOnly: SEEDED_CLAUDE_FILES.map((f) => path.join(config, f)),
-      env: { CLAUDE_CONFIG_DIR: config },
+      readOnly: [...SEEDED_CLAUDE_FILES, ...PROTECTED_CLAUDE_DIRS].map((f) => path.join(config, f)),
+      env: { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "1" },
     });
     // A dotfiles symlink is copied as a real, read-only file; a missing source leaves no stale copy.
     const seeded = path.join(config, "settings.json");

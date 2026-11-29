@@ -35,6 +35,12 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   messages, tool names and error text before printing, so ESC, OSC and CSI sequences in model output never reach
   your terminal. `approve` and `approval show` print control characters in the action as `\uXXXX`. Raw `output`
   from a session's process is still passed through unchanged.
+- `claude-code`: the config dir's definition directories (`agents/`, `skills/`, `commands/`, `rules/`,
+  `output-styles/`, `themes/`, `workflows/`, `monitors/`, `routines/`, `hooks/`, `plugins/`, `dev-mods/`) are
+  recreated empty and read-only at every spawn, and `CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG=1` is set. Before, one
+  session could plant `agents/x.md` with `permissionMode: acceptEdits`, and a later session's dispatch of that
+  subagent edited files with no approval. This also closes the known limit where a controller's `allowedTools`
+  re-enabled `allowed-tools` grants in skills a session had written.
 - `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
   refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 

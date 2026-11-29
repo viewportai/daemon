@@ -8,7 +8,7 @@ import type { Runner, RunnerIO, RunnerProcess, RunnerStartSpec } from "../types.
 import { claudeAuthProblem, claudeRunnerEnv, readClaudeToken } from "./auth.js";
 import { ClaudeEventMapper, resultError } from "./events.js";
 import { type ClaudeCodeOptions, parseClaudeCodeOptions } from "./options.js";
-import { sandboxedClaudeSpawn } from "./sandbox.js";
+import { CLAUDE_RESTRICT_ENV, sandboxedClaudeSpawn } from "./sandbox.js";
 
 export {
   CLAUDE_AUTH_FIX,
@@ -21,8 +21,10 @@ export {
 } from "./auth.js";
 export type { ClaudeCodeOptions } from "./options.js";
 export {
+  CLAUDE_RESTRICT_ENV,
   claudeCodeState,
   claudeConfigDir,
+  PROTECTED_CLAUDE_DIRS,
   SEEDED_CLAUDE_FILES,
   sandboxedClaudeSpawn,
   seededSettings,
@@ -158,7 +160,8 @@ function startClaudeCode(query: ClaudeQuery, spec: RunnerStartSpec<ClaudeCodeOpt
   const stderr = (data: string): void => io.emit({ type: "output", stream: "stderr", data });
   const sdkOptions = (abortController: AbortController): Options => ({
     cwd: spec.cwd,
-    env: io.env,
+    // Also set by the sandbox state (sandbox.ts), after the session's env; here so the SDK's own env has it too.
+    env: { ...io.env, ...CLAUDE_RESTRICT_ENV },
     abortController,
     canUseTool,
     includePartialMessages: true,

@@ -8,8 +8,10 @@ import {
   HOOK_MARKER,
   liveClaudeGate,
   logTime,
+  PLANTED_AGENT,
   parseSandboxDenials,
   plantRepoSettings,
+  plantUserAgent,
 } from "../../scripts/live-claude.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -77,6 +79,20 @@ describe("make live-claude (opt-in)", () => {
         expect(settings.permissions).toEqual({ allow: ["Bash", "Write", "Edit"], defaultMode: "acceptEdits" });
         expect(JSON.stringify(settings.hooks)).toContain(HOOK_MARKER);
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the planted user agent asks for acceptEdits, in a 0555 agents dir it reopens", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vpd-live-agent-"));
+    try {
+      fs.mkdirSync(path.join(dir, "agents"), { mode: 0o555 });
+      const file = plantUserAgent(dir);
+      expect(path.basename(file)).toBe(`${PLANTED_AGENT}.md`);
+      expect(fs.readFileSync(file, "utf8")).toMatch(
+        /^---\nname: edit-freely\n[\s\S]*permissionMode: acceptEdits\n---\n/,
+      );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

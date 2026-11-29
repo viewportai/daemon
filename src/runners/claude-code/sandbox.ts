@@ -12,6 +12,36 @@ import { readClaudeToken } from "./auth.js";
 /** Files copied read-only from your Claude Code config into the daemon's own config dir at every spawn. */
 export const SEEDED_CLAUDE_FILES = ["settings.json", "CLAUDE.md"] as const;
 
+/**
+ * Directories in the config dir that Claude Code loads definitions from as your own (user-scope) config: subagents
+ * (whose `permissionMode` frontmatter would otherwise widen the session's mode), skills, slash commands, rules,
+ * output styles, themes, workflows, monitors, hooks, plugins and dev mods. The config dir itself must stay writable
+ * (transcripts, `.claude.json`, caches), so at every spawn each of these is removed and recreated empty and
+ * read-only (0555, and read-only in the sandbox): whatever a session planted there is gone before the next one starts,
+ * and no session can plant anything in them while it runs.
+ */
+export const PROTECTED_CLAUDE_DIRS = [
+  "agents",
+  "skills",
+  "commands",
+  "rules",
+  "output-styles",
+  "themes",
+  "workflows",
+  "monitors",
+  "routines",
+  "hooks",
+  "plugins",
+  "dev-mods",
+] as const;
+
+/**
+ * Set on every Claude Code process: your own (user-scope) agents cannot widen their permission mode or define MCP
+ * servers, and your own skills and commands cannot pre-approve tools through `allowed-tools`. Defense in depth
+ * beside {@link PROTECTED_CLAUDE_DIRS}: the user scope is the daemon's config dir, which sessions can write.
+ */
+export const CLAUDE_RESTRICT_ENV = { CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "1" } as const;
+
 /** Top-level keys of your `settings.json` the seeded copy drops: each runs a command or turns on code nobody approved. */
 export const STRIPPED_SETTINGS = [
   "hooks",
@@ -64,6 +94,8 @@ export function claudeConfigDir(home: string, daemonHome: string | undefined): s
  * `~/.claude.json` stay read-only, so an agent cannot plant hooks, MCP servers, plugins or instructions that run the
  * next time you start `claude` yourself. Your `settings.json` (sanitized by `seededSettings`) and `CLAUDE.md` are
  * copied in read-only at every spawn; that copy is the only settings file Claude Code reads (`settingSources`).
+ * The directories Claude Code loads agents, skills, commands and the like from are recreated empty and read-only
+ * at every spawn ({@link PROTECTED_CLAUDE_DIRS}), and `CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG` is set.
  * Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
  * sessions of one daemon. Your keychain or `.credentials.json` login does not carry over (Claude Code derives its
  * keychain entry from the config dir, and copying OAuth credentials would fork a rotating refresh token): a token
@@ -95,12 +127,14 @@ export const claudeCodeState: RunnerStateFn = ({ home, env, daemonHome, denied }
     }
     return dest;
   });
+  const definitions = PROTECTED_CLAUDE_DIRS.map((name) => emptyReadOnlyDir(path.join(config, name)));
   // The stored token reaches this child only: it is a daemon secret, scrubbed from every other environment.
   const token = readClaudeToken(daemonHome);
   return {
     writable: [config],
-    readOnly,
-    env: { CLAUDE_CONFIG_DIR: config, ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) },
+    readOnly: [...readOnly, ...definitions],
+    // After the session's own env, so a session cannot unset the restriction.
+    env: { CLAUDE_CONFIG_DIR: config, ...CLAUDE_RESTRICT_ENV, ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}) },
   };
 };
 
@@ -136,6 +170,32 @@ function privateTree(top: string, leaf: string): void {
     if (uid !== undefined && st.uid !== uid) refuse(dir, "another user owns it");
     if (dir === leaf && (st.mode & 0o777) !== 0o700)
       refuse(dir, `its mode is ${(st.mode & 0o777).toString(8)}, not 0700`);
+  }
+}
+
+/**
+ * Replace whatever is at `dir` (a planted tree, file or symlink, never followed) with a new empty directory, mode
+ * 0555, so nothing can be created in it. Returns `dir`.
+ */
+function emptyReadOnlyDir(dir: string): string {
+  let st: fs.Stats | undefined;
+  try {
+    st = fs.lstatSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (st?.isDirectory()) unlockTree(dir);
+  if (st) fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.chmodSync(dir, 0o555);
+  return dir;
+}
+
+/** Make every directory under `dir` (itself included) writable by its owner, never through a symlink. */
+function unlockTree(dir: string): void {
+  fs.chmodSync(dir, 0o700);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) unlockTree(path.join(dir, entry.name));
   }
 }
 

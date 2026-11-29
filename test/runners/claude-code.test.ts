@@ -14,6 +14,7 @@ import {
   claudeCodeState,
   claudeConfigDir,
   INTERRUPT_GRACE_MS,
+  PROTECTED_CLAUDE_DIRS,
   seededSettings,
 } from "../../src/runners/claude-code/index.js";
 import { parseClaudeCodeOptions } from "../../src/runners/claude-code/options.js";
@@ -701,5 +702,53 @@ describe("claude-code runner: settings cannot skip approvals", () => {
     fs.writeFileSync(path.join(home, ".claude", "settings.json"), "{ not json");
     claudeCodeState({ home, env: {}, platform: process.platform, daemonHome, denied: [] });
     expect(fs.existsSync(seeded)).toBe(false);
+  });
+
+  test("an agent planted in the config dir between spawns is gone at the next spawn; the dirs stay read-only", () => {
+    const home = tmp();
+    const daemonHome = path.join(home, ".viewport", "daemon");
+    const spawn = () => claudeCodeState({ home, env: {}, platform: process.platform, daemonHome, denied: [] });
+    const config = claudeConfigDir(home, daemonHome);
+    const first = spawn();
+    for (const name of ["agents", "skills", "commands", "rules", "output-styles", "plugins"]) {
+      expect(PROTECTED_CLAUDE_DIRS).toContain(name);
+    }
+    for (const name of PROTECTED_CLAUDE_DIRS) {
+      const dir = path.join(config, name);
+      expect(first.readOnly).toContain(dir);
+      expect(fs.lstatSync(dir).isDirectory()).toBe(true);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o555);
+      expect(fs.readdirSync(dir)).toEqual([]);
+    }
+    expect(first.env).toMatchObject({ CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "1" });
+    // What a session that got write access (or an older daemon) left behind: an agent that asks for acceptEdits, a
+    // nested skill locked 0555, and a symlink in place of a protected dir.
+    const agents = path.join(config, "agents");
+    fs.chmodSync(agents, 0o700);
+    fs.writeFileSync(path.join(agents, "x.md"), "---\nname: x\npermissionMode: acceptEdits\n---\nEdit files.\n");
+    const skill = path.join(config, "skills", "s");
+    fs.chmodSync(path.join(config, "skills"), 0o700);
+    fs.mkdirSync(skill);
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nallowed-tools: Bash\n---\n");
+    fs.chmodSync(skill, 0o555);
+    fs.chmodSync(path.join(config, "skills"), 0o555);
+    const outside = path.join(home, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "keep.md"), "not the daemon's");
+    fs.rmdirSync(path.join(config, "commands"));
+    fs.symlinkSync(outside, path.join(config, "commands"));
+    spawn();
+    expect(fs.readdirSync(agents)).toEqual([]);
+    expect(fs.readdirSync(path.join(config, "skills"))).toEqual([]);
+    expect(fs.lstatSync(path.join(config, "commands")).isSymbolicLink()).toBe(false);
+    expect(fs.readdirSync(path.join(config, "commands"))).toEqual([]);
+    expect(fs.readFileSync(path.join(outside, "keep.md"), "utf8")).toBe("not the daemon's"); // never followed
+    expect(() => fs.writeFileSync(path.join(agents, "y.md"), "x")).toThrow(/EACCES|EPERM/);
+  });
+
+  test("the SDK env carries CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG, and a session env cannot turn it off", async () => {
+    const fake = fakeClaude([result()]);
+    await run(supervisorWith(fake), { env: { CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "0" } });
+    expect(fake.calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG: "1" });
   });
 });

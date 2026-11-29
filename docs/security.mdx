@@ -282,7 +282,10 @@ yourself. At every spawn, your `settings.json` and `CLAUDE.md` are copied in rea
 as a file). The `settings.json` copy drops allow rules, `defaultMode`, extra directories, hooks, the status line,
 plugins and project MCP switches, and it is the only settings file Claude Code reads: project and local settings in
 the cwd never load, hooks and allow rules apply only from policy-tier settings the daemon pins, and no MCP server
-starts from disk. See [Approvals](approvals.mdx#what-claude-code-asks-about). Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
+starts from disk. The directories Claude Code loads user-scope agents, skills, commands, rules and the like from
+are recreated empty and read-only (0555, and read-only in the sandbox) at every spawn, and
+`CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG=1` is set. See [Approvals](approvals.mdx#what-claude-code-asks-about).
+Transcripts, todos and Claude's own `.claude.json` live in the daemon's dir, so `resume` works across
 sessions of one daemon.
 
 Before every spawn, each directory from `~/.viewport` down to that config dir must be a real directory owned by you,
@@ -429,8 +432,9 @@ projects use. Add keys with `ssh-add -c` to confirm each use, or keep agent forw
   runs when you `cd` into the project. Review `.git/config` (and `.git/hooks`) after an agent session in a repo
   you care about.
 - **Runner state.** The daemon's Claude Code config dir is writable by its sessions, so one session can shape the
-  next sandboxed one (transcripts, todos, skills, agents). Its `settings.json` is recreated read-only at every spawn,
-  and hooks, allow rules and MCP servers written there do not apply. It never reaches your own `claude`. Temp is
+  next sandboxed one (transcripts, todos, `.claude.json`, caches). Its `settings.json` and its agent, skill,
+  command and other definition directories are recreated read-only at every spawn, and hooks, allow rules and MCP
+  servers written there do not apply. It never reaches your own `claude`. Temp is
   private per spawn; shared temp is read-only.
 - **Leftovers after a failed sweep.** On macOS without the kernel sweep (no Command Line Tools python3), a process
   that left the session's process group can outlive the session and keep writing its temp dir, even recreating it
@@ -491,7 +495,9 @@ Code inside the sandbox once:
 It starts a sandboxed claude-code session in a temp project and asks it to write and read back a file. It checks for
 an assistant reply, a tool call and the file. A second session runs in a project whose `.claude/settings.json` and
 `.claude/settings.local.json` allow Bash, set `defaultMode: "acceptEdits"` and add a hook; it checks that an
-`approval_requested` for Bash still arrives and that the hook never ran. On macOS it then prints every sandbox denial the unified log recorded
+`approval_requested` for Bash still arrives and that the hook never ran. A third session runs after a subagent with
+`permissionMode: acceptEdits` was planted in the daemon's config dir; it checks that the file is gone at the spawn
+and that a write still asks. On macOS it then prints every sandbox denial the unified log recorded
 during the run, so a missing allowlist entry shows up before users hit it. The token goes only to the session's
 environment, is never stored or printed, and the check never runs in `make check` or CI.
 

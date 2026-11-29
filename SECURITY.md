@@ -49,10 +49,6 @@ Beyond that:
 - **Controller env reaches Claude Code.** `session.start` `env` from a remote controller is passed to the Claude
   Code process. Controllers are trusted, but variables that change Claude Code's behavior (its settings, model,
   endpoints, tool behavior) pass through with only `LD_*` and `DYLD_*` refused.
-- **`allowedTools` re-enables skills' `allowed-tools`.** When a controller passes `allowedTools`, the
-  `allowed-tools` grants in skills apply again, and the daemon's Claude Code config dir, including `skills/`, is
-  writable by its sessions: one session can write a skill whose grants a later session with `allowedTools` honors.
-  Do not pass `allowedTools` to sessions whose earlier sessions you did not trust.
 - **The session env reaches launchers before the sandbox exists.** `session.start` `env` is applied to `/bin/sh`
   and bwrap on Linux, and to node-pty's `spawn-helper` and the terminal step (`bash -p`, which ignores `BASH_ENV`,
   `ENV`, `SHELLOPTS` and imported functions) on macOS, before they enter the sandbox. Only `LD_*` and
