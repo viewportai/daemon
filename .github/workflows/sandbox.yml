@@ -1,7 +1,8 @@
 name: Sandbox
 
-# Child isolation against the real backend. macOS (sandbox-exec) runs locally and on macos-latest; this
-# workflow's Linux job is the only place bwrap is exercised, so it fails when those tests are skipped.
+# Child isolation against the real backend, on both: the Linux job (bwrap) and the macOS job (sandbox-exec). Each is
+# the only place its backend is exercised in CI, so each fails when its tests are skipped. The macOS job runs on push
+# to main and on demand only (see its comment).
 
 on:
   push:
@@ -81,3 +82,63 @@ jobs:
 
       - name: Full suite under bwrap
         run: corepack pnpm exec vitest run
+
+  # macOS minutes bill at 10x while this repo is private, so this job is lean: push to main and workflow_dispatch
+  # only (no pull_request), one Node version, cached dependencies, only test/sandbox. macOS minutes are free once the
+  # repo is public: add pull_request here then.
+  macos-sandbox:
+    name: macOS sandbox (sandbox-exec)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: pnpm store path
+        id: store
+        run: |
+          corepack enable
+          echo "path=$(corepack pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.store.outputs.path }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+
+      # The launchd tests use inert dev.viewport.test.<random> labels and remove them in a trap; nothing is left
+      # registered on the runner. The kernel stop sweep needs the Command Line Tools' python3, which the image has.
+      - name: Sandbox tests (must not skip)
+        env:
+          VIEWPORT_REQUIRE_SANDBOX: "1"
+        run: |
+          corepack pnpm exec vitest run test/sandbox --maxWorkers=4 --reporter=default --reporter=json --outputFile=sandbox-results.json
+          node -e '
+            const r = require("./sandbox-results.json");
+            // Nothing in test/sandbox may skip under sandbox-exec. The one exception is a test named "Linux: ...",
+            // which only runs on bwrap. The minimums catch a whole describe block that never registered.
+            const need = { "test/sandbox/real.test.ts": 15, "test/sandbox/auth.test.ts": 5, "test/sandbox/profile.test.ts": 30 };
+            let failed = false;
+            for (const f of r.testResults) {
+              const file = Object.keys(need).find((n) => f.name.endsWith(n)) ?? f.name;
+              const linuxOnly = (t) => t.title.startsWith("Linux:") && (t.status === "skipped" || t.status === "pending");
+              const bad = f.assertionResults.filter((t) => t.status !== "passed" && !linuxOnly(t));
+              const passed = f.assertionResults.filter((t) => t.status === "passed").length;
+              if (bad.length > 0 || passed < (need[file] ?? 0)) {
+                failed = true;
+                console.error(`${file}: ${passed} passed (need ${need[file] ?? 0}); not passed:`, bad.map((t) => `${t.status} ${t.fullName}`));
+              } else console.log(`${file}: ${passed} passed under sandbox-exec`);
+              delete need[file];
+            }
+            for (const file of Object.keys(need)) {
+              failed = true;
+              console.error(`${file} did not run`);
+            }
+            process.exit(failed ? 1 : 0);
+          '
