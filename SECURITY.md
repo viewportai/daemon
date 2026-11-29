@@ -30,7 +30,7 @@ Beyond that:
 - **A Linux deny root under `/` that does not exist is skipped.** When a configured deny path (for example
   `--sandbox-deny-read /secrets`) does not exist and its nearest existing parent is `/`, bwrap gets no rule for it,
   without a warning. A directory created there later is readable by agents. This is operator configuration; create
-  the path before starting the daemon.
+  the path before starting the daemon. Documented only; no fix in this release.
 - **`console_home` refuses only `os.homedir()`.** A `console_home` that is or contains a home directory is refused,
   but the check compares against `os.homedir()` (the passwd entry), not `$HOME`. With `$HOME` pointing elsewhere,
   `console_home` could name `$HOME` or a parent of it, which would deny every session's cwd under it. The local
@@ -41,12 +41,7 @@ Beyond that:
   owner can start sessions, and a controller can already run any command inside the sandbox.
 - **macOS stop-sweep pid reuse.** On macOS, stop sweeps a session's detached children by listing pids, then sending
   SIGKILL. A pid that exits and is reused by an unrelated process of the same user between the listing and the
-  signal is killed. The window is milliseconds.
-
-Fixed in this release, so no longer limits: a failed `peers.revoke` or pairing save no longer leaves a key
-authorized after a restart, a failed Console-home save is retried, and a peer re-paired with another role (or
-revoked) while one of its connections is mid-handshake no longer keeps the old role on that connection: the role is
-checked again when the connection becomes tracked.
+  signal is killed. The window is milliseconds. Documented only; no fix in this release.
 
 ## Scope
 
