@@ -27,6 +27,17 @@ These are known and accepted for this release. What the child sandbox does not p
 [docs/security.mdx, "What the sandbox does not protect"](docs/security.mdx#what-the-sandbox-does-not-protect).
 Beyond that:
 
+- **Listening on loopback, on Linux.** A pair link carries its secret in the URL fragment, and a browser sends the
+  whole URL to the page that serves it, so whoever listens at the link's address reads the secret. Links use
+  `viewport://pair#...` unless a Console URL is configured, so nothing on this machine receives them by default. On
+  macOS children may never bind the Console's port (7071, and the configured Console URL's port) on any address. On
+  Linux children share the host network under `network: "host"`, and bwrap cannot filter bind(2): an agent can
+  listen on 7071 or on your Console URL's port. If the Console URL points at this machine, keep the Console running
+  before you open a link (a port it already holds cannot be taken), or paste the link into Console instead of
+  opening it, or use `--sandbox-network none`.
+- **Linux mount verification.** The in-sandbox relay checks every writable bind, pin, read-only rebind and the cwd
+  by device and inode before the command runs. Shadow-tmpfs entries and socket rebinds are read-only and are not
+  verified.
 - **A Linux deny root under `/` that does not exist is skipped.** When a configured deny path (for example
   `--sandbox-deny-read /secrets`) does not exist and its nearest existing parent is `/`, bwrap gets no rule for it,
   without a warning. A directory created there later is readable by agents. This is operator configuration; create
