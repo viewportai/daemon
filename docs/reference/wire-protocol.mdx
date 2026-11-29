@@ -598,6 +598,11 @@ HTTP: `GET /health` returns `{ "ok": true }`. `GET /metrics` (Prometheus) requir
   and sandboxed children cannot reach the home at all. It requires the token and rejects any request with an
   `Origin` header (browsers must use the Direct path). Direct and Relay need no such protection: the viewer
   authenticates the daemon's key in the Noise handshake, so whoever answers on a port proves nothing.
+- The Direct endpoint answers 403 to an upgrade whose `Origin` header is present and not allowed (the origin of
+  `console_url`, `localhost` and `127.0.0.1` interchangeable, plus `allowed_origins`), before the upgrade takes a
+  pending-handshake slot: otherwise any web page could hold the per-address slots for loopback with idle sockets.
+  An upgrade with no `Origin` is not from a browser and is allowed; a loopback one may use 2 slots kept from
+  browser pages and from other addresses.
 - Child processes get a scrubbed environment (no `VIEWPORT_*` variables, nothing that holds a daemon secret such as
   the relay token). The `viewport-daemon` CLI passes only a minimal set (`PATH`, `HOME`, locale, terminal and
   similar) plus names given with `--env-allow`; `claude-code` children also get Claude Code's auth variables.

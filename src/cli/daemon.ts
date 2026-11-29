@@ -77,6 +77,13 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
     value: "<url>",
     description: "Console base URL for pair links (default: viewport://pair links, paste them into Console)",
   },
+  "allow-origin": {
+    type: "string",
+    multiple: true,
+    value: "<origin>",
+    description:
+      "Also let browser pages on this origin open the direct endpoint, e.g. https://console.example.com (repeatable; the --console origin is always allowed)",
+  },
   "child-isolation": {
     type: "string",
     value: "<home|none>",
@@ -145,7 +152,7 @@ const DAEMON_FLAGS: Record<string, FlagSpec> = {
 
 const FORWARDED = Object.keys(DAEMON_FLAGS);
 /** Repeatable flags whose values are names, forwarded by `up` as given (the other repeatable flags are paths). */
-const NAME_LISTS = new Set(["sandbox-allow-mach", "env-allow"]);
+const NAME_LISTS = new Set(["sandbox-allow-mach", "env-allow", "allow-origin"]);
 
 export interface DaemonConfig {
   name?: string;
@@ -154,6 +161,8 @@ export interface DaemonConfig {
   localApprovals: boolean;
   localPairing: boolean;
   consoleUrl?: string;
+  /** Browser origins besides the Console's that may open the direct endpoint (`--allow-origin`). */
+  allowedOrigins: string[];
   childIsolation?: "home" | "none";
   /** The child sandbox's extra rules (docs/security.mdx). Relay token files are added to `denyRead`. */
   sandbox: {
@@ -189,6 +198,14 @@ export function daemonConfig(ctx: Context): DaemonConfig {
   const consoleUrl = str(ctx, "console");
   if (consoleUrl !== undefined && !/^https?:\/\/[^\s#]+$/.test(consoleUrl))
     throw usage("--console must be an http(s) URL.");
+  const allowedOrigins = (ctx.flags["allow-origin"] as string[] | undefined) ?? [];
+  for (const origin of allowedOrigins) {
+    if (!/^https?:\/\/[^\s/?#]+\/?$/.test(origin)) {
+      throw usage(
+        `--allow-origin takes an http(s) origin such as https://console.example.com, not ${JSON.stringify(origin)}.`,
+      );
+    }
+  }
   const isolation = str(ctx, "child-isolation");
   const network = str(ctx, "sandbox-network");
   if (network !== undefined && network !== "host" && network !== "none") {
@@ -230,6 +247,7 @@ export function daemonConfig(ctx: Context): DaemonConfig {
     localApprovals: bool(ctx, "local-approvals"),
     localPairing: !bool(ctx, "no-local-pairing"),
     ...(consoleUrl ? { consoleUrl } : {}),
+    allowedOrigins: [...new Set(allowedOrigins.map((o) => o.replace(/\/$/, "")))],
     ...(isolation ? { childIsolation: isolation as "home" | "none" } : {}),
     sandbox: {
       denyRead: [
@@ -453,6 +471,7 @@ export const serveCommand: Command = {
         logger,
         ...(config.name !== undefined ? { name: config.name } : {}),
         ...(config.consoleUrl ? { consoleUrl: config.consoleUrl } : {}),
+        ...(config.allowedOrigins.length > 0 ? { allowedOrigins: config.allowedOrigins } : {}),
         ...(config.childIsolation ? { childIsolation: config.childIsolation } : {}),
       });
     } catch (error) {

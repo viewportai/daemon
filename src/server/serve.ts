@@ -6,7 +6,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { type AcceptHooks, acceptChannel } from "../channel/handshake.js";
 import { daemonIdOf, type Identity } from "../channel/identity.js";
-import { DEFAULT_PAIR_LINK_BASE, encodePairLink } from "../channel/link.js";
+import { DEFAULT_CONSOLE_PAIR_URL, DEFAULT_PAIR_LINK_BASE, encodePairLink } from "../channel/link.js";
 import type { FramePipe } from "../channel/pipe.js";
 import type { SecureChannel } from "../channel/secure-channel.js";
 import { CHANNEL_CLOSE_CODE, type WebSocketLike, WS_INBOX_BYTES, webSocketPipe } from "../channel/ws-pipe.js";
@@ -67,6 +67,12 @@ export interface ServeOptions {
    * http URL on this machine that a sandboxed child could be listening on.
    */
   consoleUrl?: string;
+  /**
+   * Browser origins allowed to open the direct endpoint, besides the Console's own (the origin of `consoleUrl`, with
+   * `localhost` and `127.0.0.1` interchangeable). An upgrade with any other `Origin` header gets 403 before it takes a
+   * handshake slot; one with no `Origin` (not a browser) is allowed. E.g. `https://console.example.com`.
+   */
+  allowedOrigins?: string[];
   /** The viewer relay token put in links as `t`, when a relay target is offered. */
   relayToken?: string;
   /** `pair --confirm` (wire 5.3). Without it, pairing does not ask. */
@@ -167,9 +173,40 @@ const PIPE_POLL_MS = 200;
 /** Direct channels still in their handshake: at most this many in all, and per remote address. */
 export const MAX_PENDING_HANDSHAKES = 64;
 export const MAX_PENDING_HANDSHAKES_PER_ADDRESS = 8;
+/**
+ * Handshake slots only loopback clients without an `Origin` (the CLI and local tools, never a web page) may take: of
+ * the total for everyone else, and of a loopback address's slots for browser pages on allowed origins.
+ */
+export const RESERVED_LOCAL_HANDSHAKES = 2;
 /** One channel message is at most a tag plus one Noise message. */
 const MAX_WS_PAYLOAD = 65_536 + 64;
 const WS_TARGET = /^wss?:\/\/[^\s#]+$/;
+
+/** `localhost`, `127.0.0.1` and `[::1]` name the same machine: an origin on one is allowed on all three. */
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+/** The serialized origins a browser may connect from: the Console's and `extra`. Throws on one that is not a URL. */
+export function directOrigins(consoleUrl: string | undefined, extra: readonly string[] = []): Set<string> {
+  const allowed = new Set<string>();
+  for (const given of [consoleUrl ?? DEFAULT_CONSOLE_PAIR_URL, ...extra]) {
+    let url: URL;
+    try {
+      url = new URL(given);
+    } catch {
+      throw new DaemonError("daemon.invalid_request", `Not an origin: ${JSON.stringify(given)}.`);
+    }
+    if (url.origin === "null")
+      throw new DaemonError("daemon.invalid_request", `Not an origin: ${JSON.stringify(given)}.`);
+    allowed.add(url.origin);
+    if (LOOPBACK_HOSTS.includes(url.hostname)) {
+      for (const host of LOOPBACK_HOSTS) allowed.add(`${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`);
+    }
+  }
+  return allowed;
+}
+
+const isLoopbackAddress = (address: string): boolean =>
+  address === "::1" || address.startsWith("127.") || address.startsWith("::ffff:127.");
 
 const unreachable = (): DaemonError =>
   new DaemonError("daemon.pair_target_unreachable", "No pairing target answered within 3 seconds.");
@@ -809,6 +846,7 @@ class Server implements DaemonServer {
 
   async #listenDirect(config: { host?: string; port?: number }): Promise<void> {
     const host = config.host ?? "127.0.0.1";
+    const origins = directOrigins(this.#o.consoleUrl, this.#o.allowedOrigins);
     const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
     const httpServer = http.createServer((req, res) => {
       if (req.method === "GET" && req.url === "/v1/health") {
@@ -817,11 +855,19 @@ class Server implements DaemonServer {
     });
     httpServer.on("upgrade", (req, socket, head) => {
       if (pathOf(req.url) !== "/v1/connect") return refuse(socket, 404);
+      // Any web page can open a WebSocket here. Only pages on allowed origins may take a handshake slot; refused
+      // before counting, so idle sockets from other pages cannot crowd out local viewers.
+      const origin = req.headers.origin;
+      if (origin !== undefined && !origins.has(origin)) return refuse(socket, 403);
       // Unauthenticated handshakes are cheap to open and cost the daemon a slot each: cap them.
       const address = req.socket.remoteAddress ?? "";
+      const local = origin === undefined && isLoopbackAddress(address);
       const total = this.#o.pendingHandshakes?.total ?? MAX_PENDING_HANDSHAKES;
       const perAddress = this.#o.pendingHandshakes?.perAddress ?? MAX_PENDING_HANDSHAKES_PER_ADDRESS;
-      if (this.#handshakingTotal >= total || (this.#handshaking.get(address) ?? 0) >= perAddress) {
+      const reserve = (cap: number) => Math.max(1, cap - RESERVED_LOCAL_HANDSHAKES);
+      const totalCap = local ? total : reserve(total);
+      const addressCap = origin === undefined ? perAddress : reserve(perAddress);
+      if (this.#handshakingTotal >= totalCap || (this.#handshaking.get(address) ?? 0) >= addressCap) {
         return refuse(socket, 503);
       }
       this.#handshakingTotal += 1;

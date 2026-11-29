@@ -592,6 +592,69 @@ describe("pending handshakes", () => {
     });
   });
 
+  const openFrom = (url: string, origin: string | undefined) =>
+    new Promise<WebSocket | number>((resolve) => {
+      const ws = new WebSocket(url, origin === undefined ? {} : { headers: { origin } });
+      ws.once("open", () => resolve(ws));
+      ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      ws.once("error", () => resolve(0));
+    });
+
+  test("a web page on another origin gets 403 and takes no slot; an honest local client still connects", async () => {
+    const { server, owner } = await setup();
+    const results: (WebSocket | number)[] = [];
+    for (let i = 0; i < 9; i++) results.push(await openFrom(server.directUrl!, "http://evil.example"));
+    for (const origin of ["null", "http://127.0.0.1:7072", "https://127.0.0.1:7071"]) {
+      results.push(await openFrom(server.directUrl!, origin));
+    }
+    closers.push(() => {
+      for (const r of results) if (typeof r === "object") r.terminate();
+    });
+    expect(results).toEqual(Array(12).fill(403));
+    // A real viewer pairs and connects over the direct endpoint.
+    const client = await paired(server, owner, "viewer");
+    expect(client.role).toBe("viewer");
+    const open: WebSocket[] = [];
+    closers.push(() => {
+      for (const ws of open) ws.terminate();
+    });
+    for (let i = 0; i < 8; i++) open.push((await openRaw(server.directUrl!)) as WebSocket);
+    expect(open.every((ws) => typeof ws === "object")).toBe(true);
+  });
+
+  test("the Console's origin (either loopback name) and --allow-origin origins may connect, short of the reserve", async () => {
+    const { server } = await setup({ allowedOrigins: ["https://console.example.com"] });
+    const open: WebSocket[] = [];
+    closers.push(() => {
+      for (const ws of open) ws.terminate();
+    });
+    const origins = ["http://127.0.0.1:7071", "http://localhost:7071", "https://console.example.com"];
+    for (let i = 0; i < 6; i++) {
+      const ws = await openFrom(server.directUrl!, origins[i % 3]);
+      expect(typeof ws).toBe("object");
+      open.push(ws as WebSocket);
+    }
+    // Browser pages filled their share of this address; the last 2 slots are for local clients with no Origin.
+    expect(await openFrom(server.directUrl!, origins[0])).toBe(503);
+    for (let i = 0; i < 2; i++) {
+      const ws = await openRaw(server.directUrl!);
+      expect(typeof ws).toBe("object");
+      open.push(ws as WebSocket);
+    }
+    expect(await openRaw(server.directUrl!)).toBe(503);
+  });
+
+  test("a consoleUrl moves the allowed Console origin; a bad allowed origin stops the start", async () => {
+    const { server } = await setup({ consoleUrl: "https://console.example.com/base" });
+    const ok = await openFrom(server.directUrl!, "https://console.example.com");
+    closers.push(() => {
+      if (typeof ok === "object") ok.terminate();
+    });
+    expect(typeof ok).toBe("object");
+    expect(await openFrom(server.directUrl!, "http://127.0.0.1:7071")).toBe(403);
+    await expect(setup({ allowedOrigins: ["not a url"] })).rejects.toMatchObject({ code: "daemon.invalid_request" });
+  });
+
   test("at most 64 in all", async () => {
     const { server } = await setup({ pendingHandshakes: { total: 3, perAddress: 8 } });
     const open: WebSocket[] = [];

@@ -18,6 +18,16 @@ The daemon trusts its OS user. It does not trust its children, the network, or a
 - **Forward secrecy.** Ephemeral keys per channel; channel keys live only in memory.
 - **Local socket.** A Unix domain socket inside the daemon home (0700), socket file 0600, bearer token from
   `<home>/token` (0600). Any request with an `Origin` header is refused, so a web page cannot reach it.
+- **Direct endpoint and web pages.** Any web page can try to open a WebSocket to `127.0.0.1:7070`. The daemon
+  answers 403 to an upgrade whose `Origin` is not allowed, before it takes one of the 8 handshake slots per address,
+  so idle sockets from a page cannot crowd out local viewers. Allowed: the Console's origin (from `--console`,
+  default `http://127.0.0.1:7071`, with `localhost` and `127.0.0.1` interchangeable) and each `--allow-origin`.
+  No `Origin` header means a client that is not a browser, which is allowed; two slots are kept for those on
+  loopback. A page still cannot pair or connect without a paired key; this protects availability only. See
+  [Pairing](./pairing.mdx#direct-channel).
+- **Failed saves.** A revoke removes the key from memory at once and closes its channels, even when writing
+  `peers.json` fails; the request then fails and a retry writes again. A pairing whose save fails stores no peer. A
+  Console home is denied at once and a retry of a failed save writes again.
 - **Roles.** `viewer`, `controller` and `owner` (the local token) are fixed per connection; a request outside the
   role fails with `daemon.forbidden`.
 - **Approvals.** Fail closed on timeout and on session end. The local token cannot answer approvals unless

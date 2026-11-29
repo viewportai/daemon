@@ -54,6 +54,17 @@ describe("daemon sandbox config (CLI)", () => {
     expect(daemonConfig(ctxFor([])).sandbox.network).toBeUndefined();
   });
 
+  test("--allow-origin is repeatable, kept as given (one trailing slash dropped) and must be an http(s) origin", () => {
+    expect(daemonConfig(ctxFor([])).allowedOrigins).toEqual([]);
+    expect(
+      daemonConfig(ctxFor(["--allow-origin", "https://console.example.com/", "--allow-origin", "http://10.0.0.2:7071"]))
+        .allowedOrigins,
+    ).toEqual(["https://console.example.com", "http://10.0.0.2:7071"]);
+    for (const bad of ["console.example.com", "https://console.example.com/pair", "ftp://x", "*"]) {
+      expect(() => daemonConfig(ctxFor(["--allow-origin", bad]))).toThrow("--allow-origin");
+    }
+  });
+
   test("defaults: nothing extra, credentials readable", () => {
     expect(daemonConfig(ctxFor([])).sandbox).toEqual({
       denyRead: [],

@@ -92,6 +92,18 @@ reaches a server log. Treat a link like a password until it is used or expires.
 
 <include lang="ts" meta='title="examples/ts/pair-direct/main.ts"'>../examples/ts/pair-direct/main.ts#viewer-pair</include>
 
+A browser page connects from an origin, and the daemon refuses the direct upgrade of any origin it was not told
+about (403), so other web pages cannot take its handshake slots. The Console's origin is allowed: the origin of
+`--console` (`consoleUrl`), by default `http://127.0.0.1:7071`, where `localhost` and `127.0.0.1` are interchangeable.
+If you open pair links in a Console served from anywhere else, for example with `pair --console
+https://console.example.com`, start the daemon with that origin too:
+
+```bash
+viewport-daemon up --allow-origin https://console.example.com   # repeatable; library: serve(sup, { allowedOrigins })
+```
+
+Clients that are not browsers send no `Origin` and are not affected.
+
 `identity` is the viewer's static key. In a browser, create it with `createIdentity({ extractable: false })` and
 keep it in IndexedDB. `store` is any `PairedDaemonStore`; `memoryPairedDaemonStore()` is for tests and scripts.
 
