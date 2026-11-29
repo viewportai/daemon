@@ -1,6 +1,6 @@
 {
   "name": "@viewportai/daemon",
-  "version": "0.32.0",
+  "version": "0.32.1",
   "description": "Run and supervise coding agents (Claude Code, any command) on your own machines, and stream and control them locally or remotely.",
   "license": "Apache-2.0",
   "type": "module",

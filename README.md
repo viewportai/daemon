@@ -156,7 +156,7 @@ CLI's own output:
    Daemon     running (pid 73613)
    ID         vpd_6osiagoapf2woittw643jm4gut
    Name       demo
-   Version    0.32.0
+   Version    0.32.1
    Home       <tmp>/vpd-plBJPi
    Socket     <tmp>/vpd-plBJPi/daemon.sock
    Direct     ws://127.0.0.1:57038/v1/connect

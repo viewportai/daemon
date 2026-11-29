@@ -5,6 +5,10 @@ All notable changes to `@viewportai/daemon`. Format: [Keep a Changelog](https://
 The 0.32.0 entry is the v0.1 rebuild. The entries after it are the previous codebase's releases (up to 0.31.0,
 published from the old monorepo), kept unchanged.
 
+## [0.32.1] - 2026-11-30
+
+Docs and packaging: npm-first install instructions, absolute links in the README, an upgrade note from 0.31.x and a short `--home` tip. No code changes.
+
 ## [0.32.0] - 2026-11-29
 
 A rewrite around one primitive: supervise agent processes on your own machines, and stream and control them
