@@ -270,17 +270,24 @@ const CACHE_PARENTS = [".cargo", ".bun", ".deno", "go", ".local"];
  * a home or above one, or one of the cache-holding prefixes whose sensitive parts TOOLCHAIN_PATHS lists.
  */
 export function pathProtect(pathVar: string | undefined, homes: readonly string[]): string[] {
-  const out: string[] = [];
+  return labeledPathProtect(pathVar, homes).map((r) => r.path);
+}
+
+/** {@link pathProtect}, each with why it is protected, for refusal messages. Same paths, same order. */
+export function labeledPathProtect(pathVar: string | undefined, homes: readonly string[]): DenyRoot[] {
+  const out: DenyRoot[] = [];
   const cacheParents = homes.flatMap((h) => CACHE_PARENTS.map((c) => path.join(path.resolve(h), c)));
   for (const raw of (pathVar ?? "").split(":")) {
     if (!raw || !path.isAbsolute(raw)) continue;
     const dir = path.resolve(raw);
     if (dir.split(path.sep).includes("node_modules")) continue;
-    out.push(dir);
+    out.push({ path: dir, what: "which is on the daemon's PATH, so a program planted there runs later as you" });
     const parent = path.dirname(dir);
     const tooWide =
       parent === path.dirname(parent) || homes.some((h) => h === parent || h.startsWith(`${parent}${path.sep}`));
-    if (["bin", "sbin"].includes(path.basename(dir)) && !tooWide && !cacheParents.includes(parent)) out.push(parent);
+    if (["bin", "sbin"].includes(path.basename(dir)) && !tooWide && !cacheParents.includes(parent)) {
+      out.push({ path: parent, what: `protected because ${dir} is on the daemon's PATH (it holds that install)` });
+    }
   }
   return out;
 }

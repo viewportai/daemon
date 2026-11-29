@@ -177,6 +177,27 @@ describe("sandboxFor", () => {
     expect(failed).toMatchObject({ available: false, reason: "no bwrap", backend: "bwrap" });
   });
 
+  test("a cwd protected because its bin dir is on the daemon's PATH says so", () => {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    const proj = path.join(dir, "work", "proj");
+    fs.mkdirSync(path.join(proj, "bin"), { recursive: true });
+    fs.mkdirSync(home);
+    const sandbox = sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: [home],
+      env: { HOME: home, PATH: `${path.join(proj, "bin")}:/usr/bin:/bin` },
+      install: [],
+    });
+    const realProj = fs.realpathSync(proj);
+    for (const cwd of [proj, path.join(proj, "src")]) {
+      expect(() => sandbox.checkCwd(cwd)).toThrow(
+        `protected because ${path.join(realProj, "bin")} is on the daemon's PATH`,
+      );
+    }
+  });
+
   test("macOS: sandboxes share one exit hook for their marker dirs (no MaxListenersExceededWarning)", () => {
     const dir = tmp();
     const home = path.join(dir, "home");

@@ -38,6 +38,7 @@ import {
   homesOf,
   installRoots,
   labeledDenyRoots,
+  labeledPathProtect,
   persistencePaths,
   realpathLoose,
   tempRoots,
@@ -493,6 +494,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     for (const form of [path.resolve(p), real(p)]) if (!labels.has(form)) labels.set(form, what);
   };
   for (const r of denyLabeled) label(r.path, r.what);
+  for (const r of labeledPathProtect(env.PATH, homes)) label(r.path, r.what);
   for (const p of persistence) label(p, "which runs code later, outside the sandbox");
   for (const p of install) label(p, "the daemon's own install, which children may not write");
   for (const p of viewportRoots) label(p, "where daemon homes and runner state live");
