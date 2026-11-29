@@ -180,3 +180,56 @@ describe("fileStore: the tail must be a valid, consecutive event", () => {
     });
   }
 });
+
+describe("fileStore: crash leftovers", () => {
+  test("a whole final event missing only its newline is kept; recovery continues after it", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-torn-"));
+    dirs.push(dir);
+    const first = await open(dir);
+    await first.createSession({ ...info, status: "running" });
+    await first.appendEvents(SESSION, range(1, 4).map(event));
+    await first.updateSession({ ...info, status: "running", last_seq: 4 });
+    await first.close();
+    stores = stores.filter((s) => s !== first);
+    const log = path.join(dir, "sessions", `${SESSION}.jsonl`);
+    await fs.appendFile(log, JSON.stringify(event(5))); // the crash came between the event and its newline
+
+    const store = await open(dir);
+    expect((await store.getSession(SESSION))!.last_seq).toBe(7);
+    const page = await store.readEvents(SESSION, { afterSeq: 0, limit: 100 });
+    expect(seqs(page.events)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(page.events[4]).toEqual(event(5));
+    for (const line of (await fs.readFile(log, "utf8")).split("\n").slice(0, -1)) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
+  });
+
+  test("stale atomic-write temp files are removed at open; a fresh one in the shared home is left alone", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpd-torn-"));
+    dirs.push(dir);
+    const first = await open(dir);
+    await first.close();
+    stores = stores.filter((s) => s !== first);
+    const name = () => `.${crypto.randomUUID()}.tmp`;
+    const inSessions = path.join(dir, "sessions", name());
+    const inIntents = path.join(dir, "intents", name());
+    const oldShared = path.join(dir, name());
+    const freshShared = path.join(dir, name());
+    const notOurs = path.join(dir, "sessions", ".keep.tmp");
+    for (const f of [inSessions, inIntents, oldShared, freshShared, notOurs]) await fs.writeFile(f, "{");
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    await fs.utimes(oldShared, hourAgo, hourAgo);
+
+    await open(dir);
+    const exists = (f: string) =>
+      fs.stat(f).then(
+        () => true,
+        () => false,
+      );
+    expect(await exists(inSessions)).toBe(false);
+    expect(await exists(inIntents)).toBe(false);
+    expect(await exists(oldShared)).toBe(false);
+    expect(await exists(freshShared)).toBe(true);
+    expect(await exists(notOurs)).toBe(true);
+  });
+});

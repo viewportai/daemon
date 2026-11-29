@@ -35,6 +35,10 @@ export function fileStore(dir: string, options: { clock?: Clock; logger?: Logger
 }
 
 const SESSION_ID = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
+/** A temp file in the shared home older than this is a crash leftover: no atomic write takes that long. */
+const STALE_SHARED_TEMPORARY_MS = 10 * 60_000;
+/** What `writeAtomic` names its temp files. */
+const TEMPORARY = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 
 class FileStore implements Store {
   readonly #sessionsDir: string;
@@ -83,6 +87,11 @@ class FileStore implements Store {
     try {
       await ensurePrivateDir(this.#sessionsDir);
       await ensurePrivateDir(this.#intentsDir);
+      // The writer lock is ours, so a temp file of the atomic writer in sessions/ or intents/ is a crash leftover. The
+      // home itself is shared with the server (peers, offers), whose writes may be running: only old ones go there.
+      await removeStaleTemporaries(this.#sessionsDir);
+      await removeStaleTemporaries(this.#intentsDir);
+      await removeStaleTemporaries(this.dir, STALE_SHARED_TEMPORARY_MS);
       for (const name of await fs.readdir(this.#sessionsDir)) {
         if (!name.endsWith(".json") || !SESSION_ID.test(name.slice(0, -5))) continue;
         const parsed = SessionInfo.safeParse(await readJson(path.join(this.#sessionsDir, name)));
@@ -130,7 +139,8 @@ class FileStore implements Store {
   }
 
   /**
-   * A crash can leave a torn final line, with or without its newline. Cut every unparsable line at the end so the next
+   * A crash can leave a torn final line, with or without its newline. A final line that is a whole valid event and
+   * lacks only its newline gets the newline back. Cut every unparsable line at the end so the next
    * append starts on a fresh line after the last good event, and return that event's seq (0 if there is none): the
    * next seq is above it, so no seq is ever written twice. Reads backwards in growing windows.
    */
@@ -148,8 +158,17 @@ class FileStore implements Store {
       if (size > 0) await handle.read(last, 0, 1, size - 1);
       if (size > 0 && last[0] !== 0x0a) {
         const cut = await lastNewline(handle, size);
-        size = cut + 1;
-        await handle.truncate(size);
+        const line = new Uint8Array(size - cut - 1);
+        await handle.read(line, 0, line.length, cut + 1);
+        if (validEventSeq(Buffer.from(line).toString("utf8")) !== undefined) {
+          // A whole event that lost only its newline (the crash came between the two): keep it, finish the line.
+          // The checks below still cut it if its seq does not follow the one before.
+          await handle.write("\n", size);
+          size += 1;
+        } else {
+          size = cut + 1;
+          await handle.truncate(size);
+        }
         await handle.sync();
       }
       const end = size;
@@ -376,6 +395,22 @@ class FileStore implements Store {
 }
 
 /** The seq of a log line that is a valid stored event (schema, positive integer seq, `at`), else undefined. */
+/**
+ * Remove `.<uuid>.tmp` files `writeAtomic` left in `dir` when the process died between open and rename; with
+ * `olderThanMs`, only those last modified longer ago than that.
+ */
+async function removeStaleTemporaries(dir: string, olderThanMs?: number): Promise<void> {
+  for (const name of await fs.readdir(dir)) {
+    if (!TEMPORARY.test(name)) continue;
+    const file = path.join(dir, name);
+    if (olderThanMs !== undefined) {
+      const stat = await fs.lstat(file).catch(() => undefined);
+      if (!stat?.isFile() || Date.now() - stat.mtimeMs < olderThanMs) continue;
+    }
+    await fs.rm(file, { force: true });
+  }
+}
+
 function validEventSeq(line: string): number | undefined {
   let value: unknown;
   try {

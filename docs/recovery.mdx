@@ -11,7 +11,8 @@ With `home`, the supervisor uses a file store under it:
 - `writer.lock`, created exclusively by the one process that owns the home;
 - `identity.json` (the daemon key), and, once served, `token`, `peers.json` and `daemon.sock`.
 
-Every event is on disk before any viewer sees it. A torn final line after a crash is cut on the next open. A torn or
+Every event is on disk before any viewer sees it. A torn final line after a crash is cut on the next open; a complete final event that lost
+only its newline is kept. Temp files left by an interrupted atomic write are removed at open. A torn or
 unreadable line in the middle of a log loses that event only: reads skip it and log a warning. A write that fails part
 way (a full disk) is cut back to the last complete batch before the next append.
 
