@@ -16,6 +16,7 @@ const toolCall = (events: readonly SessionEvent[]) => events.filter((e) => e.typ
 
 async function withPolicy(approvals?: ApprovalPolicy, timeoutMs?: number) {
   const supervisor = createTestSupervisor({
+    sandbox: { packageRoot: null },
     runners: [fakeRunner("agent", [rm, say("after")])],
     ...(approvals ? { approvals } : {}),
     ...(timeoutMs ? { approvalTimeoutMs: timeoutMs } : {}),
@@ -166,7 +167,7 @@ describe("humans", () => {
   });
 
   test("a human can replace the tool input when the runner supports it", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [rm])] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [fakeRunner("agent", [rm])] });
     const session = await supervisor.start("agent", {});
     const { value: pending } = await session.approvals().next();
     await pending!.approve({ updatedInput: { command: "ls" } });

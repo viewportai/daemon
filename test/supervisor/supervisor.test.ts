@@ -30,6 +30,7 @@ const statuses = (events: readonly SessionEvent[]) => events.flatMap((e) => (e.t
 describe("sessions", () => {
   test("the quickstart: say, call a tool, exit", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [fakeRunner("agent", [say("done"), callTool("Bash", { command: "ls" }, { approval: true }), exit(0)])],
       approvals: () => "allow",
     });
@@ -65,6 +66,7 @@ describe("sessions", () => {
 
   test("messages() yields final messages only; partials are deltas with the same id", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [fakeRunner("agent", [say("hello world", { partials: ["hello", " world"] })])],
     });
     const session = await supervisor.start("agent", { prompt: "hi" });
@@ -84,6 +86,7 @@ describe("sessions", () => {
 
   test("a session is async iterable and replays from afterSeq with no gap", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [fakeRunner("agent", [output("a"), output("b"), output("c")])],
     });
     const session = await supervisor.start("agent", {});
@@ -96,7 +99,10 @@ describe("sessions", () => {
   });
 
   test("live subscribers see every event exactly once while the session runs", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [waitForInput(), say("thanks")])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [waitForInput(), say("thanks")])],
+    });
     const session = await supervisor.start("agent", {});
     const seen: SessionEvent[] = [];
     const reading = (async () => {
@@ -111,7 +117,10 @@ describe("sessions", () => {
   });
 
   test("an aborted iterator stops without ending the session", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [waitForInput()])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [waitForInput()])],
+    });
     const session = await supervisor.start("agent", {});
     const controller = new AbortController();
     const seen: number[] = [];
@@ -127,6 +136,7 @@ describe("sessions", () => {
 
   test("model calls, tool errors and the trajectory", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [
         fakeRunner("agent", [
           modelCall({ input_tokens: 10, output_tokens: 2 }, "claude-sonnet-4-5"),
@@ -155,6 +165,7 @@ describe("sessions", () => {
 
   test("a failing runner fails the session with an error event", async () => {
     const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
       runners: [fakeRunner("agent", [say("trying"), fail("model unavailable")])],
     });
     const result = await supervisor.run("agent", {});
@@ -184,7 +195,7 @@ describe("sessions", () => {
         throw new Error("binary missing");
       },
     };
-    const supervisor = createTestSupervisor({ runners: [broken] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [broken] });
     const session = await supervisor.start("broken", {});
     const result = await session.result();
     expect(result.status).toBe("failed");
@@ -232,7 +243,7 @@ describe("sessions", () => {
         };
       },
     };
-    const supervisor = createTestSupervisor({ runners: [runner] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [runner] });
     const starting = supervisor.start("slow", {});
     await waitFor(() => stopRequest !== undefined);
     expect((await stopRequest) as { status: string }).toMatchObject({ status: "stopped" });
@@ -245,7 +256,10 @@ describe("sessions", () => {
   });
 
   test("stop() ends a running session as stopped", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [waitForInput()])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [waitForInput()])],
+    });
     const session = await supervisor.start("agent", {});
     const info = await session.stop();
     expect(info).toMatchObject({ status: "stopped", exit_code: null, signal: "SIGTERM" });
@@ -255,7 +269,7 @@ describe("sessions", () => {
 
   test("input, resize and interrupt reach the runner", async () => {
     const runner = fakeRunner("agent", [waitForInput()]);
-    const supervisor = createTestSupervisor({ runners: [runner] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [runner] });
     const session = await supervisor.start("agent", {});
     await session.resize(100, 40);
     await session.interrupt();
@@ -293,7 +307,7 @@ describe("sessions", () => {
         };
       },
     };
-    const supervisor = createTestSupervisor({ runners: [slow] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [slow] });
     const starting = supervisor.start("other", {});
     await waitFor(() => release !== undefined);
     const [info] = await supervisor.list();
@@ -326,7 +340,7 @@ describe("sessions", () => {
         stop: async () => {},
       }),
     };
-    const supervisor = createTestSupervisor({ runners: [noResize] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [noResize] });
     const session = await supervisor.start("other", {});
     await expect(session.resize(10, 10)).rejects.toMatchObject({ code: "daemon.input_unsupported" });
   });
@@ -334,7 +348,7 @@ describe("sessions", () => {
 
 describe("supervisor", () => {
   test("unknown runners and bad options throw before a session exists", async () => {
-    const supervisor = createTestSupervisor();
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null } });
     // @ts-expect-error not a registered runner
     await expect(supervisor.start("nope", {})).rejects.toMatchObject({ code: "daemon.runner_not_found" });
     // @ts-expect-error command is required
@@ -343,7 +357,11 @@ describe("supervisor", () => {
   });
 
   test("maxSessions bounds sessions running at once", async () => {
-    const supervisor = createTestSupervisor({ maxSessions: 1, runners: [fakeRunner("agent", [waitForInput()])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      maxSessions: 1,
+      runners: [fakeRunner("agent", [waitForInput()])],
+    });
     const first = await supervisor.start("agent", {});
     await expect(supervisor.start("agent", {})).rejects.toMatchObject({
       code: "daemon.capacity",
@@ -354,7 +372,10 @@ describe("supervisor", () => {
   });
 
   test("idempotency keys: same intent same session, different intent conflicts", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [say("once")])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [say("once")])],
+    });
     const a = await supervisor.start("agent", { prompt: "x", idempotencyKey: "job-1", cwd: "/tmp" });
     const b = await supervisor.start("agent", { prompt: "x", idempotencyKey: "job-1", cwd: "/tmp" });
     expect(b.id).toBe(a.id);
@@ -368,7 +389,7 @@ describe("supervisor", () => {
   });
 
   test("list filters and paginates newest first; get and runners", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [])] });
+    const supervisor = createTestSupervisor({ sandbox: { packageRoot: null }, runners: [fakeRunner("agent", [])] });
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const s = await supervisor.start("agent", { name: `s${i}` });
@@ -385,7 +406,10 @@ describe("supervisor", () => {
   });
 
   test("a stored session can be read after it ended", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [say("kept")])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [say("kept")])],
+    });
     const session = await supervisor.start("agent", {});
     await session.result();
     await waitFor(async () => (await supervisor.get(session.id)) !== session);
@@ -399,7 +423,10 @@ describe("supervisor", () => {
   });
 
   test("watch() yields current sessions, then every change", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [waitForInput()])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [waitForInput()])],
+    });
     const existing = await supervisor.start("agent", { name: "existing" });
     const controller = new AbortController();
     const seen: string[] = [];
@@ -419,7 +446,10 @@ describe("supervisor", () => {
   });
 
   test("close() stops every session and ends watchers", async () => {
-    const supervisor = createTestSupervisor({ runners: [fakeRunner("agent", [waitForInput()])] });
+    const supervisor = createTestSupervisor({
+      sandbox: { packageRoot: null },
+      runners: [fakeRunner("agent", [waitForInput()])],
+    });
     const session = await supervisor.start("agent", {});
     const watched = (async () => {
       let n = 0;
@@ -443,6 +473,7 @@ describe("events() on a slow store", () => {
     const { createTestSupervisor, fakeRunner, say, exit } = await import("../../src/testing/index.js");
     const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "vpd-events-slow-"));
     const supervisor = await createTestSupervisor({
+      sandbox: { packageRoot: null },
       store: fileStore(dir),
       runners: [fakeRunner("agent", [say("a"), exit(0)])],
     });

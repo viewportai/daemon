@@ -30,6 +30,7 @@ test("a reader that has the terminal event finds a terminal record: the log is n
   dirs.push(dir);
   const store = fileStore(dir);
   const supervisor = createTestSupervisor({
+    sandbox: { packageRoot: null },
     store,
     runners: [fakeRunner("quick", [waitForInput(), say("done"), exit(0)])],
   });
