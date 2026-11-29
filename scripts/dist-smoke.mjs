@@ -90,7 +90,8 @@ try {
   // up, a terminal run, down: the path a real install takes. Exit 9, not 1-4, which the CLI reserves for itself.
   safeToRemove = false;
   try {
-    const up = cli(["up"]);
+    // An ephemeral direct port: a daemon already running on this machine (default 127.0.0.1:7070) must not break the build.
+    const up = cli(["up", "--direct", "127.0.0.1:0"]);
     if (up.code !== 0) fail(`up exited ${up.code}: ${up.err}`);
     else {
       const run = cli(["run", "command", "--terminal", "--", "/bin/sh", "-c", "printf 'cli-%s' ok; exit 9"]);

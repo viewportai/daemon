@@ -94,6 +94,11 @@ export interface RunnerProcess {
   readonly exited: Promise<RunnerExit>;
   /** Whether `approval.respond` may carry `updated_input` (wire 3.8 step 6). */
   readonly supportsUpdatedInput?: boolean;
+  /**
+   * Whether the process runs in a PTY (true) or over pipes (false), as the runner actually started it. Recorded as
+   * `SessionInfo.terminal`. Leave it out for runners without a terminal (agent runners).
+   */
+  readonly terminal?: boolean;
 }
 
 /** What the supervisor knows when it probes or starts a runner. */

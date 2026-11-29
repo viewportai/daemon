@@ -72,6 +72,7 @@ export function startPipes(spec: PipeSpec, io: RunnerIO): RunnerProcess {
     return child.pid;
   };
   return {
+    terminal: false,
     exited: done,
     async input(input) {
       live();

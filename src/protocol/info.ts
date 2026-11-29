@@ -42,6 +42,11 @@ export const SessionInfo = z
     last_seq: SeqCursor,
     agent_session_id: z.string().optional(),
     tenant: Tenant.optional(),
+    /**
+     * true: the session runs in a PTY; false: over pipes (asked for or a fallback). Absent for runners without a
+     * terminal and for records written before this field (wire 3.6, additive).
+     */
+    terminal: z.boolean().optional(),
     /** At most 8 on the wire (wire 3.6 "Size"); `pending_approvals_count` is the total when more are open. */
     pending_approvals: z.array(PendingApprovalInfo),
     pending_approvals_count: z.number().int().min(0).optional(),

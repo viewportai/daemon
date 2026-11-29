@@ -116,6 +116,17 @@ const SIGNALS: Record<number, string> = {
   15: "SIGTERM",
 };
 
+/**
+ * What `interrupt()` writes to a terminal session: the byte a terminal emulator sends for Ctrl-C (VINTR's default;
+ * node-pty does not expose termios). With ISIG set, the line discipline signals the terminal's foreground process
+ * group, exactly as a key press does: an interactive shell's job dies by SIGINT and the shell drops the rest of the
+ * line (bash 4+, zsh; macOS's bash 3.2 aborts only loops, on a real terminal too), while the shell itself lives on.
+ * A raw-mode program reads it as input, as it would from the keyboard. In both sandboxes the command keeps the PTY as its controlling terminal: on Linux the relay shares
+ * the launcher's (foreground) group and never takes the terminal, so a job-control shell owns the foreground.
+ * Pipe sessions have no line discipline and send SIGINT to the process group instead.
+ */
+export const CTRL_C = "\x03";
+
 export interface PtySpec {
   command: string;
   args: string[];
@@ -179,6 +190,7 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     if (exited) throw new DaemonError("daemon.session_ended", "The process has exited.");
   };
   return {
+    terminal: true,
     exited: done,
     async input(input) {
       live();
@@ -191,7 +203,7 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     async interrupt() {
       live();
       sent.add("SIGINT");
-      handle.write("\x03"); // what Ctrl-C does: the line discipline signals the foreground job
+      handle.write(CTRL_C);
     },
     async stop(graceMs) {
       if (!exited) {

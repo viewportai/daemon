@@ -203,6 +203,15 @@ describe("shapes", () => {
     expect(SessionEventInit.safeParse({ type: "exit", code: 0, signal: null }).success).toBe(false);
   });
 
+  test("terminal is an optional boolean: records without it (older daemons) still parse", () => {
+    expect("terminal" in info).toBe(false);
+    expect(SessionInfo.safeParse(info).success).toBe(true);
+    expect(SessionInfo.parse({ ...info, terminal: true }).terminal).toBe(true);
+    expect(SessionInfo.parse({ ...info, terminal: false }).terminal).toBe(false);
+    expect(SessionInfo.safeParse({ ...info, terminal: "yes" }).success).toBe(false);
+    expect(SessionInfo.safeParse({ ...info, terminal: null }).success).toBe(false);
+  });
+
   test("timestamps need millisecond precision in UTC", () => {
     expect(SessionInfo.safeParse(info).success).toBe(true);
     expect(SessionInfo.safeParse({ ...info, created_at: "2026-11-25T10:37:00Z" }).success).toBe(false);

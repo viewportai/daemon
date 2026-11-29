@@ -114,6 +114,25 @@ describe.each([
 });
 
 describe("fileStore durability", () => {
+  test("records written before SessionInfo.terminal still open; new ones keep it across a restart", async () => {
+    const dir = await tempDir();
+    const store = fileStore(dir);
+    await store.open();
+    await store.close();
+    // An older daemon's record: no terminal field at all.
+    const old = { ...info(1, { status: "exited", ended_at: AT }) };
+    await fs.writeFile(path.join(dir, "sessions", `${old.id}.json`), JSON.stringify(old));
+    const reopened = fileStore(dir);
+    await reopened.open();
+    expect(await reopened.getSession(old.id)).not.toHaveProperty("terminal");
+    await reopened.createSession(info(2, { status: "exited", ended_at: AT, terminal: true }));
+    await reopened.close();
+    const again = fileStore(dir);
+    await again.open();
+    expect((await again.getSession(info(2).id))!.terminal).toBe(true);
+    await again.close();
+  });
+
   test("files are 0600 in a 0700 directory", async () => {
     const dir = await tempDir();
     const store = fileStore(dir);

@@ -511,7 +511,10 @@ class SupervisorImpl implements Supervisor, SessionControl {
       void live.process.stop(DEFAULT_STOP_GRACE_MS).catch(() => {});
       return session;
     }
-    if (core.status === "starting") core.setStatus("running");
+    // What the runner actually started (a PTY, or pipes, including a fallback to pipes), on the record.
+    const terminal = live.process.terminal === undefined ? {} : { terminal: live.process.terminal };
+    if (core.status === "starting") core.setStatus("running", terminal);
+    else if (live.process.terminal !== undefined) core.update(terminal);
     live.process.exited.then(
       (exit) => this.#finish(live, { exit }),
       (error: unknown) => this.#finish(live, { error }),

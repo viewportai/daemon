@@ -13,7 +13,7 @@ import { BROWSER_PROFILE_ROOTS, sandboxFor } from "../../src/sandbox/index.js";
 import { ancestorsOf } from "../../src/sandbox/paths.js";
 import { createTestSupervisor, type TestSupervisor } from "../../src/testing/index.js";
 import { setSignaller } from "../../src/util/signal.js";
-import { waitFor } from "../helpers.js";
+import { listAbortingShell, waitFor, waitForForeground } from "../helpers.js";
 import { allowSignal } from "../signal-guard.js";
 import { checkoutProblem, ROOT } from "./layout.js";
 
@@ -865,6 +865,34 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
     const exit7 = await sh("exit 7");
     expect(exit7.exitCode).toBe(7);
+  });
+
+  test("in a terminal, interrupt aborts an interactive shell's command line and the shell lives on", async () => {
+    const shell = listAbortingShell();
+    if (!shell || !(await loadNodePty())) return;
+    const session = await supervisor.start("command", { ...shell, cwd, env: { PS1: "$ " } });
+    let seen = "";
+    const reading = (async () => {
+      for await (const e of session.events()) if (e.type === "output") seen += e.data ?? "";
+    })();
+    try {
+      await session.input("echo rea''dy\r");
+      await waitFor(() => seen.includes("ready"), 10_000);
+      const marker = `60.${process.pid}${Date.now() % 1000}`;
+      await session.input(`sleep ${marker}; echo sle''pt\r`);
+      await waitForForeground(`sleep ${marker}`);
+      await session.interrupt();
+      await delay(300);
+      await session.input("echo al''ive\r");
+      await waitFor(() => seen.includes("alive"), 10_000);
+      expect(seen).not.toContain("slept");
+      await session.input("exit 0\r");
+      const result = await session.result();
+      expect({ exitCode: result.exitCode, signal: result.signal }).toEqual({ exitCode: 0, signal: null });
+    } finally {
+      if (session.info.status === "running") await session.stop({ graceMs: 100 });
+      await reading;
+    }
   });
 
   test("stop delivers SIGTERM to the sandboxed group over pipes and in a terminal, reported as SIGTERM", async () => {

@@ -402,6 +402,54 @@ describe("pair --confirm (wire 5.3)", () => {
   });
 });
 
+describe("SessionInfo.terminal (wire 3.6)", () => {
+  test("sessions.list, session.subscribe and session.updated carry it; agent runners leave it out", async () => {
+    const pty = (await import("../../src/runners/command/pty.js")).loadNodePty;
+    const hasPty = (await pty()) !== undefined;
+    const home = await tempHome();
+    homes.push(home);
+    const supervisor = createTestSupervisor({
+      baseEnv: { PATH: process.env.PATH ?? "" },
+      runners: [fakeRunner("agent", [exit(0)])],
+      sandbox: { childIsolation: "none" },
+    });
+    const server = await serve(supervisor, { home, direct: { port: 0 }, name: "box", clock: supervisor.clock });
+    closers.push(
+      () => supervisor.close(),
+      () => server.close(),
+    );
+    const owner = await LocalClient.owner(server, home);
+    closers.push(() => owner.close());
+    const start = (fields: Record<string, unknown>) =>
+      owner.ok("session.start", { cwd: process.cwd(), ...fields }) as Promise<{ session: { id: string } }>;
+    const node = { runner: "command", command: process.execPath, args: ["-e", ""] };
+    const pipes = (await start({ ...node, terminal: false })).session.id;
+    const agent = (await start({ runner: "agent" })).session.id;
+    const tty = hasPty ? (await start({ ...node, terminal: true })).session.id : undefined;
+    const ended = (id: string) =>
+      owner.until(
+        (m) =>
+          m.type === "session.updated" &&
+          (m.session as { id: string; status: string }).id === id &&
+          (m.session as { status: string }).status === "exited",
+      );
+    for (const id of [pipes, agent, ...(tty ? [tty] : [])]) await ended(id);
+    const { sessions } = (await owner.ok("sessions.list")) as { sessions: Record<string, unknown>[] };
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    expect(byId.get(pipes)!.terminal).toBe(false);
+    expect("terminal" in byId.get(agent)!).toBe(false);
+    if (tty) expect(byId.get(tty)!.terminal).toBe(true);
+    const sub = (await owner.ok("session.subscribe", { session_id: pipes, after_seq: 0 })) as {
+      session: { terminal?: boolean };
+    };
+    expect(sub.session.terminal).toBe(false);
+    const updated = owner.messages.filter(
+      (m) => m.type === "session.updated" && (m.session as { id: string }).id === pipes,
+    );
+    expect(updated.at(-1)!.session).toMatchObject({ terminal: false });
+  });
+});
+
 describe("SessionInfo.attributes (library start option)", () => {
   test("stored on SessionInfo; a huge object comes out attributes_truncated over the wire", async () => {
     const { owner, supervisor } = await setup({}, [waitForInput(), exit(0)]);

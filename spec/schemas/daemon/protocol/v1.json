@@ -1350,6 +1350,9 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._:-]{1,128}$"
         },
+        "terminal": {
+          "type": "boolean"
+        },
         "pending_approvals": {
           "type": "array",
           "items": {

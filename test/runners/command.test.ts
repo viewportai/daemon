@@ -9,7 +9,7 @@ import type { SessionEvent } from "../../src/protocol/events.js";
 import { commandRunner } from "../../src/runners/command/index.js";
 import { loadNodePty } from "../../src/runners/command/pty.js";
 import { createTestSupervisor } from "../../src/testing/index.js";
-import { waitFor } from "../helpers.js";
+import { listAbortingShell, waitFor, waitForForeground } from "../helpers.js";
 
 const NODE = process.execPath;
 const text = (events: readonly SessionEvent[], stream?: string) =>
@@ -105,6 +105,19 @@ describe("command runner over pipes", () => {
     expect(result.exitCode).toBe(130);
     expect(text(result.events)).toContain("int");
     await expect(session.interrupt()).rejects.toMatchObject({ code: "daemon.session_ended" });
+  });
+
+  test.runIf(posix)("interrupt() ends a shell and its job by SIGINT", async () => {
+    const supervisor = createTestSupervisor({ baseEnv: env });
+    const session = await supervisor.start("command", {
+      command: "/bin/sh",
+      args: ["-c", "echo ready; sleep 30"],
+      terminal: false,
+    });
+    await waitFor(async () => text(await all(session)).includes("ready"));
+    await session.interrupt();
+    const result = await session.result();
+    expect({ exitCode: result.exitCode, signal: result.signal }).toEqual({ exitCode: null, signal: "SIGINT" });
   });
 });
 
@@ -222,6 +235,55 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
     }
   });
 
+  const shell = listAbortingShell();
+  test.runIf(shell !== undefined)(
+    "interrupt aborts the whole command line; the interactive shell lives on",
+    async () => {
+      const supervisor = createTestSupervisor({ baseEnv: { ...env, PS1: "$ " } });
+      const session = await supervisor.start("command", { command: shell!.command, args: shell!.args });
+      let seen = "";
+      const reading = (async () => {
+        for await (const e of session.events()) {
+          if (e.type === "output") seen += e.data ?? Buffer.from(e.data_b64!, "base64url").toString();
+        }
+      })();
+      try {
+        // Quotes split each marker in the typed line, so only the command's own output contains it.
+        await session.input("echo rea''dy\r");
+        await waitFor(() => seen.includes("ready"), 10_000);
+        const marker = `60.${process.pid}${Date.now() % 1000}`;
+        await session.input(`sleep ${marker}; echo sle''pt\r`);
+        await waitForForeground(`sleep ${marker}`);
+        await session.interrupt();
+        // The shell reads the next line only after the aborted one is done: had the line gone on, "slept" would
+        // already be in the stream when "alive" arrives.
+        await delay(300);
+        await session.input("echo al''ive\r");
+        await waitFor(() => seen.includes("alive"), 10_000);
+        expect(seen).not.toContain("slept");
+        expect(session.info.status).toBe("running");
+        await session.input("exit 0\r");
+        const result = await session.result();
+        expect({ exitCode: result.exitCode, signal: result.signal }).toEqual({ exitCode: 0, signal: null });
+      } finally {
+        if (session.info.status === "running") await session.stop({ graceMs: 100 });
+        await reading;
+      }
+    },
+  );
+
+  test("interrupt ends a non-interactive command by SIGINT, as Ctrl-C does", async () => {
+    const supervisor = createTestSupervisor({ baseEnv: env });
+    const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "echo ready; sleep 30"] });
+    await waitFor(async () => text(await all(session)).includes("ready"));
+    await session.interrupt();
+    const result = await session.result();
+    // The foreground group gets SIGINT; a shell may also report it as 130 after its job died of it.
+    expect([`signal ${result.signal}`, `exit ${result.exitCode}`]).toSatisfy(
+      ([sig, code]: string[]) => sig === "signal SIGINT" || code === "exit 130",
+    );
+  });
+
   test("stop terminates a PTY session", async () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const session = await supervisor.start("command", { command: "/bin/sh", args: ["-c", "trap '' INT; sleep 30"] });
@@ -233,6 +295,22 @@ describe.runIf(pty !== undefined)("command runner in a PTY", () => {
     const supervisor = createTestSupervisor({ baseEnv: env });
     const result = await supervisor.run("command", { command: "definitely-not-a-program-vpd" });
     expect(result.status).toBe("failed");
+  });
+});
+
+describe("SessionInfo.terminal", () => {
+  test("pipes report false on the record", async () => {
+    const supervisor = createTestSupervisor({ baseEnv: env });
+    const session = await supervisor.start("command", { command: NODE, args: ["-e", ""], terminal: false });
+    await session.result();
+    expect((await supervisor.list()).map((s) => s.terminal)).toEqual([false]);
+  });
+
+  test.runIf(pty !== undefined)("a PTY reports true on the record", async () => {
+    const supervisor = createTestSupervisor({ baseEnv: env });
+    const session = await supervisor.start("command", { command: NODE, args: ["-e", ""] });
+    await session.result();
+    expect((await supervisor.list()).map((s) => s.terminal)).toEqual([true]);
   });
 });
 
@@ -254,5 +332,7 @@ describe("probe", () => {
     });
     const result = await supervisor.run("command", { command: NODE, args: ["-e", "process.stdout.write('p')"] });
     expect(result.events.find((e) => e.type === "output")).toMatchObject({ stream: "stdout", data: "p" });
+    // The record says what actually ran: pipes, although a terminal was asked for.
+    expect((await supervisor.list()).map((s) => s.terminal)).toEqual([false]);
   });
 });
