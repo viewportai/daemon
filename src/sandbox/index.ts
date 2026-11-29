@@ -1003,11 +1003,14 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (isDirectory(p) === undefined) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
     }
     const writable = (p: string) => write.some((w) => within(p, w));
-    // The host's `/tmp` is out of sight: the spawn's own dir is mounted there. A rule for a path under it would only
-    // make bwrap create stub mount points in that dir, which the child could then rename; it needs none. Writable
-    // binds under it (a project in /tmp) are mounted on top as usual.
+    // The host's `/tmp` is out of sight: the spawn's own dir is mounted there, and the only host paths under it the
+    // child reaches are what is bound on top (a project in /tmp, runner state, a prefix file, their read-only files).
+    // A rule for any other path under it protects nothing and would only make bwrap create stub mount points in the
+    // private dir, which the child could rename; a missing root there could even shadow /tmp itself. Rules for paths
+    // the child can reach are kept, and land after the binds that make them reachable.
     const hostTmp = real("/tmp");
-    const unseen = (p: string) => within(p, hostTmp) && !writable(p);
+    const reachable = [...write, ...uniqueReal(prefixes, realpath), ...readOnly.map(real)];
+    const unseen = (p: string) => within(p, hostTmp) && !reachable.some((r) => within(p, r));
     const shadowed = new Set<string>();
     const deny: { path: string; directory: boolean }[] = [];
     for (const d of denied) {
@@ -1053,14 +1056,14 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (unseen(file)) continue;
       if (exists(file) && !hidden(file) && !isAllowed(file)) deny.push({ path: file, directory: false });
     }
-    // `/tmp` is the spawn's own dir inside the sandbox: only the other temp roots still show the host's sockets.
+    // Every temp root is scanned, the host's /tmp too: a project there (a writable bind) keeps the sockets inside
+    // it hidden. What `unseen` says the child cannot reach gets no rule.
     const scans = [
-      ...uniqueReal(tempRoots(platform, env), realpath)
-        .filter((root) => root !== real("/tmp"))
-        .map((root) => socketsUnder(root, TEMP_SOCKET_SCAN_DEPTH)),
+      ...uniqueReal(tempRoots(platform, env), realpath).map((root) => socketsUnder(root, TEMP_SOCKET_SCAN_DEPTH)),
       ...hides.scan.map((s) => socketsUnder(real(s.root), s.depth, true)),
     ];
     for (const dir of scans.flatMap((r) => r.hide)) {
+      if (unseen(dir)) continue;
       // Too big to search: hidden whole, unless the spawn writes there (then its sockets stay reachable: logged).
       // A writable root itself (or a dir above one) must stay visible; an over-budget subdir of one can be covered.
       if (write.some((w) => within(w, dir)) || hidden(dir)) {

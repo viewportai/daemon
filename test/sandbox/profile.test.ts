@@ -79,6 +79,23 @@ afterAll(() => {
 
 const ok = () => ({ ok: true as const });
 
+/** The host's /tmp, which a Linux spawn never sees: its own temp dir is mounted there. */
+const HOST_TMP = fs.realpathSync("/tmp");
+const underHostTmp = (p: string) => p === HOST_TMP || p.startsWith(`${HOST_TMP}/`);
+/** What bwrap mounts at a path under the host's /tmp (mount destinations only), as "flag path". */
+const mountsUnderHostTmp = (argv: readonly string[]): string[] => {
+  const out: string[] = [];
+  argv.forEach((a, i) => {
+    const dest = ["--tmpfs", "--remount-ro"].includes(a)
+      ? argv[i + 1]
+      : ["--bind", "--ro-bind", "--symlink"].includes(a)
+        ? argv[i + 2]
+        : undefined;
+    if (dest !== undefined && dest !== "/tmp" && underHostTmp(dest)) out.push(`${a} ${dest}`);
+  });
+  return out;
+};
+
 describe("SBPL strings and profile", () => {
   test("escapes backslash, quote and whitespace; refuses other control characters", () => {
     expect(sbplString('/a"b\\c')).toBe('"/a\\"b\\\\c"');
@@ -550,7 +567,8 @@ describe("sandboxFor", () => {
       const home = tmp(process.cwd());
       const cwd = path.join(dir, "proj");
       const daemon = path.join(dir, "daemon");
-      const nested = path.join(os.tmpdir(), `vpd-sbx-pin-${process.pid}`);
+      // Outside every write root and visible to the child (not under the host's /tmp, which a spawn never sees).
+      const nested = path.join(tmp(process.cwd()), `vpd-sbx-pin-${process.pid}`);
       created.push(nested);
       const vphome = path.join(nested, "a", "vphome");
       for (const d of [cwd, daemon, path.join(home, ".mozilla"), vphome]) fs.mkdirSync(d, { recursive: true });
@@ -672,46 +690,71 @@ describe("sandboxFor", () => {
     // is needed at all, and none is added (a stub mount point would be renamable in the private /tmp).
     expect(fs.existsSync(path.dirname(consoleHome))).toBe(false);
     const realTmp = fs.realpathSync(os.tmpdir());
-    const hostTmp = fs.realpathSync("/tmp");
-    if (realTmp === hostTmp || realTmp.startsWith(`${hostTmp}/`)) {
-      expect(joined).not.toContain(`--tmpfs ${realTmp} `);
-      expect(args.filter((a) => a.startsWith(`${hostTmp}/`))).toEqual([]);
+    if (underHostTmp(realTmp)) {
+      expect(mountsUnderHostTmp(args)).toEqual([]);
     } else {
       expect(joined).toContain(`--tmpfs ${realTmp} `);
     }
   });
 
-  testOutsideTemp("Linux: nothing is mounted under the host's /tmp but writable binds and allowlisted sockets", () => {
-    const home = tmp(process.cwd());
-    const cwd = tmp(process.cwd());
-    const hostTmp = fs.realpathSync("/tmp");
-    const agentDir = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "vpd-sbx-agent-")));
-    created.push(agentDir);
-    const agent = path.join(agentDir, "agent.1");
-    fs.writeFileSync(agent, ""); // stands in for ssh-agent's socket: only its path matters to the argv
-    const missing = path.join("/tmp", `vpd-sbx-nothere-${process.pid}`, "deny");
-    const sandbox = sandboxFor({
-      platform: "linux",
-      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
-      homes: [home],
-      env: { HOME: home, SSH_AUTH_SOCK: agent, VIEWPORT_CONSOLE_HOME: missing },
-      denyRead: [path.join(agentDir, "secret")],
-      install: [],
-      packageRoot: null,
-    });
-    const w = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
-    try {
-      const argv = w.args;
-      const under = argv.flatMap((a, i) => (a.startsWith(`${hostTmp}/`) ? [`${argv[i - 1]} ${a}`] : []));
-      // The ssh-agent socket goes in as a bind (bwrap adds it to the private /tmp); nothing else names the host /tmp.
-      expect(under.filter((x) => !x.startsWith("--bind ") && !x.startsWith(`${agent} `))).toEqual([]);
-      expect(argv.join(" ")).toContain(`--bind ${agent} ${agent}`);
-      expect(argv.join(" ").indexOf(`--bind ${agent} ${agent}`)).toBeGreaterThan(argv.indexOf("/tmp"));
-      expect(fs.existsSync(path.dirname(missing))).toBe(false);
-    } finally {
-      w.release?.();
-    }
-  });
+  testOutsideTemp(
+    "Linux: under the host's /tmp only what the child reaches gets rules: a project there keeps its socket hidden",
+    async () => {
+      const home = tmp(process.cwd());
+      const elsewhere = tmp(process.cwd());
+      const agentDir = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "vpd-sbx-agent-")));
+      const project = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "vpd-sbx-proj-")));
+      created.push(agentDir, project);
+      const agent = path.join(agentDir, "agent.1");
+      fs.writeFileSync(agent, ""); // stands in for ssh-agent's socket: only its path matters to the argv
+      const servers: net.Server[] = [];
+      const listen = async (p: string) => {
+        const server = net.createServer().listen(p);
+        servers.push(server);
+        await new Promise((resolve) => server.once("listening", resolve));
+      };
+      const inProject = path.join(project, "s"); // a server's socket inside a project that lives in /tmp
+      const unreachable = path.join(agentDir, "u"); // one the child cannot see at all
+      await listen(inProject);
+      await listen(unreachable);
+      const missing = path.join("/tmp", `vpd-sbx-nothere-${process.pid}`, "deny");
+      try {
+        const sandbox = sandboxFor({
+          platform: "linux",
+          probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+          homes: [home],
+          env: { HOME: home, SSH_AUTH_SOCK: agent, VIEWPORT_CONSOLE_HOME: missing },
+          denyRead: [path.join(agentDir, "secret")],
+          install: [],
+          packageRoot: null,
+        });
+        const check = (cwd: string) => {
+          const w = sandbox.wrap({ command: "c", args: [], env: {}, cwd });
+          w.release?.();
+          return { argv: w.args, mounts: mountsUnderHostTmp(w.args), joined: w.args.join(" ") };
+        };
+        // A session elsewhere: under the host /tmp only the ssh-agent socket goes in, bound after /tmp.
+        const out = check(elsewhere);
+        expect(out.mounts).toEqual([`--bind ${agent}`]);
+        expect(out.joined.indexOf(`--bind ${agent} ${agent}`)).toBeGreaterThan(out.argv.indexOf("/tmp"));
+        expect(fs.existsSync(path.dirname(missing))).toBe(false); // no placeholder, no shadow of /tmp
+        // A session in a project under /tmp: the project is bound on top of the private /tmp, and the socket
+        // inside it, reachable through that bind, is still covered (after the bind).
+        const inside = check(project);
+        expect(inside.mounts).toEqual(
+          expect.arrayContaining([`--bind ${agent}`, `--bind ${project}`, `--ro-bind ${inProject}`]),
+        );
+        expect(
+          inside.mounts.filter((m) => m.includes(unreachable) || m.includes(path.join(agentDir, "secret"))),
+        ).toEqual([]);
+        expect(inside.joined.indexOf(`--ro-bind /dev/null ${inProject}`)).toBeGreaterThan(
+          inside.joined.indexOf(`--bind ${project} ${project}`),
+        );
+      } finally {
+        for (const server of servers) await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
 
   testOutsideTemp(
     "Linux hides the runtime dir, docker.sock and temp sockets; macOS denies unix sockets but the allowlist",
@@ -749,7 +792,9 @@ describe("sandboxFor", () => {
         const real = (p: string) => fs.realpathSync(p);
         expect(at("--tmpfs", real(runtime))).toBeGreaterThan(0);
         expect(at("--bind", real(agent))).toBeGreaterThan(at("--tmpfs", real(runtime))); // the ssh agent is bound back
-        expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${real(server)}`);
+        // A socket in a temp root is covered, unless it is under the host's /tmp, which the spawn never sees.
+        if (underHostTmp(real(server))) expect(mountsUnderHostTmp(argv)).toEqual([]);
+        else expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${real(server)}`);
         const mac = sandboxFor({
           platform: "darwin",
           probe: ok,

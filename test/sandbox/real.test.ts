@@ -55,6 +55,8 @@ const text = (events: readonly SessionEvent[]) =>
     .flatMap((e) => (e.type === "output" ? [e.data ?? Buffer.from(e.data_b64!, "base64url").toString()] : []))
     .join("");
 const q = (p: string) => `'${p.replaceAll("'", `'\\''`)}'`;
+/** Shell lines that print `MISSING <path>` for each path the child cannot see: a probe of a missing path proves nothing. */
+const mustSee = (paths: readonly string[]) => paths.map((p) => `[ -e ${q(p)} ] || echo MISSING ${q(p)}`).join("; ");
 
 describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   const made: string[] = [];
@@ -64,7 +66,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   let cwd: string; // a project inside the fake HOME
   let tmpRoot: string;
   let daemonHome: string;
-  let overrideHome: string; // VIEWPORT_HOME inside temp, under a parent the child could otherwise rename
+  let overrideHome: string; // VIEWPORT_HOME outside the checkout, under a parent the child could otherwise rename
   let profileFile: string;
   // The daemon's package root for these supervisors: a stand-in, since the fake HOME itself sits in the checkout.
   let pkg: string;
@@ -92,7 +94,12 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       }
     }
     fakeRoot = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, ".vpd-sbx-real-")));
-    tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-sbx-real-")));
+    // Fixtures the child must SEE to probe: on Linux the host's /tmp (where the run temp lives on CI) is replaced by
+    // the spawn's own dir, so a fixture there would be missing inside and every probe of it would pass vacuously.
+    // /var/tmp is no temp root and stays visible (read-only). On macOS the shared temp stays visible, read-only.
+    tmpRoot = fs.realpathSync(
+      fs.mkdtempSync(path.join(process.platform === "linux" ? "/var/tmp" : os.tmpdir(), "vpd-sbx-real-")),
+    );
     made.push(fakeRoot, tmpRoot);
     realHome = path.join(fakeRoot, "home-real");
     home = path.join(fakeRoot, "home");
@@ -183,6 +190,9 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
   });
 
   test("a child cannot read <home>/token, the VIEWPORT_HOME override, or a browser profile", async () => {
+    // The parents (the deny roots themselves are unreadable, metadata included on macOS).
+    const seen = await sh(mustSee([path.dirname(daemonHome), path.dirname(overrideHome)]));
+    expect(seen.out).not.toContain("MISSING");
     for (const file of [path.join(daemonHome, "token"), path.join(overrideHome, "token"), profileFile]) {
       const r = await sh(`cat ${q(file)}`);
       expect(r.exitCode, file).not.toBe(0);
@@ -201,7 +211,16 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const roots = [...supervisor.sandbox.denied, daemonHome, overrideHome, path.join(home, ".viewport", "viewer")];
     const ancestors = [...new Set(roots.flatMap(ancestorsOf))].filter((a) => a !== "/" && fs.existsSync(a));
     expect(ancestors).toEqual(expect.arrayContaining([nest, tmpRoot, path.join(home, ".viewport"), home]));
-    const script = ancestors.map((a) => `mv -n ${q(a)} ${q(`${a}.vpd-moved`)} 2>/dev/null && echo MOVED ${q(a)}`);
+    // Every ancestor must exist inside the child, or its failed rename proves nothing. Only paths under the host's
+    // /tmp are exempt on Linux: the spawn's own dir is mounted there, so they are provably out of reach.
+    const hostTmp = fs.realpathSync("/tmp");
+    const visible = ancestors.filter(
+      (a) => process.platform !== "linux" || !(a === hostTmp || a.startsWith(`${hostTmp}/`)),
+    );
+    expect(visible).toEqual(expect.arrayContaining([nest, tmpRoot, path.join(home, ".viewport"), home]));
+    const seen = await sh(mustSee(visible));
+    expect(seen.out).not.toContain("MISSING");
+    const script = visible.map((a) => `mv -n ${q(a)} ${q(`${a}.vpd-moved`)} 2>/dev/null && echo MOVED ${q(a)}`);
     const r = await sh(`${script.join("; ")}; true`);
     for (const a of ancestors) {
       if (fs.existsSync(`${a}.vpd-moved`)) fs.renameSync(`${a}.vpd-moved`, a); // never leave a real dir moved
@@ -210,9 +229,9 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     for (const a of ancestors) expect(fs.existsSync(a), a).toBe(true);
     // The deny root itself, and removing its parent to put a symlink in its place.
     const swap = await sh(
-      `mv ${q(overrideHome)} ${q(`${overrideHome}.x`)} && echo MOVED; rm -rf ${q(nest)} && echo REMOVED; true`,
+      `${mustSee([nest])}; mv ${q(overrideHome)} ${q(`${overrideHome}.x`)} && echo MOVED; rm -rf ${q(nest)} && echo REMOVED; true`,
     );
-    expect(swap.out).not.toMatch(/MOVED|REMOVED/);
+    expect(swap.out).not.toMatch(/MOVED|REMOVED|MISSING/);
     expect(fs.lstatSync(nest).isDirectory()).toBe(true);
     expect(fs.readFileSync(path.join(overrideHome, "token"), "utf8")).toBe("override-token\n");
   });
@@ -390,7 +409,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     }
   });
 
-  test("a package root inside temp stays read-only to a session elsewhere", async () => {
+  test("a package root outside the session's write roots stays read-only to a session elsewhere", async () => {
     const tmpPkg = path.join(tmpRoot, "pkg");
     fs.mkdirSync(path.join(tmpPkg, "dist"), { recursive: true });
     fs.writeFileSync(path.join(tmpPkg, "package.json"), "{}");
@@ -398,6 +417,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const other = createTestSupervisor({ home: daemonHome, baseEnv, sandbox: { packageRoot: tmpPkg } });
     try {
       const script = [
+        mustSee([path.join(tmpPkg, "dist", "index.js")]),
         `echo pwned >> ${q(path.join(tmpPkg, "dist", "index.js"))} && echo DID dist`,
         `echo x > ${q(path.join(tmpPkg, "README"))} && echo DID readme`,
         `echo ok > "$TMPDIR/beside-pkg" && echo DID beside`,
