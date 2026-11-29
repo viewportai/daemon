@@ -211,7 +211,7 @@ The commands, grouped as `viewport-daemon --help` lists them:
 A sandboxed session from start to stop: the session prints, the child sandbox refuses it the daemon home, and
 `run` exits with the session's own code.
 
-![Terminal: viewport-daemon up starts the daemon with isolation home; viewport-daemon run -- sh -c prints "building...", ls of ~/.viewport/daemon fails with "Operation not permitted", echo $? prints 3; viewport-daemon down stops the daemon.](docs/assets/daemon-session.gif)
+![Terminal: viewport-daemon up starts the daemon with isolation home; viewport-daemon run -- sh -c prints "building...", ls of ~/.viewport/daemon fails with "Operation not permitted", echo $? prints 7; viewport-daemon down stops the daemon.](docs/assets/daemon-session.gif)
 
 `viewport-daemon doctor` adds checks to the status: file modes in the home, the socket path length, Node, and a real
 PTY spawn.

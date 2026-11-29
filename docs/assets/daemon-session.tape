@@ -26,7 +26,7 @@ Enter
 Sleep 4s
 Type "clear" Enter
 Sleep 300ms
-Type `viewport-daemon run -- sh -c 'echo "building..."; ls ~/.viewport/daemon; exit 3'`
+Type `viewport-daemon run -- sh -c 'echo "building..."; ls ~/.viewport/daemon; exit 7'`
 Sleep 400ms
 Enter
 Sleep 3s
