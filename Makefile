@@ -24,6 +24,7 @@ test:
 
 build:
 	$(PNPM) exec tsup
+	node scripts/dist-smoke.mjs
 	$(PNPM) exec publint --pack npm
 	$(PNPM) exec attw --pack . --profile esm-only
 

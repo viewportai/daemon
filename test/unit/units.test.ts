@@ -14,7 +14,8 @@ import { createSupervisor } from "../../src/index.js";
 import { silentLogger } from "../../src/logger.js";
 import type { SessionEvent } from "../../src/protocol/events.js";
 import { groupExists, terminateGroup } from "../../src/runners/command/process-group.js";
-import { type PtyHandle, startPty } from "../../src/runners/command/pty.js";
+import { type PtyHandle, type PtyModule, startPty } from "../../src/runners/command/pty.js";
+import { checkPty } from "../../src/runners/command/pty-check.js";
 import { ensurePtyHelperExecutable } from "../../src/runners/command/pty-preflight.js";
 import { resolveCommand } from "../../src/runners/command/resolve.js";
 import { RunnerRegistry } from "../../src/runners/registry.js";
@@ -31,6 +32,7 @@ import {
 } from "../../src/testing/index.js";
 import "../../src/testing/vitest.js";
 import { stableJson } from "../../src/util/digest.js";
+import { describeModule, withFunction } from "../../src/util/interop.js";
 import { AsyncQueue } from "../../src/util/queue.js";
 import { setSignaller } from "../../src/util/signal.js";
 import { recordingIO } from "../runners/io.js";
@@ -487,6 +489,73 @@ describe.runIf(process.platform !== "win32")("process groups and preflight", () 
     } finally {
       restore();
     }
+  });
+
+  test("withFunction finds an export in every shape an ESM import of a CJS package can take", () => {
+    const spawn = () => "spawned";
+    const exportsObject = { spawn };
+    for (const mod of [
+      exportsObject, // named export (Node's CJS analysis)
+      { default: exportsObject }, // only `default` (module.exports)
+      { default: { __esModule: true, default: exportsObject } }, // a transpiled `exports.default`
+      { "module.exports": exportsObject }, // Node's "module.exports" export
+    ]) {
+      expect(withFunction(mod, "spawn")).toBe(exportsObject);
+    }
+    expect(withFunction({ default: { spawn: "not a function" } }, "spawn")).toBeUndefined();
+    expect(withFunction(undefined, "spawn")).toBeUndefined();
+    const loop: Record<string, unknown> = {};
+    loop.default = loop;
+    expect(withFunction(loop, "spawn")).toBeUndefined();
+    expect(describeModule({ a: 1, default: { b: 2 } })).toBe("exports [a, default], default [b]");
+  });
+
+  test("checkPty: a real spawn decides, not a resolvable module", async () => {
+    const fake = (exitCode: number, opts: { throws?: boolean; never?: boolean } = {}): PtyModule => ({
+      spawn: () => {
+        if (opts.throws) throw new Error("posix_spawnp failed.");
+        return {
+          pid: 4242,
+          onData: () => {},
+          onExit: (listener) => {
+            if (!opts.never) queueMicrotask(() => listener({ exitCode }));
+          },
+          write: () => {},
+          resize: () => {},
+          kill: () => {},
+        };
+      },
+    });
+    expect(await checkPty(Promise.resolve({ pty: fake(7) }))).toMatchObject({ ok: true });
+    expect(await checkPty(Promise.resolve({ pty: fake(1) }))).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining("exit 1"),
+    });
+    expect(await checkPty(Promise.resolve({ pty: fake(7, { throws: true }) }))).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining("posix_spawnp failed."),
+    });
+    expect(await checkPty(Promise.resolve({ pty: fake(7, { never: true }) }), 20)).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining("did not exit"),
+    });
+    expect(await checkPty(Promise.resolve({ problem: "node-pty is not installed" }))).toMatchObject({ ok: true });
+    expect(
+      await checkPty(Promise.resolve({ problem: "node-pty loaded without a spawn() function (exports [default])" })),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining("without a spawn() function") });
+    // The real one, in this process: node-pty is a dev dependency here.
+    if (process.platform !== "win32") expect(await checkPty()).toMatchObject({ ok: true });
+  });
+
+  test("a PTY module without spawn fails the session with its shape, not 'pty.spawn is not a function'", () => {
+    const { io } = recordingIO({ env: { PATH: "/usr/bin:/bin" } });
+    expect(() =>
+      startPty(
+        { default: {} } as unknown as PtyModule,
+        { command: "/bin/sh", args: [], cwd: os.tmpdir(), cols: 80, rows: 24 },
+        io,
+      ),
+    ).toThrow(/node-pty has no spawn\(\) function here \(exports \[default\], default \[\]\)/);
   });
 
   test("the pty preflight is a no-op off macOS and leaves the helper executable on macOS", () => {

@@ -12,6 +12,7 @@ import { ensurePrivateDir, readJson, writeAtomic, writeAtomicJson } from "../fs/
 import type { Logger } from "../logger.js";
 import { connectRelay, type RelayLink, type RelayLinkState } from "../relay/connect.js";
 import { terminateGroup } from "../runners/command/process-group.js";
+import { checkPty } from "../runners/command/pty-check.js";
 import type { StopSweep } from "../sandbox/index.js";
 import { DAEMON_VERSION, type DaemonServer, NO_ISOLATION_WARNING, serve } from "../server/serve.js";
 import { createSupervisor } from "../supervisor.js";
@@ -756,16 +757,8 @@ async function doctorChecks(paths: HomePaths, running: boolean): Promise<Check[]
         : `${paths.lock} is stale (pid ${lock.pid ?? "?"} is gone); remove it after checking no daemon uses ${paths.home}`,
     });
   }
-  let pty = false;
-  try {
-    await import("node-pty");
-    pty = true;
-  } catch {}
-  checks.push({
-    name: "pty",
-    ok: true,
-    detail: pty ? "node-pty is installed (terminal sessions)" : "node-pty is missing: command sessions use pipes",
-  });
+  // A real spawn, not just a resolvable module: a loaded node-pty can still fail every terminal session.
+  checks.push({ name: "pty", ...(await checkPty()) });
   return checks;
 }
 

@@ -1,6 +1,7 @@
 import type { CanUseTool, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ClockTimer } from "../../clock.js";
 import type { RunnerInfo } from "../../protocol/info.js";
+import { describeModule, withFunction } from "../../util/interop.js";
 import { startConversation } from "../agent/conversation.js";
 import { lazySdk, type SdkLoader } from "../agent/load.js";
 import type { Runner, RunnerIO, RunnerProcess, RunnerStartSpec } from "../types.js";
@@ -43,17 +44,21 @@ const CAPABILITIES = { terminal: false, approvals: true, structured_events: true
 /** How long an interrupted turn may wind down after `interrupt()` before its query is aborted. */
 export const INTERRUPT_GRACE_MS = 5_000;
 
+/** The SDK's `query()`, as a named export or on `default` (whichever shape this loader gives the package). */
+async function loadSdkQuery(): Promise<ClaudeQuery> {
+  const mod = await import("@anthropic-ai/claude-agent-sdk");
+  const holder = withFunction(mod, "query");
+  if (!holder) throw new Error(`it has no query() function (${describeModule(mod)})`);
+  return holder.query.bind(holder) as unknown as ClaudeQuery;
+}
+
 /**
  * `claude-code`: Claude Code through the Claude Agent SDK. Every tool call the SDK asks about goes through the
  * daemon's approvals (`canUseTool`), including `updated_input`. Each turn is one `query()`; later turns resume
  * the same Claude session, whose id is the session's `agent_session_id`.
  */
 export function claudeCodeRunner(options: ClaudeCodeRunnerOptions = {}): Runner<ClaudeCodeOptions> {
-  const loadQuery = lazySdk(
-    "claude-code",
-    PACKAGE,
-    options.loadQuery ?? (async () => (await import("@anthropic-ai/claude-agent-sdk")).query),
-  );
+  const loadQuery = lazySdk("claude-code", PACKAGE, options.loadQuery ?? loadSdkQuery);
   const checkAuth = options.checkAuth ?? options.loadQuery === undefined;
   return {
     name: "claude-code",

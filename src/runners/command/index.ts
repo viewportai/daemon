@@ -2,7 +2,7 @@ import type { RunnerInfo } from "../../protocol/info.js";
 import type { Runner } from "../types.js";
 import { type CommandOptions, parseCommandOptions } from "./options.js";
 import { startPipes } from "./pipes.js";
-import { loadNodePty, type PtyModule, startPty } from "./pty.js";
+import { loadNodePty, nodePtyStatus, type PtyModule, startPty } from "./pty.js";
 
 export type { CommandOptions } from "./options.js";
 
@@ -17,11 +17,12 @@ export function commandRunner(options: CommandRunnerOptions = {}): Runner<Comman
   return {
     name: "command",
     async probe(): Promise<RunnerInfo> {
-      const pty = await loadPty();
+      const status = options.loadPty ? { pty: await options.loadPty(), problem: undefined } : await nodePtyStatus();
+      const pty = status.pty;
       return {
         name: "command",
         available: true,
-        ...(pty ? {} : { reason: "node-pty is not installed; terminal sessions use pipes" }),
+        ...(pty ? {} : { reason: `${status.problem ?? "node-pty is not installed"}; terminal sessions use pipes` }),
         capabilities: {
           terminal: pty !== undefined,
           approvals: false,

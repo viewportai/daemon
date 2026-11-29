@@ -1,4 +1,6 @@
+import { createRequire } from "node:module";
 import { DaemonError } from "../../errors.js";
+import { describeModule, withFunction } from "../../util/interop.js";
 import type { RunnerExit, RunnerIO, RunnerProcess } from "../types.js";
 import { OutputChunker } from "./output.js";
 import { terminateGroup } from "./process-group.js";
@@ -23,21 +25,51 @@ export interface PtyHandle {
   kill(signal?: string): void;
 }
 
-let cached: Promise<PtyModule | undefined> | undefined;
+let cached: Promise<NodePtyStatus> | undefined;
 
-/** node-pty if it is installed and usable here; `undefined` otherwise (the runner falls back to pipes). */
-export function loadNodePty(): Promise<PtyModule | undefined> {
-  cached ??= (async () => {
-    if (process.platform === "win32") return undefined;
+export const NOT_INSTALLED = "node-pty is not installed";
+
+/** node-pty as this process loads it: the module, or why there is none. */
+export interface NodePtyStatus {
+  pty?: PtyModule;
+  /** Why terminal sessions use pipes: not installed, not loadable, or loaded without a usable `spawn`. */
+  problem?: string;
+}
+
+/**
+ * Load node-pty once through its native CommonJS entry point. Concurrent dynamic imports can expose a partially
+ * initialized namespace on Node 24. Keep export-shape validation so a malformed installation reports its shape
+ * instead of failing every terminal session later.
+ */
+export function nodePtyStatus(): Promise<NodePtyStatus> {
+  cached ??= (async (): Promise<NodePtyStatus> => {
+    if (process.platform === "win32") return { problem: "terminal sessions are not supported on Windows" };
+    let mod: unknown;
     try {
-      const mod = (await import("node-pty")) as unknown as PtyModule & { default?: PtyModule };
-      ensurePtyHelperExecutable();
-      return typeof mod.spawn === "function" ? mod : mod.default;
-    } catch {
-      return undefined;
+      // node-pty is CommonJS. Load it synchronously so concurrent SDK probes cannot
+      // expose a partially initialized ESM namespace on Node 24.
+      mod = createRequire(import.meta.url)("node-pty");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND"
+        ? { problem: NOT_INSTALLED }
+        : { problem: `node-pty could not be loaded: ${(error as Error).message}` };
     }
+    const pty = withFunction(mod, "spawn") as PtyModule | undefined;
+    if (!pty) return { problem: `node-pty loaded without a spawn() function (${describeModule(mod)})` };
+    try {
+      ensurePtyHelperExecutable();
+    } catch (error) {
+      return { problem: (error as Error).message };
+    }
+    return { pty };
   })();
   return cached;
+}
+
+/** node-pty if it is installed and usable here; `undefined` otherwise (the runner falls back to pipes). */
+export async function loadNodePty(): Promise<PtyModule | undefined> {
+  return (await nodePtyStatus()).pty;
 }
 
 const SIGNALS: Record<number, string> = {
@@ -66,6 +98,10 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     env: { TERM: "xterm-256color", ...io.env },
     cwd: spec.cwd,
   });
+  if (typeof pty.spawn !== "function") {
+    wrapped.release?.();
+    throw new DaemonError("daemon.runner_failed", `node-pty has no spawn() function here (${describeModule(pty)}).`);
+  }
   let handle: PtyHandle;
   try {
     handle = pty.spawn(wrapped.command, wrapped.args, {
