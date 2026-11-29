@@ -77,7 +77,9 @@ anything, to allow an approval this connection has seen only truncated until `se
 ## Who may answer
 
 Only paired `controller` peers. The local socket token cannot answer unless the server is started with
-`localApprovals: true`: an agent running as your OS user must not approve its own tool calls.
+`localApprovals: true`: an agent running as your OS user must not approve its own tool calls. With it,
+`viewport-daemon approve <id>` prints the full action, then asks on a terminal (only `y` or `yes` allows) and
+refuses without one unless `--yes` is given; `viewport-daemon approval show <id>` prints the action alone.
 
 ## Retries
 

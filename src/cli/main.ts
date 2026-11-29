@@ -12,6 +12,7 @@ import { RequestError } from "./local.js";
 import { Output } from "./output.js";
 import { pairCommand, peersLsCommand, peersRevokeCommand } from "./pairing.js";
 import {
+  approvalShowCommand,
   approveCommand,
   attachCommand,
   denyCommand,
@@ -35,6 +36,7 @@ export const COMMANDS: Record<string, Command> = {
   attach: attachCommand,
   stop: stopCommand,
   approve: approveCommand,
+  "approval show": approvalShowCommand,
   deny: denyCommand,
   pair: pairCommand,
   "peers ls": peersLsCommand,
@@ -44,7 +46,7 @@ export const COMMANDS: Record<string, Command> = {
 
 const GROUPS: [string, string[]][] = [
   ["Daemon", ["up", "down", "serve", "status", "doctor"]],
-  ["Sessions", ["run", "start", "ls", "attach", "stop", "approve", "deny"]],
+  ["Sessions", ["run", "start", "ls", "attach", "stop", "approval show", "approve", "deny"]],
   ["Pairing", ["pair", "peers ls", "peers revoke"]],
   ["Agents", ["claude-token"]],
 ];
@@ -129,14 +131,17 @@ export async function main(argv: readonly string[], io: CliIO): Promise<number> 
     return report(usageError(`Unknown flag ${first.split("=")[0]} before the command.`), out);
   }
   const two = `${first} ${words[1] ?? ""}`.trim();
-  const [name, tail] = first === "peers" ? [COMMANDS[two] ? two : undefined, words.slice(2)] : [first, words.slice(1)];
+  const grouped = first === "peers" || first === "approval";
+  const [name, tail] = grouped ? [COMMANDS[two] ? two : undefined, words.slice(2)] : [first, words.slice(1)];
   const command = name ? COMMANDS[name] : undefined;
   if (!command) {
     return report(
       usageError(
         first === "peers"
           ? "Use `peers ls` or `peers revoke <peer_id>`."
-          : `Unknown command ${JSON.stringify(first)}. Run \`${PROGRAM} --help\`.`,
+          : first === "approval"
+            ? "Use `approval show <approval_id>`."
+            : `Unknown command ${JSON.stringify(first)}. Run \`${PROGRAM} --help\`.`,
       ),
       out,
     );

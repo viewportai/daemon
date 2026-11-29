@@ -18,6 +18,8 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   The digest binds an answer to one exact action; it cannot prove what a viewer displayed. Showing the full action
   before allowing is the client's job, and `RemoteSession.approve` now refuses to allow an action it has seen only
   truncated until `session.approval(id)` fetched it.
+- `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
+  refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 
 ### Added
 

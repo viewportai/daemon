@@ -204,7 +204,7 @@ The commands, grouped as `viewport-daemon --help` lists them:
 | Group | Commands |
 | --- | --- |
 | Daemon | `up`, `down`, `serve`, `status`, `doctor` |
-| Sessions | `run`, `start`, `ls`, `attach`, `stop`, `approve`, `deny` |
+| Sessions | `run`, `start`, `ls`, `attach`, `stop`, `approval show`, `approve` (prints the action, asks), `deny` |
 | Pairing | `pair`, `peers ls`, `peers revoke` |
 | Agents | `claude-token`: store a Claude Code token (from `claude setup-token`, read from stdin) in the daemon home, 0600, for the sandboxed `claude-code` runner |
 

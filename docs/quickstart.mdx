@@ -69,9 +69,14 @@ own tool calls with the local token.
 
 ```bash
 viewport-daemon up --local-approvals
-viewport-daemon approve apr_01JDQ... --reason "read-only"  # fetches the full action and answers with its digest
+viewport-daemon approval show apr_01JDQ...                  # the full action: tool, call id, digest, every arg
+viewport-daemon approve apr_01JDQ... --reason "read-only"  # prints the full action, asks [y/N], answers with its digest
 viewport-daemon deny apr_01JDQ...
 ```
+
+`approve` prints the full action before anything is sent. On a terminal it asks, and only `y` or `yes` allows.
+Without a terminal (a script, a pipe) it refuses unless you pass `--yes` after reading the action, for example
+from `approval show`.
 
 Every command takes `--home <dir>` and `--json`, before or after the command name (`viewport-daemon --home
 /tmp/vp up` works). Commands print one JSON document; `run`, `attach` and `pair` print JSON lines

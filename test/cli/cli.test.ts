@@ -300,7 +300,7 @@ describe("sessions", () => {
       approval = s?.pending_approvals[0]?.approval_id ?? "";
       if (!approval) await new Promise((r) => setTimeout(r, 20));
     }
-    const refused = await run(["approve", approval]);
+    const refused = await run(["approve", "--yes", approval]);
     expect(refused.code).toBe(1);
     expect(refused.err).toContain("--local-approvals");
     await run(["stop", id]);
@@ -571,6 +571,7 @@ describe("local approvals and local pairing switches", () => {
 
       const steps = script([
         { tool: "Bash", args: { command: "ls" }, approval: true },
+        { tool: "Bash", args: { command: "pwd" }, approval: true },
         { tool: "Bash", args: { command: "rm" }, approval: true },
         { exit: 0 },
       ]);
@@ -579,9 +580,33 @@ describe("local approvals and local pairing switches", () => {
       const approvals = () => [...t.stderr().matchAll(/\[approval\] (apr_\w+) for/g)].map((m) => m[1]!);
       await until(() => approvals().length === 1);
       const first = approvals()[0]!;
-      const approved = await at(["approve", "--json", "--reason", "test", "--actor", "ana", first]);
+      // Without a terminal: the full action is printed, then nothing is allowed without --yes.
+      const unconfirmed = await at(["approve", first]);
+      expect(unconfirmed.code).toBe(EXIT.usage);
+      expect(unconfirmed.out).toContain(`Approval ${first}`);
+      expect(unconfirmed.out).toMatch(/tool\s+Bash/);
+      expect(unconfirmed.out).toMatch(/digest\s+sha256:[0-9a-f]{64}/);
+      expect(unconfirmed.out).toContain('"command": "ls"');
+      expect(unconfirmed.err).toContain("--yes");
+      // On a terminal, anything but y or yes leaves it pending.
+      const no = terminal();
+      Object.assign(no.stdin, { isTTY: true });
+      no.stdin.write("n\n");
+      const declined = await at(["approve", first], no);
+      expect(declined.code).toBe(EXIT.error);
+      expect(declined.err).toContain("Allow this tool call? [y/N]");
+      expect(declined.err).toContain("still pending");
+      const shown = await at(["approval", "show", "--json", first]);
+      expect(shown.json[0]).toMatchObject({
+        approval_id: first,
+        action: { tool_name: "Bash", args: { command: "ls" } },
+        action_digest: expect.stringMatching(/^sha256:/),
+      });
+      expect((await at(["approval", "show", first])).out).toContain('"command": "ls"');
+      const approved = await at(["approve", "--json", "--yes", "--reason", "test", "--actor", "ana", first]);
       expect(approved.code).toBe(0);
-      expect(approved.json[0]).toMatchObject({
+      expect(approved.json[0]).toMatchObject({ type: "action", approval_id: first, action: { tool_name: "Bash" } });
+      expect(approved.json[1]).toMatchObject({
         approval_id: first,
         decision: "allow",
         resolved_by: "local",
@@ -589,8 +614,19 @@ describe("local approvals and local pairing switches", () => {
       });
       await until(() => approvals().length === 2);
       const second = approvals()[1]!;
-      const denied = await at(["deny", second]);
-      expect(denied.out).toContain(`Denied ${second} (Bash).`);
+      // On a terminal, yes allows.
+      const yes = terminal();
+      Object.assign(yes.stdin, { isTTY: true });
+      yes.stdin.write("yes\n");
+      const confirmed = await at(["approve", second], yes);
+      expect(confirmed.code).toBe(0);
+      expect(confirmed.out).toContain('"command": "pwd"');
+      expect(confirmed.out).toContain(`Allowed ${second} (Bash).`);
+      await until(() => approvals().length === 3);
+      const third = approvals()[2]!;
+      // deny needs no confirmation: it cannot run anything.
+      const denied = await at(["deny", third]);
+      expect(denied.out).toContain(`Denied ${third} (Bash).`);
       expect((await running).code).toBe(0);
 
       const refused = await at(["pair"]);

@@ -11,6 +11,7 @@ import type { Command, Context } from "./daemon.js";
 import { CliError, EXIT } from "./exit.js";
 import { type Fields, type LocalDaemon, RequestError, withDaemon } from "./local.js";
 import { shortReason, table, when } from "./output.js";
+import { readLine } from "./pairing.js";
 
 const str = (ctx: Context, name: string): string | undefined => ctx.flags[name] as string | undefined;
 const usage = (message: string): CliError => new CliError(message, EXIT.usage, "cli.usage");
@@ -459,21 +460,74 @@ export async function fetchAction(
   return { action: JSON.parse(joined.toString("utf8")), digest };
 }
 
+/** The full action as a human reads it before deciding: every field, args in full. */
+function describeAction(approvalId: string, action: Awaited<ReturnType<typeof fetchAction>>["action"], digest: string) {
+  return [
+    `Approval ${approvalId}`,
+    `  tool    ${action.tool_name}`,
+    ...(action.call_id !== undefined ? [`  call    ${action.call_id}`] : []),
+    `  digest  ${digest}`,
+    "  args",
+    ...JSON.stringify(action.args, null, 2)
+      .split("\n")
+      .map((line) => `    ${line}`),
+  ].join("\n");
+}
+
+/** How long `approve` waits for a y/N on a terminal. */
+const CONFIRM_TIMEOUT_MS = 5 * 60_000;
+
+export const approvalShowCommand: Command = {
+  spec: {
+    name: "approval show",
+    summary: "Print a pending (or stored) approval's full action: tool, call id, digest and every arg.",
+    usage: "approval show [flags] <approval_id>",
+    flags: {},
+    positionals: ["approval_id"],
+    details: "The action is fetched in full with approval.get and checked against its digest.",
+  },
+  async run(ctx) {
+    const approvalId = ctx.positionals[0]!;
+    return withDaemon(ctx.paths, async (daemon) => {
+      const { action, digest } = await fetchAction(daemon, approvalId).catch((error) => {
+        throw explain(error);
+      });
+      ctx.out.result(
+        { approval_id: approvalId, action, action_digest: digest },
+        describeAction(approvalId, action, digest),
+      );
+      return EXIT.ok;
+    });
+  },
+};
+
 function answerCommand(decision: "allow" | "deny"): Command {
   const verb = decision === "allow" ? "approve" : "deny";
+  const allow = decision === "allow";
   return {
     spec: {
       name: verb,
-      summary: `${decision === "allow" ? "Allow" : "Deny"} a pending tool call, from the local token.`,
+      summary: `${allow ? "Allow" : "Deny"} a pending tool call, from the local token.`,
       usage: `${verb} [flags] <approval_id>`,
       flags: {
         reason: { type: "string", value: "<text>", description: "Why, recorded on approval_resolved" },
         actor: { type: "string", value: "<name>", description: "Who decided (a claim, recorded and echoed)" },
+        ...(allow
+          ? {
+              yes: {
+                type: "boolean" as const,
+                description: "Allow without asking (required when stdin is not a terminal)",
+              },
+            }
+          : {}),
       },
       positionals: ["approval_id"],
       details:
         "Works only when the daemon runs with --local-approvals; otherwise answer from a paired controller.\n" +
-        "The full action is fetched and checked against its digest, and the answer carries that digest.",
+        "The full action is fetched, checked against its digest and printed first, and the answer carries that digest." +
+        (allow
+          ? "\nOn a terminal it then asks; only y or yes allows. Without a terminal it refuses unless --yes is given."
+          : ""),
     },
     async run(ctx) {
       const approvalId = ctx.positionals[0]!;
@@ -483,6 +537,26 @@ function answerCommand(decision: "allow" | "deny"): Command {
         const { action, digest } = await fetchAction(daemon, approvalId).catch((error) => {
           throw explain(error);
         });
+        if (allow) {
+          // What is being allowed, in full, before anything is sent.
+          const shown = describeAction(approvalId, action, digest);
+          if (ctx.out.json) ctx.out.data({ type: "action", approval_id: approvalId, action, action_digest: digest });
+          else ctx.io.stdout.write(`${shown}\n`);
+          if (ctx.flags.yes !== true) {
+            if (ctx.io.stdin?.isTTY !== true) {
+              throw new CliError(
+                "Refusing to allow without a terminal to confirm on. Read the action above, then pass --yes.",
+                EXIT.usage,
+                "cli.confirmation_required",
+              );
+            }
+            ctx.io.stderr.write("Allow this tool call? [y/N] ");
+            const answer = await readLine(ctx.io.stdin, CONFIRM_TIMEOUT_MS);
+            if (!/^\s*y(es)?\s*$/i.test(answer ?? "")) {
+              throw new CliError(`Not allowed; ${approvalId} is still pending.`, EXIT.error, "cli.not_confirmed");
+            }
+          }
+        }
         const answer = await daemon
           .request("approval.respond", {
             approval_id: approvalId,
@@ -502,10 +576,7 @@ function answerCommand(decision: "allow" | "deny"): Command {
             }
             throw explain(error);
           });
-        ctx.out.result(
-          { ...answer, action },
-          `${decision === "allow" ? "Allowed" : "Denied"} ${approvalId} (${action.tool_name}).`,
-        );
+        ctx.out.result({ ...answer, action }, `${allow ? "Allowed" : "Denied"} ${approvalId} (${action.tool_name}).`);
         return EXIT.ok;
       });
     },
