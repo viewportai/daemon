@@ -55,7 +55,7 @@ jobs:
         env:
           VIEWPORT_REQUIRE_SANDBOX: "1"
         run: |
-          corepack pnpm exec vitest run test/sandbox --reporter=default --reporter=json --outputFile=sandbox-results.json
+          corepack pnpm exec vitest run test/sandbox --reporter=verbose --reporter=json --outputFile=sandbox-results.json
           node -e '
             const r = require("./sandbox-results.json");
             // Nothing in test/sandbox may skip under bwrap. The one exception is a test named "macOS: ...", which
@@ -81,7 +81,7 @@ jobs:
           '
 
       - name: Full suite under bwrap
-        run: corepack pnpm exec vitest run
+        run: corepack pnpm exec vitest run --reporter=verbose
 
   # macOS minutes bill at 10x while this repo is private, so this job is lean: push to main and workflow_dispatch
   # only (no pull_request), one Node version, cached dependencies, only test/sandbox. macOS minutes are free once the
@@ -127,7 +127,7 @@ jobs:
         env:
           VIEWPORT_REQUIRE_SANDBOX: "1"
         run: |
-          corepack pnpm exec vitest run test/sandbox --maxWorkers=4 --reporter=default --reporter=json --outputFile=sandbox-results.json
+          corepack pnpm exec vitest run test/sandbox --maxWorkers=4 --reporter=verbose --reporter=json --outputFile=sandbox-results.json
           node -e '
             const r = require("./sandbox-results.json");
             // Nothing in test/sandbox may skip under sandbox-exec. The one exception is a test named "Linux: ...",

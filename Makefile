@@ -24,8 +24,9 @@ types:
 schemas:
 	$(PNPM) exec tsx scripts/gen-schemas.ts
 
+# VITEST_FLAGS: extra vitest options (CI passes --reporter=verbose so every test shows by title).
 test:
-	$(PNPM) exec vitest run --coverage
+	$(PNPM) exec vitest run --coverage $(VITEST_FLAGS)
 
 build:
 	$(PNPM) exec tsup

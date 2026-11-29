@@ -58,7 +58,7 @@ jobs:
           fi
 
       - name: make check
-        run: make check
+        run: make check VITEST_FLAGS=--reporter=verbose
 
       # The built package installed from its tarball into a fresh project: a session starts with the project as its
       # default cwd, and a sandboxed command cannot write node_modules/@viewportai/daemon/dist (bwrap is set up above).
