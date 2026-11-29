@@ -598,6 +598,14 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const homesAll = unique([...homes.map((h) => path.resolve(h)), ...homes.map(real)]);
   const roots = unique([...denied, ...protectedReal, ...denyLexical, ...protectLexical, ...selfForms]);
   const selfAll = unique([...selfForms, ...selfCode, ...uniqueReal(selfCode, realpath)]);
+  // Other daemons' homes from the registry, apart from every fixed deny root (this daemon's own home among them): a
+  // session cwd may contain one. Reads stay denied, and renaming the cwd or any dir between it and the home is
+  // denied like every ancestor of a deny root (macOS: literal write denies; Linux: the home is a mount point, and a
+  // mount moves with its parent). Without this, every directory that ever held a daemon home (/tmp, ~/projects)
+  // would be refused as a cwd forever.
+  const registryHomes = unique((options.daemonHomes ?? []).map((h) => real(h)));
+  const fixedDenied = denied.filter((d) => !registryHomes.includes(d));
+  const registryOnly = registryHomes.filter((h) => !fixedDenied.some((f) => within(h, f) || within(f, h)));
   // `~/.viewport` holds the daemons' homes and the runners' state dirs. A session's cwd or an allowWrite entry there
   // could replace a runner's state dir with a symlink; runner state itself lives there.
   const viewportRoots = unique(homes.flatMap((h) => [path.join(h, ".viewport"), path.join(real(h), ".viewport")]));
@@ -630,8 +638,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
    * Why `p` cannot be writable, or undefined when it can. `strict` (cwd, allowWrite) also refuses `~/.viewport`.
    * `cwd`: a session cwd may contain the daemon's package (a project that installed it: its code paths stay
    * read-only per spawn); `"listed"` (the owner listed it in allowCwd) also allows the package root and what is
-   * inside it, never a path
-   * inside its code paths.
+   * inside it, never a path inside its code paths. A cwd may also contain another daemon's registered home (never
+   * be inside one).
    */
   const refusal = (p: string, strict = true, cwd?: "cwd" | "listed"): string | undefined => {
     const all = strict ? strictRoots : roots;
@@ -640,7 +648,9 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       if (homesAll.includes(form)) return "it is your home directory";
       const inside = all.find((r) => within(form, r) && !(cwd === "listed" && selfForms.includes(r)));
       if (inside) return `it is inside ${describe(inside)}`;
-      const contains = all.find((r) => within(r, form) && !(cwd && selfAll.includes(r)));
+      const contains = all.find(
+        (r) => within(r, form) && !(cwd && (selfAll.includes(r) || registryOnly.includes(r))),
+      );
       if (contains) return `it contains ${describe(contains)}`;
       const cache = cacheRoots.find((c) => within(c, form));
       if (cache) return `it is or contains ${cache}, which holds toolchain code and config`;

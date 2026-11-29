@@ -27,7 +27,7 @@ import type {
   RunnerOptions,
   RunnerProcess,
 } from "./runners/types.js";
-import { daemonHomesDir, readDaemonHomes, registerDaemonHome } from "./sandbox/daemon-homes.js";
+import { daemonHomesDir, liveDaemonHomes, readDaemonHomes, registerDaemonHome } from "./sandbox/daemon-homes.js";
 import { type Sandbox, type SandboxConfig, type SandboxOptions, sandboxFor } from "./sandbox/index.js";
 import { Session, type SessionControl, type SessionResult, sessionEnded } from "./session.js";
 import { SessionCore } from "./session-core.js";
@@ -124,8 +124,8 @@ export interface Supervisor {
    */
   registerHome(home?: string): Promise<void>;
   /**
-   * The registered daemon homes as of the last read (every session start re-reads the registry and denies any
-   * new one to children spawned from then on). Real paths.
+   * The registered daemon homes that existed at the last read (every session start re-reads the registry and
+   * denies any new one to children spawned from then on). Real paths.
    */
   readonly daemonHomes: readonly string[];
   /** Stop every session, then release the store. */
@@ -267,12 +267,13 @@ class SupervisorImpl implements Supervisor, SessionControl {
   }
 
   /**
-   * Re-read the registry and deny every home in it (alive or not) from the next spawn on. Fails closed: a registry
-   * that cannot be trusted throws, so no session starts. Skipped with child isolation off (nothing is denied).
+   * Re-read the registry and deny every home in it that exists now (a directory of this user) from the next spawn
+   * on. Fails closed: a registry that cannot be trusted throws, so no session starts. Skipped with child isolation
+   * off (nothing is denied).
    */
   #refreshDaemonHomes(): void {
     if (this.#sandboxOptions.childIsolation === "none") return;
-    const homes = readDaemonHomes(this.#registryDir);
+    const homes = liveDaemonHomes(readDaemonHomes(this.#registryDir));
     this.#daemonHomes = homes;
     const current = this.#sandboxOptions.daemonHomes ?? [];
     if (homes.length === current.length && homes.every((h, i) => h === current[i])) return;

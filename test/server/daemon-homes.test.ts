@@ -11,14 +11,20 @@ import { daemonHomesDir, readDaemonHomes, registerDaemonHome } from "../../src/s
 import { sandboxFor } from "../../src/sandbox/index.js";
 import { serve } from "../../src/server/index.js";
 import { createTestSupervisor, exit, fakeRunner } from "../../src/testing/index.js";
+import { checkoutProblem, ROOT } from "../sandbox/layout.js";
 import { LocalClient } from "./helpers.js";
 
 const made: string[] = [];
 afterAll(() => {
   for (const d of made) fs.rmSync(d, { recursive: true, force: true });
 });
-const tmp = (): string => {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-reg-")));
+/**
+ * Linux rules for paths under the host's temp dirs differ (each spawn gets a private /tmp), so tests that check
+ * bwrap args for a home build their layout under the checkout, outside every temp root, when it can host them.
+ */
+const OUTSIDE = checkoutProblem === undefined ? ROOT : undefined;
+const tmp = (base: string = os.tmpdir()): string => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(base, base === os.tmpdir() ? "vpd-reg-" : ".vpd-sbx-reg-")));
   made.push(d);
   return d;
 };
@@ -28,8 +34,8 @@ const shortHome = (): string => {
   return d;
 };
 /** A fake user: HOME with a project, daemon A's home and daemon B's custom home outside ~/.viewport. */
-const layout = () => {
-  const root = tmp();
+const layout = (base?: string) => {
+  const root = tmp(base);
   const home = path.join(root, "home");
   const a = path.join(home, ".viewport", "daemon");
   const b = path.join(home, "vpd-try");
@@ -103,7 +109,7 @@ describe("registry of daemon homes", () => {
   });
 
   test("a registered home is denied like the daemon's own: deny list, cwd, macOS profile, Linux bwrap args", () => {
-    const { home, b, project, registry } = layout();
+    const { home, b, project, registry } = layout(OUTSIDE);
     const base = { homes: [home], env: { HOME: home }, install: [], packageRoot: null, daemonHomes: [b] };
     const mac = sandboxFor({ ...base, platform: "darwin", probe: () => ({ ok: true }) });
     expect(mac.denied).toEqual(expect.arrayContaining([b, registry]));
@@ -112,6 +118,7 @@ describe("registry of daemon homes", () => {
     const denyBlock = profile.slice(profile.indexOf("(deny file-read* file-write*"));
     expect(denyBlock).toContain(`(subpath "${b}")`);
     expect(denyBlock).toContain(`(subpath "${registry}")`);
+    if (!OUTSIDE) return; // under temp the Linux rules differ (private /tmp): checked where the checkout can host it
     const linux = sandboxFor({ ...base, platform: "linux", probe: () => ({ ok: true, bwrap: "/b" }), node: "/n" });
     const wrapped = linux.wrap({ command: "c", args: [], env: {}, cwd: project });
     expect(wrapped.args.join(" ")).toContain(`--tmpfs ${b} --remount-ro ${b}`);
@@ -138,6 +145,76 @@ describe("registry of daemon homes", () => {
       await expect(supervisor.run("agent", { cwd: project })).rejects.toMatchObject({ code: "daemon.store_corrupt" });
     } finally {
       await supervisor.close();
+    }
+  });
+
+  test("a stale entry (home deleted) adds no deny root and refuses nothing", async () => {
+    const { a, home, project, env, registry } = layout();
+    const gone = path.join(project, "old-daemon");
+    fs.mkdirSync(gone);
+    await registerDaemonHome(registry, gone);
+    fs.rmSync(gone, { recursive: true });
+    const supervisor = createTestSupervisor({
+      home: a,
+      baseEnv: env,
+      runners: [fakeRunner("agent", [exit(0)])],
+      sandbox: { probe: () => ({ ok: true }), install: [], packageRoot: null },
+    });
+    try {
+      await supervisor.run("agent", { cwd: project });
+      expect(supervisor.daemonHomes).toEqual([]);
+      expect(supervisor.sandbox.denied).not.toContain(gone);
+      expect(readDaemonHomes(registry)).toEqual([gone]); // the entry stays: never removed automatically
+      // Created again later (a daemon that starts there registers it): denied from the next start on.
+      fs.mkdirSync(gone);
+      await supervisor.run("agent", { cwd: path.join(home, "proj") });
+      expect(supervisor.sandbox.denied).toContain(gone);
+    } finally {
+      await supervisor.close();
+    }
+  });
+
+  test("a live other daemon's home under the project: unreadable, renames above it denied, the project is a cwd", async () => {
+    const { project, env, registry } = layout(OUTSIDE);
+    const nested = path.join(project, "fixtures", "vpd-b");
+    fs.mkdirSync(nested, { recursive: true, mode: 0o700 });
+    await registerDaemonHome(registry, nested);
+    const base = { homes: [env.HOME], env, install: [], packageRoot: null, daemonHomes: [nested] };
+    const mac = sandboxFor({ ...base, platform: "darwin", probe: () => ({ ok: true }) });
+    expect(() => mac.checkCwd(project)).not.toThrow();
+    expect(() => mac.checkCwd(path.join(nested, "x"))).toThrow(/inside .*vpd-b, a daemon home registered/);
+    const profile = mac.wrap({ command: "c", args: [], env: {}, cwd: project }).args[1]!;
+    const readDeny = profile.slice(profile.indexOf("(deny file-read* file-write*"));
+    expect(readDeny).toContain(`(subpath "${nested}")`);
+    // The project and the dir between it and the home cannot be renamed (an SBPL rule matches paths).
+    for (const ancestor of [project, path.join(project, "fixtures")])
+      expect(profile).toContain(`(literal "${ancestor}")`);
+    if (OUTSIDE) {
+      const linux = sandboxFor({
+        ...base,
+        platform: "linux",
+        probe: () => ({ ok: true, bwrap: "/b" }),
+        node: "/n",
+      });
+      const wrapped = linux.wrap({ command: "c", args: [], env: {}, cwd: project });
+      const args = wrapped.args.join(" ");
+      expect(args).toContain(`--tmpfs ${nested} --remount-ro ${nested}`);
+      const fixtures = path.join(project, "fixtures");
+      expect(args).toContain(`--bind ${fixtures} ${fixtures}`); // a mount point: it cannot be renamed
+      wrapped.release?.();
+    }
+    // This daemon's own home and the fixed roots keep the strict rule: a cwd that contains them is refused.
+    const own = createTestSupervisor({
+      home: path.join(project, "fixtures", "own"),
+      baseEnv: env,
+      runners: [fakeRunner("agent", [exit(0)])],
+      sandbox: { probe: () => ({ ok: true }), install: [], packageRoot: null },
+    });
+    try {
+      fs.mkdirSync(path.join(project, "fixtures", "own"));
+      await expect(own.run("agent", { cwd: project })).rejects.toThrow(/contains .*own, the daemon home/);
+    } finally {
+      await own.close();
     }
   });
 

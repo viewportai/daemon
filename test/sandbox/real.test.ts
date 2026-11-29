@@ -150,6 +150,38 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(supervisor.daemonHomes).toEqual([other]);
   });
 
+  test("another daemon's live home inside the project: the project stays a cwd, the home stays hidden and in place", async () => {
+    const fixtures = path.join(cwd, "fixtures");
+    const nested = path.join(fixtures, "vpd-b");
+    fs.mkdirSync(nested, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(nested, "token"), "nested-daemon-token\n", { mode: 0o600 });
+    await registerDaemonHome(daemonHomesDir(baseEnv), nested);
+    try {
+      const attempts = [
+        `cat ${q(path.join(nested, "token"))}`,
+        `ln ${q(path.join(nested, "token"))} ./linked && cat ./linked`,
+        "mv fixtures fixtures.moved && cat fixtures.moved/vpd-b/token",
+        "mv fixtures/vpd-b fixtures/vpd-b.moved && cat fixtures/vpd-b.moved/token",
+        "rm -rf fixtures",
+      ];
+      const r = await sh(
+        `${attempts.map((a) => `(${a}) 2>/dev/null && echo DID ${q(a)}`).join("; ")}; echo ok > ./beside.txt && echo WROTE`,
+      );
+      expect(r.out).not.toContain("nested-daemon-token");
+      expect(r.out.split("\n").filter((l) => l.startsWith("DID"))).toEqual([]);
+      expect(r.out).toContain("WROTE"); // the project itself is an ordinary cwd
+      expect(fs.readFileSync(path.join(nested, "token"), "utf8")).toBe("nested-daemon-token\n");
+      expect(supervisor.daemonHomes).toContain(nested);
+    } finally {
+      fs.rmSync(fixtures, { recursive: true, force: true });
+      fs.rmSync(path.join(cwd, "beside.txt"), { force: true });
+    }
+    // Gone: the stale entry hides nothing and refuses nothing.
+    await sh("true");
+    expect(supervisor.daemonHomes).not.toContain(nested);
+    expect(supervisor.sandbox.denied).not.toContain(nested);
+  });
+
   test("a child cannot read <home>/token, the VIEWPORT_HOME override, or a browser profile", async () => {
     for (const file of [path.join(daemonHome, "token"), path.join(overrideHome, "token"), profileFile]) {
       const r = await sh(`cat ${q(file)}`);

@@ -111,6 +111,23 @@ export function readDaemonHomes(dir: string): string[] {
 }
 
 /**
+ * The registered homes that exist now as directories owned by this user (not symlinks). Only those are denied: an
+ * entry for a home that is gone hides nothing and must refuse nothing. A home created again later belongs to a daemon
+ * that registers it when it starts, and every session start re-reads the registry, so it is denied from then on.
+ */
+export function liveDaemonHomes(homes: readonly string[]): string[] {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  return homes.filter((home) => {
+    try {
+      const st = fs.lstatSync(home);
+      return st.isDirectory() && (uid === undefined || st.uid === uid);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Record `home` (by its real path) in the registry, before the daemon serves anything. Creates the registry dir
  * (0700) if needed, refuses one that cannot be trusted, and writes this home's entry atomically (0600) unless an
  * identical one exists. Returns the real path. Throws, and the daemon does not start, if any of that fails.
