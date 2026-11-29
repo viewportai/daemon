@@ -6,7 +6,10 @@ server, viewer client, relay client and CLI. The wire contract it implements is
 
 ## Setup
 
-Requirements: Node 22 or later, pnpm through corepack (the version is pinned in `package.json`). On Linux, the
+Requirements: Node 22.18 or later, pnpm through corepack (the version is pinned in `package.json`). Older Node 22
+releases bundle a corepack with outdated npm signing keys ("Cannot find matching keyid"), and tsup and vitest need
+22.18. The published package itself supports Node 22.0 and later (`engines`); the CI `runtime-floor` job runs the
+built package and the examples on 22.0.0. On Linux, the
 sandbox tests need bubblewrap (`sudo apt-get install -y bubblewrap`; on Ubuntu 23.10 and later also
 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`). macOS needs nothing extra.
 

@@ -1,7 +1,9 @@
 /**
  * `make examples`: run every `examples/ts/<name>/main.ts` end to end, one process each, through tsx with
  * `examples/tsconfig.json` (which maps the package's public entry points to `src/`). Fails on any non-zero exit
- * or on an example that runs longer than the timeout. Pass names to run a subset.
+ * or on an example that runs longer than the timeout. Pass names to run a subset. `--dist` runs them against the
+ * built package instead (`examples/tsconfig.dist.json`, after tsup): the CI floor job uses it on the oldest Node the
+ * package supports, where the build tools themselves do not run.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -19,7 +21,7 @@ const TIMEOUT_MS = 60_000;
 // reach of the timeout's group kill) carries that path in its argv: it is killed and the example fails.
 function run(name: string, tmp: string): Promise<{ code: number | null; output: string; timedOut: boolean }> {
   return new Promise((resolve) => {
-    const child = spawn(TSX, ["--tsconfig", "examples/tsconfig.json", path.join("examples", "ts", name, "main.ts")], {
+    const child = spawn(TSX, ["--tsconfig", TSCONFIG, path.join("examples", "ts", name, "main.ts")], {
       cwd: ROOT,
       detached: true, // its own process group, so a timeout kills tsx and the node child together
       env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" },
@@ -49,7 +51,9 @@ const all = fs
   .filter((d) => d.isDirectory() && fs.existsSync(path.join(EXAMPLES, d.name, "main.ts")))
   .map((d) => d.name)
   .sort();
-const wanted = process.argv.slice(2);
+const dist = process.argv.includes("--dist");
+const TSCONFIG = dist ? "examples/tsconfig.dist.json" : "examples/tsconfig.json";
+const wanted = process.argv.slice(2).filter((a) => a !== "--dist");
 const names = wanted.length > 0 ? all.filter((n) => wanted.includes(n)) : all;
 if (names.length === 0) {
   console.error(`examples: nothing matches ${wanted.join(", ")}`);

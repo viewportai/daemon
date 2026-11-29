@@ -15,7 +15,7 @@ Status: v0.1, unreleased. The CLI, the library, the server, the viewer client an
 
 ## Install
 
-Packages are not on npm yet; install from source:
+Packages are not on npm yet; install from source with Node 22.18 or later (check with `node --version`):
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -31,7 +31,10 @@ The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` (a dev depe
 This rebuild will ship as `@viewportai/daemon` 0.32.0. Versions 0.31.x on npm are the earlier codebase with a
 different protocol.
 
-Node 22 or later. On Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to ignore.
+Building needs Node 22.18 or later: older Node 22 releases bundle a corepack whose npm signing keys are out of date
+(`corepack pnpm install` fails with "Cannot find matching keyid"), and the build tools require 22.18. The built
+package runs on Node 22.0 or later. On Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to
+ignore.
 
 ## CLI
 

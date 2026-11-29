@@ -54,3 +54,47 @@ jobs:
 
       - name: Security audit
         run: pnpm audit --audit-level=high
+
+  # engines.node is ">=22", but the build and test tools need Node 22.18 (tsup, vitest), and corepack before Node
+  # 22.14 has outdated npm signing keys. This job keeps the runtime floor honest: build on current Node 22, then run
+  # the built package (dist smoke and every example against dist/) on Node 22.0.0, with a current corepack first.
+  runtime-floor:
+    name: Runtime floor (Node 22.0.0, built package)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies and build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsup
+
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.0.0
+
+      - name: Current corepack (the one bundled with 22.0.0 cannot verify pnpm)
+        run: |
+          npm install -g corepack@0.36.0
+          node --version
+          corepack pnpm --version
+
+      - name: Built package on the runtime floor
+        run: |
+          node scripts/dist-smoke.mjs
+          node node_modules/tsx/dist/cli.mjs scripts/run-examples.ts --dist

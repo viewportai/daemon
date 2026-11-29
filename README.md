@@ -76,7 +76,7 @@ sandbox by default (see [Security](#security)).
 
 ## Install
 
-Packages are not on npm yet; install from source:
+Packages are not on npm yet; install from source with Node 22.18 or later (check with `node --version`):
 
 ```bash
 git clone https://github.com/viewportai/daemon.git
@@ -86,8 +86,10 @@ corepack pnpm exec tsup                 # builds dist/, including the CLI at dis
 node dist/cli/bin.js --help
 ```
 
-Node 22 or later (on Node 22, WebCrypto X25519 prints an `ExperimentalWarning`; it is safe to ignore). macOS needs
-nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
+Building needs Node 22.18 or later: older Node 22 releases bundle a corepack whose npm signing keys are out of date
+(`corepack pnpm install` fails with "Cannot find matching keyid"), and the build tools require 22.18. The built
+package runs on Node 22.0 or later; CI checks that floor. On Node 22, WebCrypto X25519 prints an
+`ExperimentalWarning`; it is safe to ignore. macOS needs nothing else. Linux needs bubblewrap (`sudo apt-get install -y bubblewrap`); without it the daemon fails closed and
 `viewport-daemon doctor` prints the fix. The `claude-code` runner also needs `@anthropic-ai/claude-agent-sdk` and a
 token; the examples do not.
 
@@ -233,7 +235,8 @@ PTY spawn.
   (never re-run), and the viewer resumes the agent's conversation with an idempotent start:
   [`crash-recovery`](examples/ts/crash-recovery/main.ts).
 
-Each example runs end to end in `make check` (which the CI workflow runs on Node 22 and 24), keyless, on loopback.
+Each example runs end to end in `make check` (which the CI workflow runs on Node 22 and 24, and against the built
+package on Node 22.0.0), keyless, on loopback.
 
 ## Security
 

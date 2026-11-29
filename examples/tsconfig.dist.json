@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@viewportai/daemon": ["../dist/index.js"],
+      "@viewportai/daemon/client": ["../dist/client/index.js"],
+      "@viewportai/daemon/relay": ["../dist/relay/index.js"],
+      "@viewportai/daemon/server": ["../dist/server/index.js"],
+      "@viewportai/daemon/testing": ["../dist/testing/index.js"]
+    }
+  }
+}
