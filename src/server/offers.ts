@@ -68,7 +68,7 @@ export class OfferStore {
     }
   }
 
-  /** A new offer. `ttlMs` defaults to 10 minutes and must be within 30 s to 1 h (wire 3.3). */
+  /** A new offer. `role` defaults to `viewer`; `ttlMs` defaults to 10 minutes and must be within 30 s to 1 h (wire 3.3). */
   create(options: { role?: PeerRole; ttlMs?: number } = {}): Offer {
     const ttl = options.ttlMs ?? DEFAULT_PAIR_TTL_MS;
     if (!Number.isInteger(ttl) || ttl < MIN_PAIR_TTL_MS || ttl > MAX_PAIR_TTL_MS) {
@@ -80,7 +80,7 @@ export class OfferStore {
     const offer: Offer = {
       offerId: this.#o.ids.next("off"),
       secret,
-      role: options.role ?? "controller",
+      role: options.role ?? "viewer", // watch-only unless control is asked for by name
       createdAt: now,
       expiresAt: now + ttl,
     };

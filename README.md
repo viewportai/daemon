@@ -159,6 +159,7 @@ CLI's own output:
    $ viewport-daemon stop ses_01M8FA6REV8B42G3MAC70GSHV9
    ses_01M8FA6REV8B42G3MAC70GSHV9 stopped
    $ viewport-daemon pair --role viewer
+   Role: VIEWER (watch only: reads sessions and events, cannot start, control or approve)
    viewport://pair#v=1&k=<daemon key>&o=off_...&s=<secret>&d=ws%3A%2F%2F127.0.0.1%3A57038%2Fv1%2Fconnect&n=demo
    Single use, viewer, expires 2026-11-27 15:22:34. Treat it like a password.
    Waiting for a viewer to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
@@ -176,8 +177,9 @@ examples: 1/1 passed
 ```
 
 The `claude-code` warning is expected without a token; the example uses only the `command` runner.
-`viewport-daemon pair` prints a single-use link for a viewer: `viewport://pair#...` by default (paste it into
-Console), or a Console page with `--console <url>`. The part after `#` carries everything a viewer
+`viewport-daemon pair` prints a single-use, watch-only link (`viewer`): `viewport://pair#...` by default (paste it
+into Console), or a Console page with `--console <url>`. `--role controller` makes a link that grants full control
+(start sessions, send input, answer approvals); the command prints the role first, so check it before you share. The part after `#` carries everything a viewer
 needs, so any viewer client can redeem it. Here the script redeems it with `pair()` from `@viewportai/daemon/client`, as the
 [`pair-direct`](examples/ts/pair-direct/main.ts) example does.
 

@@ -72,7 +72,7 @@ A connection has one role, fixed when it is authenticated.
 | Role | Granted to | May |
 |---|---|---|
 | `viewer` | Peers paired with `--role viewer` | `hello`, `sessions.list`, `session.subscribe`, `session.unsubscribe`, `session.events`, `approval.get`, `peer.leave`, `ping` |
-| `controller` | Peers paired with `--role controller` (default) | Everything a viewer may, plus `session.start`, `session.input`, `session.resize`, `session.interrupt`, `session.stop`, `approval.respond` |
+| `controller` | Peers paired with `--role controller` | Everything a viewer may, plus `session.start`, `session.input`, `session.resize`, `session.interrupt`, `session.stop`, `approval.respond` |
 | `owner` | The local token only | Everything a controller may except `approval.respond` and `peer.leave`, plus `pair.offer`, `pair.confirm`, `peers.list`, `peers.revoke` |
 
 A request outside the role fails with `daemon.forbidden`. The connection stays open.
@@ -97,7 +97,7 @@ whose keys children cannot read (section 7). `peer.leave` is for peers only, sin
 | `session.stop` | `session_id`, `grace_ms?` (default 2000) | `{ session: SessionInfo }` once stopped | controller |
 | `approval.respond` | `approval_id`, `decision: "allow" \| "deny"`, `reason?`, `updated_input?`, `actor?`, `action_digest` (required to allow) | `{ approval_id, decision, resolved_by }` | controller |
 | `approval.get` | `approval_id`, `offset?` (bytes, default 0) | `{ approval_id, action_digest, total_bytes, offset, chunk_b64, more }`: the full action, in chunks (3.8) | viewer |
-| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?`, `watch?`, `confirm?`, `console_home?` (local socket only) | `{ offer_id, link, expires_at }` | owner |
+| `pair.offer` | `role?` (default `viewer`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?`, `watch?`, `confirm?`, `console_home?` (local socket only) | `{ offer_id, link, expires_at }` | owner |
 | `pair.confirm` | `offer_id`, `peer_id`, `confirmed: boolean` | `{}`; fails with `daemon.pair_offer_invalid` when this connection has no such question open | owner |
 | `peers.list` | none | `{ peers: PeerInfo[] }` | owner |
 | `peers.revoke` | `peer_id` | `{}` and every open channel of that peer is closed | owner |

@@ -41,6 +41,10 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
   session could plant `agents/x.md` with `permissionMode: acceptEdits`, and a later session's dispatch of that
   subagent edited files with no approval. This also closes the known limit where a controller's `allowedTools`
   re-enabled `allowed-tools` grants in skills a session had written.
+- Pairing is watch-only unless control is asked for: `viewport-daemon pair` makes a `viewer` link by default
+  (`--role controller` for control) and prints the role and what it grants before the link, and `pair.offer` and
+  `server.pair()` without `role` now offer `viewer`, not `controller`. Pass `role: "controller"` where a paired
+  client starts sessions or answers approvals.
 - `viewport-daemon approve` prints the full action first, then asks on a terminal (only `y` or `yes` allows) and
   refuses without one unless `--yes` is given. New: `viewport-daemon approval show <id>`.
 

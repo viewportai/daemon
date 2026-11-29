@@ -50,13 +50,25 @@ export function readLine(
 
 const ROLES = new Set(["viewer", "controller"]);
 
+/** What each role may do, printed with every link so nobody shares control by accident. */
+const ROLE_LINE: Record<"viewer" | "controller", string> = {
+  viewer: "Role: VIEWER (watch only: reads sessions and events, cannot start, control or approve)",
+  controller:
+    "Role: CONTROLLER (full control: starts sessions, sends input, stops them and answers approvals). " +
+    "Share this link only with someone you would let run commands on this machine.",
+};
+
 export const pairCommand: Command = {
   spec: {
     name: "pair",
-    summary: "Create a single-use pairing link and wait until a viewer pairs with it.",
+    summary: "Create a single-use pairing link (watch-only unless --role controller) and wait until a peer pairs.",
     usage: "pair [flags]",
     flags: {
-      role: { type: "string", value: "<viewer|controller>", description: "Role of the new peer (default controller)" },
+      role: {
+        type: "string",
+        value: "<viewer|controller>",
+        description: "Role of the new peer (default viewer; controller may start sessions and answer approvals)",
+      },
       ttl: { type: "string", value: "<duration>", description: "How long the link works: 30s to 60m (default 10m)" },
       relay: {
         type: "string",
@@ -79,8 +91,10 @@ export const pairCommand: Command = {
   },
   async run(ctx) {
     const { io, out } = ctx;
-    const role = str(ctx, "role");
-    if (role !== undefined && !ROLES.has(role)) throw usage("--role must be viewer or controller.");
+    const roleFlag = str(ctx, "role");
+    if (roleFlag !== undefined && !ROLES.has(roleFlag)) throw usage("--role must be viewer or controller.");
+    // Watch-only unless control is asked for by name; sent explicitly, whatever the daemon's own default is.
+    const role = (roleFlag ?? "viewer") as "viewer" | "controller";
     const ttl = str(ctx, "ttl");
     const ttlMs = ttl === undefined ? undefined : parseDuration(ttl, "ttl");
     if (ttlMs !== undefined && (ttlMs < MIN_PAIR_TTL_MS || ttlMs > MAX_PAIR_TTL_MS)) {
@@ -97,7 +111,7 @@ export const pairCommand: Command = {
     const direct = str(ctx, "direct");
     const name = str(ctx, "name");
     const fields: Fields<"pair.offer"> = {
-      ...(role ? { role: role as "viewer" | "controller" } : {}),
+      role,
       ...(ttlMs !== undefined ? { ttl_ms: ttlMs } : {}),
       ...(relay ? { relay_url: relay } : {}),
       ...(direct ? { direct_url: direct } : {}),
@@ -141,10 +155,11 @@ export const pairCommand: Command = {
         throw error;
       });
       const link = consoleUrl ? rebaseLink(offer.link, consoleUrl) : offer.link;
-      const shownRole = role ?? "controller";
+      const shownRole = role;
       if (out.json) {
         out.data({ type: "offer", offer_id: offer.offer_id, link, expires_at: offer.expires_at, role: shownRole });
       } else {
+        io.stderr.write(`${ROLE_LINE[role]}\n`);
         io.stdout.write(`${link}\n`);
         io.stderr.write(`Single use, ${shownRole}, expires ${when(offer.expires_at)}. Treat it like a password.\n`);
       }

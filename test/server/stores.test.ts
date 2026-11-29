@@ -26,14 +26,15 @@ describe("OfferStore (wire 5.2)", () => {
   test("defaults, limits, and a 32-byte secret", () => {
     const store = make();
     const offer = store.create();
-    expect(offer).toMatchObject({ offerId: expect.stringMatching(/^off_/), role: "controller" });
+    // A link shared to watch must not hand out control: an offer without a role is a viewer's.
+    expect(offer).toMatchObject({ offerId: expect.stringMatching(/^off_/), role: "viewer" });
     expect(offer.secret.byteLength).toBe(32);
     expect(offer.expiresAt - offer.createdAt).toBe(600_000);
     expect(() => store.create({ ttlMs: 29_999 })).toThrow(expect.objectContaining({ code: "daemon.invalid_request" }));
     expect(() => store.create({ ttlMs: 3_600_001 })).toThrow(
       expect.objectContaining({ code: "daemon.invalid_request" }),
     );
-    expect(store.create({ role: "viewer", ttlMs: 30_000 }).role).toBe("viewer");
+    expect(store.create({ role: "controller", ttlMs: 30_000 }).role).toBe("controller");
     expect(() =>
       new OfferStore({ clock: new FakeClock(), ids: new SequentialIds(), random: () => new Uint8Array(3) }).create(),
     ).toThrow();

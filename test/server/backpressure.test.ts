@@ -98,7 +98,7 @@ describe("backpressure end to end", () => {
     server = await serve(supervisor, { direct: { port: 0 }, backpressure: { pauseAt: 1000, resumeBelow: 100 } });
     const pressure = { bytes: 0 };
     const v = await viewer();
-    const offer = await server.pair();
+    const offer = await server.pair({ role: "controller" });
     const client = await pair(offer.link, {
       identity: v.identity,
       store: v.store,
@@ -151,7 +151,7 @@ describe("backpressure end to end", () => {
     server = await serve(supervisor, { direct: { port: 0 } });
     const pressure = { bytes: 0 };
     const v = await viewer();
-    const client = await pair((await server.pair()).link, {
+    const client = await pair((await server.pair({ role: "controller" })).link, {
       identity: v.identity,
       store: v.store,
       transports: () => [

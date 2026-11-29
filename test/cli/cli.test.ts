@@ -400,17 +400,35 @@ describe("pairing", () => {
     await expect(connect(daemon.ready.daemon_id as string, v)).rejects.toThrow();
   });
 
-  test("pair (human): link on stdout, 'Paired with <name> (<role>)'", async () => {
+  test("pair (human): watch-only by default, the role printed first; link on stdout, 'Paired with <name> (<role>)'", async () => {
     const t = terminal();
     const pairing = run(["pair", "--name", "studio"], t);
     await until(() => t.stdout().includes("#v=1"));
     const link = t.stdout().trim();
     expect(link).toContain("n=studio");
+    expect(t.stderr()).toMatch(/^Role: VIEWER \(watch only/);
     const client = await pair(link, { ...(await viewer()), name: "laptop" });
     const ran = await pairing;
     expect(ran.code).toBe(0);
-    expect(ran.out).toContain("Paired with laptop (controller)");
+    expect(ran.out).toContain("Paired with laptop (viewer)");
     client.close();
+  });
+
+  test("pair --role controller: control is explicit, and the output says what it grants", async () => {
+    const t = terminal();
+    const pairing = run(["pair", "--role", "controller"], t);
+    await until(() => t.stdout().includes("#v=1"));
+    expect(t.stderr()).toMatch(
+      /^Role: CONTROLLER \(full control: starts sessions, sends input, stops them and answers/,
+    );
+    expect(t.stderr()).toContain("Share this link only with someone you would let run commands on this machine.");
+    const client = await pair(t.stdout().trim(), { ...(await viewer()), name: "desk" });
+    const ran = await pairing;
+    expect(ran.code).toBe(0);
+    expect(ran.out).toContain("Paired with desk (controller)");
+    client.close();
+    const json = await run(["pair", "--json", "--no-wait"]);
+    expect(json.json[0]).toMatchObject({ type: "offer", role: "viewer" });
   });
 
   test("pair --console rebases the link; --no-wait prints and exits", async () => {
@@ -439,7 +457,7 @@ describe("pairing", () => {
     const client = await paired;
     const ran = await pairing;
     expect(ran.code).toBe(0);
-    expect(ran.out).toContain("Paired with tablet (controller)");
+    expect(ran.out).toContain("Paired with tablet (viewer)");
     client.close();
   });
 
@@ -456,7 +474,7 @@ describe("pairing", () => {
       offer_id: expect.stringMatching(/^off_/),
       peer_id: expect.stringMatching(/^vpp_/),
       daemon_id: daemon.ready.daemon_id,
-      role: "controller",
+      role: "viewer",
       name: "intruder",
       deadline: expect.any(String),
     });
@@ -520,7 +538,7 @@ describe("pairing", () => {
     const client = await second;
     const ran = await running;
     expect(ran.code).toBe(0);
-    expect(ran.out).toContain("Paired with next (controller)");
+    expect(ran.out).toContain("Paired with next (viewer)");
     client.close();
   });
 
@@ -552,14 +570,14 @@ describe("pairing", () => {
     const stopped = await pairing;
     expect(stopped.code).toBe(EXIT.interrupted);
     expect(stopped.err).toContain("The link stays valid until");
-    expect(stopped.err).toContain("Waiting for a controller to pair");
-    expect(stopped.err).not.toContain("viewer");
+    expect(stopped.err).toContain("Waiting for a viewer to pair");
+    expect(stopped.err).not.toContain("controller");
     // The waiting line names the role the link grants.
-    const vt = terminal();
-    const asViewer = run(["pair", "--role", "viewer"], vt);
-    await until(() => vt.stdout().includes("#v=1"));
-    vt.interrupt();
-    expect((await asViewer).err).toContain("Waiting for a viewer to pair");
+    const ctl = terminal();
+    const asController = run(["pair", "--role", "controller"], ctl);
+    await until(() => ctl.stdout().includes("#v=1"));
+    ctl.interrupt();
+    expect((await asController).err).toContain("Waiting for a controller to pair");
     // With --confirm, Ctrl-C leaves nobody to confirm: the message says the link now refuses viewers.
     const ct = terminal();
     const confirming = run(["pair", "--confirm"], ct);

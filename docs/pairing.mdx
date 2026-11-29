@@ -18,21 +18,25 @@ them.
 ## From the CLI
 
 `viewport-daemon pair` asks the running daemon for a single-use link over the local socket, prints it, and waits until a
-viewer redeems it.
+viewer redeems it. The link is **watch-only (`viewer`) unless you pass `--role controller`**, and the first line the
+command prints names the role and what it grants. A controller link gives whoever opens it control of every
+session: starting commands, sending input and answering approvals. Share one only with someone you would let run
+commands on this machine.
 
 ```bash
-viewport-daemon pair                                       # controller, 10 minutes, every reachable target
-viewport-daemon pair --role viewer --ttl 2m                 # watch-only peer, short-lived link
+viewport-daemon pair                                       # viewer (watch only), 10 minutes, every reachable target
+viewport-daemon pair --role controller --ttl 2m             # full control, short-lived link
 viewport-daemon pair --relay wss://relay.example.com        # offer this relay instead of the default
 viewport-daemon pair --console https://console.example.com  # the same link, opened by another Console
 viewport-daemon pair --confirm                              # compare fingerprints before the peer is stored
 ```
 
 ```text
+Role: VIEWER (watch only: reads sessions and events, cannot start, control or approve)
 viewport://pair#v=1&k=...&o=off_01...&s=...&d=ws%3A%2F%2F127.0.0.1%3A7070%2Fv1%2Fconnect&n=build-box
-Single use, controller, expires 2026-11-25 10:47:00. Treat it like a password.
-Waiting for a controller to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
-Paired with phone (controller)
+Single use, viewer, expires 2026-11-25 10:47:00. Treat it like a password.
+Waiting for a viewer to pair... (Ctrl-C stops waiting; the link stays valid until it expires)
+Paired with phone (viewer)
 ```
 
 `--no-wait` prints the link and exits. With `--json` the steps are JSON lines: `{"type":"offer",...}`, then
@@ -48,7 +52,7 @@ With `--confirm`, the daemon holds the viewer's first request and the CLI shows 
 4. Answer `y` only if every group matches what the viewer shows, within 120 seconds:
 
 ```text
-Pairing request from phone for role controller.
+Pairing request from phone for role viewer.
 Compare every group with what the viewer shows:
   peer   vpp_ b5ws ku77 bqhu i6xc alw5 qq4d 4g
   daemon vpd_ qlnl gku2 5x73 jes2 oyxy ph3p 3u
@@ -76,7 +80,7 @@ If none answers, it fails with `daemon.pair_target_unreachable`.
 
 | Option | Default | Notes |
 |---|---|---|
-| `role` | `controller` | `viewer` may watch and read; `controller` may also start, control and answer approvals |
+| `role` | `viewer` | `viewer` may watch and read; `controller` may also start, control and answer approvals. Pass `controller` explicitly |
 | `ttlMs` | 10 minutes | 30 seconds to 60 minutes |
 | `directUrl`, `relayUrl` | the server's own | override the targets put in the link |
 

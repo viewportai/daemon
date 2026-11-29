@@ -57,7 +57,7 @@ describe("relay (wire 6)", () => {
     const { relay, server, link } = await setup();
     expect(link.state).toEqual({ status: "registered", hub: server.daemon.id });
     expect(relay.stats().hubs).toEqual([server.daemon.id]);
-    const offer = await server.pair();
+    const offer = await server.pair({ role: "controller" });
     const parsed = parsePairLink(offer.link);
     expect(parsed).toMatchObject({ relayUrl: relay.url, relayToken: TOKEN });
     expect(parsed.directUrl).toBeUndefined();
@@ -87,7 +87,10 @@ describe("relay (wire 6)", () => {
     const states: RelayLinkState[] = [];
     const { relay, server, link } = await setup({ states });
     const v = await viewer();
-    const first = await pair((await server.pair()).link, { identity: v.identity, store: v.store });
+    const first = await pair((await server.pair({ role: "controller" })).link, {
+      identity: v.identity,
+      store: v.store,
+    });
     const viewerStates: ConnectionState[] = [];
     const client = keep(
       await connect(server.daemon.id, { identity: v.identity, store: v.store, onState: (s) => viewerStates.push(s) }),
@@ -112,7 +115,9 @@ describe("relay (wire 6)", () => {
   test("two viewers on one hub each get their own channel", async () => {
     const { server } = await setup();
     const [a, b] = [await viewer(), await viewer()];
-    const ca = keep(await pair((await server.pair()).link, { identity: a.identity, store: a.store }));
+    const ca = keep(
+      await pair((await server.pair({ role: "controller" })).link, { identity: a.identity, store: a.store }),
+    );
     const cb = keep(await pair((await server.pair({ role: "viewer" })).link, { identity: b.identity, store: b.store }));
     expect(ca.role).toBe("controller");
     expect(cb.role).toBe("viewer");
@@ -152,7 +157,9 @@ describe("relay (wire 6)", () => {
       details: { close_code: 4001, reject: { code: "relay.unauthorized" } },
     });
     const v = await viewer();
-    await pair((await server.pair()).link, { identity: v.identity, store: v.store }).then((c) => c.close());
+    await pair((await server.pair({ role: "controller" })).link, { identity: v.identity, store: v.store }).then((c) =>
+      c.close(),
+    );
     const record = (await v.store.get(server.daemon.id))!;
     const states: ConnectionState[] = [];
     await expect(
@@ -178,7 +185,10 @@ describe("relay (wire 6)", () => {
     await waitFor(() => link.state.status === "registered", 5_000);
 
     const v = await viewer();
-    const client = await pair((await server.pair()).link, { identity: v.identity, store: v.store });
+    const client = await pair((await server.pair({ role: "controller" })).link, {
+      identity: v.identity,
+      store: v.store,
+    });
     await server.revoke(client.peerId);
     expect(await client.closed).toMatchObject({ code: "daemon.peer_unknown" });
   });

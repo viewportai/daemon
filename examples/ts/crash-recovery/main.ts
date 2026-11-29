@@ -64,7 +64,7 @@ async function startDaemon(port = 0): Promise<{ supervisor: Supervisor; server: 
 
 const first = await startDaemon();
 const viewer = { identity: await createIdentity(), store: memoryPairedDaemonStore() };
-const paired = await pair((await first.server.pair()).link, viewer);
+const paired = await pair((await first.server.pair({ role: "controller" })).link, viewer);
 const daemonId = paired.daemon.id;
 
 // An interactive session (no prompt): one turn, then it waits for more input. It is live when the daemon dies.

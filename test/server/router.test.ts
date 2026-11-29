@@ -732,7 +732,7 @@ describe("local socket (wire 1, 7)", () => {
     );
     expect(server.socketPath).toBeUndefined();
     const v = await viewer();
-    const offer = await server.pair();
+    const offer = await server.pair({ role: "controller" });
     const client = await pair(offer.link, { identity: v.identity, store: v.store });
     client.close();
     const again = await connect(server.daemon.id, { identity: v.identity, store: v.store });

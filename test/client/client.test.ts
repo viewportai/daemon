@@ -40,7 +40,7 @@ beforeEach(async () => {
   });
   server = await serve(supervisor, { direct: { port: 0 }, name: "box" });
   v = await viewer();
-  client = await pair((await server.pair()).link, { identity: v.identity, store: v.store });
+  client = await pair((await server.pair({ role: "controller" })).link, { identity: v.identity, store: v.store });
 });
 
 afterEach(async () => {
@@ -188,7 +188,10 @@ describe("RemoteSession.approve and truncated actions", () => {
     });
     const srv = await serve(sup, { direct: { port: 0 }, name: "box2" });
     const viewer2 = await viewer();
-    const c = await pair((await srv.pair()).link, { identity: viewer2.identity, store: viewer2.store });
+    const c = await pair((await srv.pair({ role: "controller" })).link, {
+      identity: viewer2.identity,
+      store: viewer2.store,
+    });
     try {
       // Watching session.updated only: the pending entry arrives with args: {} and args_truncated.
       const entry = new Promise<{ approval_id: string; action_digest: string; args_truncated?: boolean }>((resolve) => {
@@ -226,7 +229,10 @@ describe("RemoteSession.approve and truncated actions", () => {
     });
     const srv = await serve(sup, { direct: { port: 0 }, name: "box3" });
     const viewer3 = await viewer();
-    const c = await pair((await srv.pair()).link, { identity: viewer3.identity, store: viewer3.store });
+    const c = await pair((await srv.pair({ role: "controller" })).link, {
+      identity: viewer3.identity,
+      store: viewer3.store,
+    });
     try {
       const remote = await c.startSession({ runner: "writer", cwd: "/tmp" });
       for await (const event of remote.events()) {

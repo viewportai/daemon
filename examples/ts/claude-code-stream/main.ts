@@ -92,7 +92,7 @@ const server = await serve(supervisor, { direct: { port: 0 }, name: "build-box",
 // #endregion
 
 const viewer = { identity: await createIdentity(), store: memoryPairedDaemonStore() };
-const client = await pair((await server.pair()).link, viewer);
+const client = await pair((await server.pair({ role: "controller" })).link, viewer);
 
 // #region stream
 const session = await client.startSession({
