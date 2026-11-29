@@ -56,7 +56,28 @@ export interface SbplRules {
   network?: "host" | "none";
   /** TCP ports the child may not bind on any address (the Console's port: a child there could catch a pair link). */
   denyBind?: readonly number[];
+  /**
+   * The session's own terminal: the literal path of its pty slave (or {@link TTY_PLACEHOLDER}, filled in by
+   * {@link terminalLaunch} right before the sandbox starts), which stays readable and writable together with the
+   * `/dev/tty` alias. Absent (pipe sessions, the Claude Code spawn): no terminal device at all, `/dev/tty` included.
+   */
+  terminal?: string;
 }
+
+/**
+ * Devices any child may write. Not the rest of `/dev`: every `/dev/ttys*` is a terminal of the same user (another
+ * Terminal tab, an ssh session, tmux), and a child that could open one could read its keystrokes or write escape
+ * sequences into it. `/dev/fd/N` (and `/dev/stdout`, a symlink to it) is the child's own descriptor.
+ */
+export const DEV_WRITE = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/dtracehelper"] as const;
+
+/**
+ * Terminal devices, denied for reads and writes: every tty and pty node and the pty multiplexer. The session's own
+ * slave and `/dev/tty` are allowed back after it (terminal sessions only). `/dev/tty` reaches only the caller's
+ * controlling terminal, and the kernel opens that one without another path check, so a terminal session's children
+ * reach their own pty through it, never another one.
+ */
+export const TTY_DENY = ['(regex #"^/dev/tty")', '(regex #"^/dev/pty")', '(literal "/dev/ptmx")'] as const;
 
 const list = (paths: readonly string[], filter: string): string =>
   paths.map((p) => `(${filter} ${sbplString(p)})`).join("\n  ");
@@ -82,18 +103,24 @@ export const PROCESS_DENIES = [
 ] as const;
 
 /**
- * The profile: everything allowed, then no writes, then writes to the allow roots and `/dev` (null, tty, pty), then
- * no writes to protected trees, read-only files and the ancestors of every root, then the deny roots for reads,
- * writes and unix-socket connects. SBPL applies the last matching rule, so a deny inside an allow stays denied.
+ * The profile: everything allowed, then no writes, then writes to the allow roots and {@link DEV_WRITE}, then no
+ * terminal devices but the session's own, then no writes to protected trees, read-only files and the ancestors of
+ * every root, then the deny roots for reads, writes and unix-socket connects. SBPL applies the last matching rule, so
+ * a deny inside an allow stays denied.
  */
 export function sbplProfile(rules: SbplRules): string {
   const lines = ["(version 1)", "(allow default)", ...LAUNCH_DENIES, ...PROCESS_DENIES, "(deny file-write*)"];
   const allow = [
-    '(subpath "/dev")',
+    ...DEV_WRITE.map((d) => `(literal ${sbplString(d)})`),
+    '(subpath "/dev/fd")',
     ...rules.write.map((p) => `(subpath ${sbplString(p)})`),
     ...rules.writePrefix.map((p) => `(prefix ${sbplString(p)})`),
   ];
   lines.push(`(allow file-write*\n  ${allow.join("\n  ")})`);
+  lines.push(`(deny file-read* file-write*\n  ${TTY_DENY.join("\n  ")})`);
+  if (rules.terminal !== undefined) {
+    lines.push(`(allow file-read* file-write*\n  (literal ${sbplString(rules.terminal)})\n  (literal "/dev/tty"))`);
+  }
   if (rules.exec) {
     lines.push("(deny process-exec*)");
     if (rules.exec.length > 0) lines.push(`(allow process-exec*\n  ${list(rules.exec, "subpath")})`);
@@ -133,6 +160,40 @@ export function sbplProfile(rules: SbplRules): string {
 /** `sandbox-exec -p <profile> -- command args...`. sandbox-exec execs the command, so the pid stays the same. */
 export function sandboxExecArgv(profile: string, command: string, args: readonly string[]): string[] {
   return ["-p", profile, "--", command, ...args];
+}
+
+/**
+ * Stands in for the session's pty slave in a terminal session's profile until {@link terminalLaunch} knows it: the
+ * slave is allocated by node-pty during the spawn, after the profile was written. Never a valid path.
+ */
+export const TTY_PLACEHOLDER = "VPD_OWN_TTY_7f3c9a1e5b2d4086";
+
+/**
+ * Runs in the new pty, before the sandbox exists: asks the kernel for its own terminal's name (`/usr/bin/tty`
+ * reads fd 0, the slave), accepts only `/dev/ttys<digits>`, writes it into the profile for every
+ * {@link TTY_PLACEHOLDER}, and execs sandbox-exec (so the pid stays the same). Anything else leaves a path that does
+ * not exist, so the session gets no terminal device by path, only `/dev/tty`. `bash -p` ignores `BASH_ENV`, `ENV`,
+ * `SHELLOPTS` and functions in the session's environment, so the session's env cannot run code here, outside the
+ * sandbox. Every command is an absolute path in a SIP-protected system dir.
+ */
+export const TTY_SHIM = [
+  "t=$(/usr/bin/tty 2>/dev/null) || t=",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a template
+  "case $t in /dev/ttys[0-9]*) case ${t#/dev/ttys} in *[!0-9]*) t= ;; esac ;; *) t= ;; esac",
+  'case $t in "") t=/dev/vpd-no-tty ;; esac',
+  `p=$1; shift; exec /usr/bin/sandbox-exec -p "\${p//${TTY_PLACEHOLDER}/$t}" -- "$@"`,
+].join("\n");
+
+/**
+ * A terminal session's launch: `bash -p` runs {@link TTY_SHIM} inside the pty, which fills in the slave and execs
+ * `sandbox-exec -p <profile> -- command args...`. The profile must name {@link TTY_PLACEHOLDER} as its terminal.
+ */
+export function terminalLaunch(
+  profile: string,
+  command: string,
+  args: readonly string[],
+): { command: string; args: string[] } {
+  return { command: "/bin/bash", args: ["-p", "-c", TTY_SHIM, "vpd-tty", profile, command, ...args] };
 }
 
 /**

@@ -13,6 +13,11 @@ export interface ShadowEntry {
 
 export interface BwrapRules {
   /**
+   * The spawn's own temp dir, bound read-write at `/tmp` (first, so the binds below land on top of it). The host's
+   * shared `/tmp` is then out of reach: a shared temp lets an agent plant code in caches your next run executes.
+   */
+  tmp?: string;
+  /**
    * Directories covered by an empty tmpfs with their current entries bound back read-only, so a deny root that does
    * not exist yet stays hidden if it is created while the child runs.
    */
@@ -169,38 +174,10 @@ export const RELAY_SOURCE = [
 
 export type ExitLabel = { exitCode: number | null; signal: string | null };
 
-const STATUS_NAME = /^[0-9a-f]{32}\.json$/;
-
 /**
- * The daemon's own directory for relay status files: `<tmp>/vpd-exit-<uid>-<key>`, 0700, one per daemon home (so a
- * restart can sweep what a crash left). It sits in the writable temp dir because the relay runs in the sandbox.
- * Anything not exactly ours (a symlink, another owner, other permissions) is never used: a fresh private dir is.
- * The sweep removes only entries named like ours, inside this one directory.
+ * A fresh, unique status file path under `root` (one per spawn). The daemon puts it in the spawn's own temp dir,
+ * which the relay sees at `/tmp`, and removes that dir with the spawn.
  */
-export function statusRoot(key: string, tmp: string = os.tmpdir()): string {
-  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-  const root = path.join(tmp, `vpd-exit-${uid}-${key}`);
-  const ours = (p: string): boolean => {
-    try {
-      const st = fs.lstatSync(p);
-      return st.isDirectory() && !st.isSymbolicLink() && st.uid === uid && (st.mode & 0o777) === 0o700;
-    } catch {
-      return false;
-    }
-  };
-  try {
-    fs.mkdirSync(root, { mode: 0o700 });
-  } catch {
-    // exists: checked below
-  }
-  if (!ours(root)) return fs.mkdtempSync(path.join(tmp, `vpd-exit-${uid}-`));
-  for (const name of fs.readdirSync(root)) {
-    if (STATUS_NAME.test(name)) releaseStatus(path.join(root, name));
-  }
-  return root;
-}
-
-/** A fresh, unique status file path under `root` (one per spawn). */
 export function statusFileIn(root: string): string {
   return path.join(root, `${crypto.randomBytes(16).toString("hex")}.json`);
 }
@@ -219,7 +196,7 @@ export function releaseStatus(statusFile: string): void {
 
 /**
  * The command's end as the relay saw it, or undefined: no relay, the relay itself was killed, or anything about the
- * file is off. ADVISORY: the status dir is writable by the sandboxed command (same uid, inside temp), so the command
+ * file is off. ADVISORY: the status dir is writable by the sandboxed command (its own temp dir), so the command
  * can misreport how it ended, exactly as it can choose its own exit code. The daemon never branches on it for
  * policy (see `#finish` in supervisor.ts). The read happens after the process ended, never follows a symlink
  * (directory or file), never blocks on a FIFO (O_NONBLOCK, plus a 500 ms bound), reads at most 1 KiB, accepts only
@@ -294,8 +271,9 @@ export function inferSignal(
 }
 
 /**
- * `bwrap` arguments: the whole filesystem read-only, a fresh `/dev` and `/proc`, new PID and IPC namespaces (the
- * daemon is not in the child's `/proc`), shadowed parents, the allow roots bound writable, pinned ancestors, read-only files,
+ * `bwrap` arguments: the whole filesystem read-only, a fresh `/dev` (its own devpts: no terminal of yours is
+ * there, only the session's own pty, which the command inherits) and `/proc`, new PID and IPC namespaces (the
+ * daemon is not in the child's `/proc`), the spawn's own temp dir at `/tmp`, shadowed parents, the allow roots bound writable, pinned ancestors, read-only files,
  * then the deny roots hidden, then allowlisted sockets bound back. Later mounts win, so a deny root inside an allow root stays hidden.
  */
 export function bwrapArgv(
@@ -322,6 +300,7 @@ export function bwrapArgv(
     "--proc",
     "/proc",
   ];
+  if (rules.tmp !== undefined) argv.push("--bind", rules.tmp, "/tmp");
   for (const s of rules.shadow ?? []) {
     argv.push("--tmpfs", s.path);
     for (const e of s.entries) {

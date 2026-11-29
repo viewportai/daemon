@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,9 +33,16 @@ import {
   releaseStatus,
   type ShadowEntry,
   statusFileIn,
-  statusRoot,
 } from "./linux.js";
-import { SANDBOX_EXEC, SWEEP_SOURCE, sandboxExecArgv, sbplProfile, sweepPython } from "./macos.js";
+import {
+  SANDBOX_EXEC,
+  SWEEP_SOURCE,
+  sandboxExecArgv,
+  sbplProfile,
+  sweepPython,
+  TTY_PLACEHOLDER,
+  terminalLaunch,
+} from "./macos.js";
 import {
   ancestorsOf,
   homesOf,
@@ -238,6 +245,88 @@ function removeAtExit(dir: string): void {
   });
 }
 
+/** Per-spawn temp dirs: `<os tmp>/vpd-sess-<daemon pid>-XXXXXX`. */
+export const SESSION_TEMP_PREFIX = "vpd-sess-";
+/** The macOS stop sweep's marker dirs: `<os tmp>/vpd-mark-<daemon pid>-XXXXXX`. */
+export const MARK_PREFIX = "vpd-mark-";
+/** A leftover dir is removed at start only when its daemon is gone and it has not changed for this long. */
+export const STALE_AFTER_MS = 3_600_000;
+
+/**
+ * A fresh private temp dir for one spawn (0700, real path), created by the daemon in the OS temp dir. The child may
+ * write only there, never the shared temp dir: a shared one lets an agent plant code in caches that your next
+ * unsandboxed run executes (tsx's `$TMPDIR/tsx-<uid>`, compiler caches). Removed by exact path when the spawn ends,
+ * and at exit as a backstop.
+ */
+export function makeSessionTemp(tmp: string = os.tmpdir()): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmp, `${SESSION_TEMP_PREFIX}${process.pid}-`)));
+  removeAtExit(dir);
+  return dir;
+}
+
+/** Remove one session temp dir by its exact path. Symlinks inside are removed, never followed. Idempotent. */
+export function removeSessionTemp(dir: string): void {
+  exitRemovals.delete(dir);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // a child left something undeletable: the exit backstop and the next start's sweep do not retry it either
+  }
+}
+
+const LEFTOVER = new RegExp(`^(?:${SESSION_TEMP_PREFIX}|${MARK_PREFIX})(\\d+)-[A-Za-z0-9]{6}$`);
+
+/**
+ * Leftovers of daemons killed before their exit hook ran: `vpd-sess-<pid>-*` and `vpd-mark-<pid>-*` directly in
+ * `tmp`. One is removed only when its name matches exactly, it is a real directory (not a symlink) owned by this
+ * uid, its pid is not running and it has not changed for {@link STALE_AFTER_MS}. Each goes by its exact path, never
+ * a glob. Without a process list nothing is removed. Returns what was removed.
+ */
+export function sweepLeftovers(
+  tmp: string = os.tmpdir(),
+  now: number = Date.now(),
+  running: () => ReadonlySet<number> | undefined = runningPids,
+): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(tmp);
+  } catch {
+    return [];
+  }
+  const candidates = names.filter((n) => LEFTOVER.test(n));
+  if (candidates.length === 0) return [];
+  const live = running();
+  if (!live) return [];
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  const removed: string[] = [];
+  for (const name of candidates) {
+    const pid = Number(LEFTOVER.exec(name)![1]);
+    if (pid === process.pid || live.has(pid)) continue;
+    const dir = path.join(tmp, name);
+    try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid || now - st.mtimeMs < STALE_AFTER_MS) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed.push(dir);
+    } catch {
+      // gone already, or not removable: left alone
+    }
+  }
+  return removed;
+}
+
+function runningPids(): ReadonlySet<number> | undefined {
+  const r = spawnSync("/bin/ps", ["-axo", "pid="], { encoding: "utf8", timeout: 10_000 });
+  if (r.status !== 0 || !r.stdout) return undefined;
+  const pids = r.stdout
+    .split("\n")
+    .map((l) => Number(l.trim()))
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+  return pids.length > 0 ? new Set(pids) : undefined;
+}
+
+let leftoversSwept = false;
+
 /**
  * Where a runner keeps its state, from the daemon's own home and environment. Never from the session's `env`: a
  * controller could otherwise point `CLAUDE_CONFIG_DIR` at `~/Library/LaunchAgents` and make it writable. It may
@@ -260,6 +349,12 @@ export interface WrapSpec {
   env: Record<string, string>;
   cwd: string;
   state?: RunnerStateFn;
+  /**
+   * A terminal session: the command is spawned in a new pty (node-pty), which becomes its controlling terminal.
+   * macOS keeps that one pty, and `/dev/tty`, usable; every other terminal device stays denied. Pipe sessions and the
+   * Claude Code spawn get no terminal device at all.
+   */
+  terminal?: boolean;
 }
 
 export interface Wrapped {
@@ -640,7 +735,11 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     };
   }
   const ok = probe as { ok: true; bwrap?: string };
-  const temp = tempRoots(platform, env);
+  // What killed daemons left in temp (their exit hook never ran): once per process, at the first sandbox.
+  if (!leftoversSwept) {
+    leftoversSwept = true;
+    sweepLeftovers();
+  }
   const userHome = env.HOME && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
   const extraWrite = options.allowWrite ?? [];
   // Every parent of a denied or protected root, in both spellings (a symlinked HOME has two).
@@ -692,7 +791,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const markFiles = (): { marker: string; control: string } | undefined => {
     if (!python) return undefined;
     if (!markDir) {
-      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vpd-mark-")));
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${MARK_PREFIX}${process.pid}-`)));
       markDir = dir;
       removeAtExit(dir);
     }
@@ -795,7 +894,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
   const wrap = (spec: WrapSpec): Wrapped => {
     checkCwd(spec.cwd);
     const state = spec.state?.({ home: userHome, env, platform, daemonHome: options.daemonHome, denied }) ?? {};
-    const dirs = [spec.cwd, ...temp, ...extraWrite];
+    const dirs = [spec.cwd, ...extraWrite];
     const prefixes: string[] = [];
     for (const w of state.writable ?? []) {
       // Runner state passes the same checks as allowWrite: a state dir that resolves to $HOME, a
@@ -815,31 +914,66 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const cwdForms = unique([path.resolve(spec.cwd), real(spec.cwd)]);
     const selfWhole = selfForms.some((r) => cwdForms.some((c) => within(c, r) || within(r, c))) ? [] : selfForms;
     const readOnly = unique((state.readOnly ?? []).flatMap((p) => [path.resolve(p), real(p)]));
-    const childEnv = { ...spec.env, ...state.env };
-    if (platform === "darwin") {
-      const files = markFiles();
-      const profile = sbplProfile({
-        deny: files ? [...denied, files.marker] : denied,
-        write,
-        writePrefix: uniqueReal(prefixes, realpath),
-        readOnly,
-        protect: unique([...protectedReal, ...protectLexical, ...selfWhole, ...(markDir ? [markDir] : [])]),
-        ancestors,
-        unixSockets: socketAllow,
-        machServices: machServiceAllowlist(options.allowMachServices).map((e) => e.name),
-        // What the child writes itself (build outputs, `go run` binaries in temp) runs in this same sandbox.
-        exec: outermost(unique([...execBase, ...write, ...uniqueReal(prefixes, realpath)])),
-        network: options.network ?? "host",
-        denyBind: [DEFAULT_CONSOLE_PORT, ...(options.denyListen ?? [])],
-      });
-      return {
-        command: SANDBOX_EXEC,
-        args: sandboxExecArgv(profile, spec.command, spec.args),
-        env: childEnv,
-        ...darwinSweep(files),
+    // The spawn's own temp dir, last: nothing above may throw after it exists.
+    const sessionTemp = makeSessionTemp();
+    const once = () => {
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        removeSessionTemp(sessionTemp);
       };
+    };
+    try {
+      if (platform === "darwin") {
+        const childEnv = { ...spec.env, ...state.env, TMPDIR: sessionTemp, TMP: sessionTemp, TEMP: sessionTemp };
+        const files = markFiles();
+        const ownWrite = [...write, sessionTemp];
+        const profile = sbplProfile({
+          deny: files ? [...denied, files.marker] : denied,
+          write: ownWrite,
+          writePrefix: uniqueReal(prefixes, realpath),
+          readOnly,
+          protect: unique([...protectedReal, ...protectLexical, ...selfWhole, ...(markDir ? [markDir] : [])]),
+          ancestors,
+          unixSockets: socketAllow,
+          machServices: machServiceAllowlist(options.allowMachServices).map((e) => e.name),
+          // What the child writes itself (build outputs, `go run` binaries in temp) runs in this same sandbox.
+          exec: outermost(unique([...execBase, ...ownWrite, ...uniqueReal(prefixes, realpath)])),
+          network: options.network ?? "host",
+          denyBind: [DEFAULT_CONSOLE_PORT, ...(options.denyListen ?? [])],
+          ...(spec.terminal ? { terminal: TTY_PLACEHOLDER } : {}),
+        });
+        // The placeholder must be the terminal rule's and nothing else's (a path that spells it would be rewritten).
+        if (spec.terminal && profile.split(TTY_PLACEHOLDER).length !== 2) {
+          throw new DaemonError("daemon.invalid_request", "A sandbox path contains a reserved name.", {
+            details: { reserved: TTY_PLACEHOLDER },
+          });
+        }
+        const launch = spec.terminal
+          ? terminalLaunch(profile, spec.command, spec.args)
+          : { command: SANDBOX_EXEC, args: sandboxExecArgv(profile, spec.command, spec.args) };
+        const sweep = darwinSweep(files);
+        const finish = once();
+        return {
+          ...launch,
+          env: childEnv,
+          ...sweep,
+          dispose: () => {
+            sweep.dispose?.();
+            finish();
+          },
+          release: () => {
+            sweep.release?.();
+            finish();
+          },
+        };
+      }
+      return linuxWrap(spec, { ...spec.env, ...state.env }, write, prefixes, readOnly, selfWhole, sessionTemp, once());
+    } catch (error) {
+      removeSessionTemp(sessionTemp);
+      throw error;
     }
-    return linuxWrap(spec, childEnv, write, prefixes, readOnly, selfWhole);
   };
 
   /**
@@ -847,10 +981,6 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
    * inside a writable tree gets an empty placeholder directory; outside one, its nearest existing parent is
    * shadowed, so the root stays hidden if it is created while the child runs.
    */
-  let statusDir: string | undefined;
-  const statusKey = options.daemonHome
-    ? createHash("sha256").update(real(options.daemonHome)).digest("hex").slice(0, 12)
-    : `pid${process.pid}`;
   const linuxWrap = (
     spec: WrapSpec,
     childEnv: Record<string, string>,
@@ -858,6 +988,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     prefixes: string[],
     readOnly: string[],
     selfWhole: readonly string[],
+    sessionTemp: string,
+    finish: () => void,
   ): Wrapped => {
     for (const p of daemonOwned) {
       if (isDirectory(p) === undefined) fs.mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -905,8 +1037,11 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     for (const file of uniqueReal(hides.files, realpath)) {
       if (exists(file) && !hidden(file) && !isAllowed(file)) deny.push({ path: file, directory: false });
     }
+    // `/tmp` is the spawn's own dir inside the sandbox: only the other temp roots still show the host's sockets.
     const scans = [
-      ...uniqueReal(temp, realpath).map((root) => socketsUnder(root, TEMP_SOCKET_SCAN_DEPTH)),
+      ...uniqueReal(tempRoots(platform, env), realpath)
+        .filter((root) => root !== real("/tmp"))
+        .map((root) => socketsUnder(root, TEMP_SOCKET_SCAN_DEPTH)),
       ...hides.scan.map((s) => socketsUnder(real(s.root), s.depth, true)),
     ];
     for (const dir of scans.flatMap((r) => r.hide)) {
@@ -925,9 +1060,8 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
     const prefixFiles = uniqueReal(prefixes, realpath).filter(exists);
     const binds = outermost([...write, ...prefixFiles]).filter(exists);
     const realAncestors = unique([...denied, ...protectedReal].flatMap(ancestorsOf));
-    // The relay's status file: unique per spawn, in the daemon's own 0700 dir (swept on first use).
-    statusDir ??= statusRoot(statusKey);
-    const statusFile = statusFileIn(statusDir);
+    // The relay's status file: unique per spawn, in the spawn's own temp dir (at /tmp inside the sandbox).
+    const statusFile = statusFileIn(sessionTemp);
     const pin = realAncestors.filter((a) => exists(a) && writable(a) && !binds.includes(a));
     const readOnlyBinds = unique([
       ...readOnly.map(real),
@@ -953,6 +1087,7 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       }
     };
     const verify: MountIdentity[] = [
+      { ...identity(sessionTemp, true)!, path: "/tmp" },
       ...[...binds, ...pin].map((p) => identity(p, true)!),
       ...readOnlyBinds.flatMap((p) => {
         const id = identity(p, false);
@@ -961,23 +1096,40 @@ export function sandboxFor(options: SandboxOptions = {}): Sandbox {
       { ...identity(cwd, true)!, cwd: true },
     ];
     const argv = bwrapArgv(
-      { shadow, write: binds, pin, readOnly: readOnlyBinds, deny, rebind },
+      { tmp: sessionTemp, shadow, write: binds, pin, readOnly: readOnlyBinds, deny, rebind },
       cwd,
       spec.command,
       spec.args,
-      { relay: { node: options.node ?? process.execPath, statusFile, verify }, network: options.network ?? "host" },
+      {
+        relay: {
+          node: options.node ?? process.execPath,
+          statusFile: path.join("/tmp", path.basename(statusFile)),
+          verify,
+        },
+        network: options.network ?? "host",
+      },
     );
     const launch = bwrapLauncher(ok.bwrap ?? linux.bwrap ?? "bwrap", argv);
-    const env = { ...childEnv };
-    if (env.NODE_OPTIONS !== undefined) {
-      env.VPD_NODE_OPTIONS = env.NODE_OPTIONS;
-      delete env.NODE_OPTIONS;
+    const launchEnv: Record<string, string> = { ...childEnv, TMPDIR: "/tmp", TMP: "/tmp", TEMP: "/tmp" };
+    if (launchEnv.NODE_OPTIONS !== undefined) {
+      launchEnv.VPD_NODE_OPTIONS = launchEnv.NODE_OPTIONS;
+      delete launchEnv.NODE_OPTIONS;
     }
+    // The temp dir goes once the exit was read (pipes, pty) or the spawn is released (failed start, Claude Code).
     return {
       ...launch,
-      env,
-      resolveExit: async (raw, sent) => (await readRelayStatus(statusFile)) ?? inferSignal(raw, sent),
-      release: () => releaseStatus(statusFile),
+      env: launchEnv,
+      resolveExit: async (raw, sent) => {
+        try {
+          return (await readRelayStatus(statusFile)) ?? inferSignal(raw, sent);
+        } finally {
+          finish();
+        }
+      },
+      release: () => {
+        releaseStatus(statusFile);
+        finish();
+      },
     };
   };
 

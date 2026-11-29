@@ -16,9 +16,13 @@ import { terminateGroup } from "../../src/runners/command/process-group.js";
 import {
   BROWSER_PROFILE_ROOTS,
   CREDENTIAL_PATHS,
+  makeSessionTemp,
+  removeSessionTemp,
   SOCKET_SCAN_BUDGET,
+  STALE_AFTER_MS,
   sandboxFor,
   sbplString,
+  sweepLeftovers,
 } from "../../src/sandbox/index.js";
 import {
   bwrapArgv,
@@ -36,10 +40,17 @@ import {
   readRelayStatus,
   releaseStatus,
   statusFileIn,
-  statusRoot,
   userNamespaceHint,
 } from "../../src/sandbox/linux.js";
-import { sandboxExecArgv, sbplProfile } from "../../src/sandbox/macos.js";
+import {
+  DEV_WRITE,
+  SANDBOX_EXEC,
+  sandboxExecArgv,
+  sbplProfile,
+  TTY_PLACEHOLDER,
+  TTY_SHIM,
+  terminalLaunch,
+} from "../../src/sandbox/macos.js";
 import {
   ancestorsOf,
   denyRoots,
@@ -89,7 +100,7 @@ describe("SBPL strings and profile", () => {
     const at = (s: string) => profile.indexOf(s);
     expect(at("(allow default)")).toBeLessThan(at("(deny file-write*)"));
     expect(at("(deny file-write*)")).toBeLessThan(at('(subpath "/w")'));
-    expect(profile).toContain('(subpath "/dev")');
+    expect(profile).not.toContain('(subpath "/dev")');
     expect(profile).toContain('(prefix "/p.json")');
     expect(at('(literal "/w/s.json")')).toBeGreaterThan(at('(subpath "/w")'));
     expect(at('(deny file-read* file-write*\n  (subpath "/d")')).toBeGreaterThan(at('(literal "/w/s.json")'));
@@ -100,6 +111,56 @@ describe("SBPL strings and profile", () => {
   test("argv ends options before the command", () => {
     expect(sandboxExecArgv("(p)", "-x", ["a"])).toEqual(["-p", "(p)", "--", "-x", "a"]);
   });
+
+  test("devices: only null, zero, random, urandom, dtracehelper and /dev/fd are writable; no terminal device", () => {
+    const profile = sbplProfile({ deny: [], write: ["/w"], writePrefix: [], readOnly: [] });
+    const allow = profile.slice(profile.indexOf("(allow file-write*"), profile.indexOf('(subpath "/w")'));
+    for (const d of DEV_WRITE) expect(allow).toContain(`(literal "${d}")`);
+    expect(allow).toContain('(subpath "/dev/fd")');
+    expect(DEV_WRITE).toEqual(["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/dtracehelper"]);
+    // Every tty and pty node (other terminals of yours, /dev/tty) is denied for reads and writes, after the allows.
+    const ttyDeny =
+      '(deny file-read* file-write*\n  (regex #"^/dev/tty")\n  (regex #"^/dev/pty")\n  (literal "/dev/ptmx"))';
+    expect(profile).toContain(ttyDeny);
+    expect(profile.indexOf(ttyDeny)).toBeGreaterThan(profile.indexOf('(subpath "/w")'));
+    expect(profile).not.toContain('(literal "/dev/tty")');
+  });
+
+  test("a terminal session gets its own slave and /dev/tty back, after the tty deny, and nothing else", () => {
+    const profile = sbplProfile({ deny: ["/d"], write: [], writePrefix: [], readOnly: [], terminal: "/dev/ttys042" });
+    const back = '(allow file-read* file-write*\n  (literal "/dev/ttys042")\n  (literal "/dev/tty"))';
+    expect(profile).toContain(back);
+    expect(profile.indexOf(back)).toBeGreaterThan(profile.indexOf('(regex #"^/dev/tty")'));
+    expect(profile.indexOf(back)).toBeLessThan(profile.indexOf('(subpath "/d")'));
+    expect(profile.match(/ttys\d+/g)).toEqual(["ttys042"]);
+  });
+
+  test("terminal launch: bash -p fills in the slave inside the pty, then execs sandbox-exec", () => {
+    expect(terminalLaunch("(p)", "/bin/sh", ["-c", "x"])).toEqual({
+      command: "/bin/bash",
+      args: ["-p", "-c", TTY_SHIM, "vpd-tty", "(p)", "/bin/sh", "-c", "x"],
+    });
+    // Absolute paths only; the tty name is accepted only as /dev/ttys<digits>; exec keeps the pid.
+    expect(TTY_SHIM).toContain("/usr/bin/tty");
+    expect(TTY_SHIM).toContain(`exec ${SANDBOX_EXEC} -p "\${p//${TTY_PLACEHOLDER}/$t}" -- "$@"`);
+    expect(TTY_SHIM).toContain("*[!0-9]*) t=");
+  });
+
+  test.runIf(process.platform === "darwin")(
+    "terminal shim: a non-tty, or a hostile env, never reaches the profile",
+    () => {
+      // fd 0 is not a terminal here: the placeholder becomes a path that does not exist. The env tries to replace
+      // /usr/bin/tty with a function and turn on xtrace; bash -p ignores both.
+      const shim = TTY_SHIM.replace(`exec ${SANDBOX_EXEC}`, "printf %s");
+      const r = spawnSync("/bin/bash", ["-p", "-c", shim, "vpd-tty", `(literal "${TTY_PLACEHOLDER}")`, "x"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, "BASH_FUNC_/usr/bin/tty%%": "() { echo /dev/ttys000; }", SHELLOPTS: "xtrace" },
+      });
+      expect(r.stdout).toBe('-p(literal "/dev/vpd-no-tty")--x');
+      expect(r.stderr).not.toContain("+ ");
+    },
+  );
 });
 
 describe("paths", () => {
@@ -266,10 +327,23 @@ describe("sandboxFor", () => {
     expect(wrapped.command).toBe("/usr/bin/sandbox-exec");
     expect(wrapped.args.slice(-3)).toEqual(["--", "/bin/echo", "hi"]);
     const config = claudeConfigDir(home, path.join(dir, "daemon-link"));
-    expect(wrapped.env).toEqual({ X: "1", CLAUDE_CONFIG_DIR: config }); // the state wins over the session
+    const own = wrapped.env.TMPDIR!;
+    // The state wins over the session; temp is the spawn's own dir.
+    expect(wrapped.env).toEqual({ X: "1", CLAUDE_CONFIG_DIR: config, TMPDIR: own, TMP: own, TEMP: own });
+    expect(path.basename(own)).toMatch(new RegExp(`^vpd-sess-${process.pid}-[A-Za-z0-9]{6}$`));
+    expect(path.dirname(own)).toBe(fs.realpathSync(os.tmpdir()));
+    expect(fs.statSync(own).mode & 0o777).toBe(0o700);
     const profile = wrapped.args[1]!;
     const sub = (p: string) => `(subpath ${sbplString(p)})`;
     const lit = (p: string) => `(literal ${sbplString(p)})`;
+    expect(profile).toContain(sub(own));
+    // The shared temp dirs are not writable any more (they stay readable).
+    for (const shared of [fs.realpathSync(os.tmpdir()), "/private/tmp", "/tmp"]) {
+      expect(profile).not.toContain(sub(shared));
+    }
+    expect(profile).not.toContain('(literal "/dev/tty")'); // no terminal: not a terminal session
+    wrapped.dispose?.();
+    expect(fs.existsSync(own)).toBe(false);
     expect(profile).toContain(sub(cwd));
     expect(profile).toContain(sub(path.join(dir, "cache")));
     expect(profile).toContain(sub(config));
@@ -494,7 +568,11 @@ describe("sandboxFor", () => {
         packageRoot: null,
       });
       expect(sandbox.backend).toBe("bwrap");
-      const { command, args } = sandbox.wrap({
+      const {
+        command,
+        args,
+        env: wrappedEnv,
+      } = sandbox.wrap({
         command: "/bin/sh",
         args: ["-c", "x"],
         env: {},
@@ -521,13 +599,18 @@ describe("sandboxFor", () => {
       const tmpReal = fs.realpathSync(os.tmpdir());
       const realNested = fs.realpathSync(nested);
       const config = claudeConfigDir(home, daemon);
+      // The spawn's own temp dir at /tmp, before every other mount; the shared temp is never bound writable.
+      const own = argv[11]!;
+      expect(argv.slice(10, 13)).toEqual(["--bind", own, "/tmp"]);
+      expect(path.dirname(own)).toBe(tmpReal);
+      expect(path.basename(own)).toMatch(new RegExp(`^vpd-sess-${process.pid}-`));
+      expect(joined).not.toContain(`--bind ${tmpReal} ${tmpReal}`);
+      expect(joined).not.toContain("--bind /tmp /tmp");
       expect(joined).toContain(`--bind ${cwd} ${cwd}`);
       expect(joined).toContain(`--bind ${config} ${config}`);
       expect(joined).toContain(`--ro-bind ${path.join(config, "settings.json")}`.slice(0, 10));
-      expect(joined).toContain(`--bind ${tmpReal} ${tmpReal}`);
-      // Parents of a deny root inside a writable tree become mount points, which cannot be renamed.
-      expect(joined).toContain(`--bind ${realNested} ${realNested}`);
-      expect(joined).toContain(`--bind ${path.join(realNested, "a")} ${path.join(realNested, "a")}`);
+      // A deny root in the (no longer writable) shared temp needs no pinned parents: it is just hidden.
+      expect(joined).not.toContain(`--bind ${realNested} ${realNested}`);
       expect(joined).toContain(`--tmpfs ${daemon} --remount-ro ${daemon}`);
       expect(joined).toContain(`--tmpfs ${path.join(realNested, "a", "vphome")} --remount-ro`);
       expect(joined).toContain(`--tmpfs ${path.join(home, ".mozilla")}`);
@@ -536,16 +619,17 @@ describe("sandboxFor", () => {
       const chdir = argv.indexOf("--chdir");
       expect(argv.slice(chdir, chdir + 5)).toEqual(["--chdir", cwd, "--", "/opt/node", "-e"]);
       expect(argv[chdir + 5]).toBe(RELAY_SOURCE);
-      expect(argv[chdir + 6]).toMatch(/vpd-exit-[^/]+\/[0-9a-f]{32}\.json$/);
-      created.push(path.dirname(argv[chdir + 6]!)); // the daemon's status dir for this test daemon
-      // Every writable bind, every pin and the cwd go to the relay with the identity captured now.
+      // The relay writes its status inside the spawn's own temp dir, which it sees at /tmp.
+      expect(argv[chdir + 6]).toMatch(/^\/tmp\/[0-9a-f]{32}\.json$/);
+      // Every writable bind (by its destination), every pin and the cwd go to the relay with the identity captured now.
       const verify = JSON.parse(argv[chdir + 7]!) as { path: string; dev: string; ino: string; cwd?: boolean }[];
-      const writable = new Set(argv.flatMap((a, i) => (a === "--bind" ? [argv[i + 1]!] : [])));
+      const writable = new Set(argv.flatMap((a, i) => (a === "--bind" ? [argv[i + 2]!] : [])));
       expect(new Set(verify.filter((v) => !v.cwd && !("optional" in v)).map((v) => v.path))).toEqual(writable);
       for (const v of verify.filter((e) => !e.cwd)) {
-        const st = fs.statSync(v.path, { bigint: true });
+        const st = fs.statSync(v.path === "/tmp" ? own : v.path, { bigint: true });
         expect(v, v.path).toMatchObject({ dev: String(st.dev), ino: String(st.ino) });
       }
+      expect(wrappedEnv).toMatchObject({ TMPDIR: "/tmp", TMP: "/tmp", TEMP: "/tmp" });
       expect(verify.at(-1)).toMatchObject({ path: cwd, cwd: true });
       expect(argv.slice(chdir + 8)).toEqual(["/bin/sh", "-c", "x"]);
       // The daemon's own roots exist (0700) before the child starts.
@@ -874,12 +958,15 @@ describe("sandboxFor", () => {
     expect(linuxAbove).toContain(`--bind ${path.dirname(pkg)} ${path.dirname(pkg)}`);
     for (const c of code) expect(linuxAbove).toContain(`--ro-bind ${c} ${c}`);
     expect(linuxAbove).not.toContain(`--ro-bind ${pkg} ${pkg}`);
-    // Elsewhere (the package sits in temp here, a writable root): the whole root is bound read-only.
-    expect(linux(path.join(home, "proj"))).toContain(`--ro-bind ${pkg} ${pkg}`);
+    // Elsewhere: the package sits in the shared temp here, which no spawn writes any more, so no writable bind
+    // reaches it (the spawn's own temp dir is a fresh sibling, bound at /tmp).
+    const elsewhere = linux(path.join(home, "proj")).split(" ");
+    const sources = elsewhere.flatMap((a, i) => (a === "--bind" ? [elsewhere[i + 1]!] : []));
+    expect(sources.filter((s) => pkg === s || pkg.startsWith(`${s}/`))).toEqual([]);
   });
 
   test("an installed package (global npm prefix or a project's node_modules) is read-only whole to a session elsewhere", () => {
-    const dir = tmp(); // under temp, a writable root: so the protection, not the write allowlist, is what holds
+    const dir = tmp();
     const home = path.join(dir, "home");
     const cwd = path.join(home, "proj");
     fs.mkdirSync(cwd, { recursive: true });
@@ -910,8 +997,12 @@ describe("sandboxFor", () => {
         cwd,
       });
       const args = linux.args.join(" ");
-      expect(args, pkg).toContain(`--ro-bind ${pkg} ${pkg}`);
-      expect(args.indexOf(`--ro-bind ${pkg} ${pkg}`)).toBeGreaterThan(args.indexOf("--bind ")); // after the writable binds
+      // Temp is no write root any more (the spawn's own dir is): no writable bind may reach the package, or, if
+      // one does, a read-only bind of the whole package comes after it.
+      const sources = linux.args.flatMap((a, i) => (a === "--bind" ? [linux.args[i + 1]!] : []));
+      if (sources.some((s) => pkg === s || pkg.startsWith(`${s}/`))) {
+        expect(args.indexOf(`--ro-bind ${pkg} ${pkg}`), pkg).toBeGreaterThan(args.lastIndexOf("--bind "));
+      }
       linux.release?.();
       // And it is no cwd: the package itself, or anything inside it.
       expect(() => sandboxFor({ ...base, platform: "darwin", probe: ok }).checkCwd(path.join(pkg, "dist"))).toThrow(
@@ -937,6 +1028,11 @@ describe("sandboxFor", () => {
     expect(() => sandbox.checkCwd(path.join(root, "src"))).toThrow(/the daemon's own package/);
     expect(packageRoot(`file://${path.join(root, "src", "sandbox", "index.ts")}`)).toBe(root);
     expect(packageRoot("file:///")).toBeUndefined();
+  });
+
+  test("bwrapArgv: the spawn's own temp dir is bound at /tmp before every other mount", () => {
+    const argv = bwrapArgv({ tmp: "/own", write: ["/tmp/proj"], readOnly: [], deny: [] }, "/tmp/proj", "c", []);
+    expect(argv.slice(10, 16)).toEqual(["--bind", "/own", "/tmp", "--bind", "/tmp/proj", "/tmp/proj"]);
   });
 
   test("bwrapArgv order is fixed", () => {
@@ -989,7 +1085,7 @@ describe("helpers", () => {
   });
 
   describe("relay status (advisory, hardened read)", () => {
-    const root = () => statusRoot(`t${process.pid}${Math.random().toString(16).slice(2, 8)}`, tmp());
+    const root = () => tmp();
     const write = (dir: string, content: string) => {
       const file = statusFileIn(dir);
       fs.writeFileSync(file, content);
@@ -1050,35 +1146,17 @@ describe("helpers", () => {
       expect(fs.existsSync(fifo)).toBe(false);
     });
 
-    test("the status dir is the daemon's own: swept of its own names on restart, never a symlink or loose", () => {
-      const base = tmp();
-      const key = `k${process.pid}`;
-      const first = statusRoot(key, base);
-      expect(fs.statSync(first).mode & 0o777).toBe(0o700);
-      const stale = statusFileIn(first);
-      fs.writeFileSync(stale, "{}");
-      fs.writeFileSync(path.join(first, "keep-me"), "x"); // not one of our names: untouched
-      expect(statusRoot(key, base)).toBe(first);
-      expect(fs.existsSync(stale)).toBe(false);
-      expect(fs.existsSync(path.join(first, "keep-me"))).toBe(true);
-      expect(statusFileIn(first)).not.toBe(statusFileIn(first)); // unique per spawn
-      const loose = path.join(base, `vpd-exit-${process.getuid!()}-loose`);
-      fs.mkdirSync(loose, { mode: 0o755 });
-      fs.chmodSync(loose, 0o755);
-      expect(statusRoot("loose", base)).not.toBe(loose);
-      const evil = tmp();
-      fs.symlinkSync(evil, path.join(base, `vpd-exit-${process.getuid!()}-evil`));
-      const chosen = statusRoot("evil", base);
-      expect(chosen).not.toBe(path.join(base, `vpd-exit-${process.getuid!()}-evil`));
-      expect(fs.lstatSync(chosen).isSymbolicLink()).toBe(false);
-      const released = statusFileIn(first);
+    test("status files are unique per spawn; release unlinks exactly one", () => {
+      const dir = root();
+      expect(statusFileIn(dir)).not.toBe(statusFileIn(dir));
+      const released = statusFileIn(dir);
       fs.writeFileSync(released, "{}");
       releaseStatus(released);
       expect(fs.existsSync(released)).toBe(false);
     });
 
     test("a status path a child replaced with a directory or symlink is only unlinked, never recursed", async () => {
-      const root = statusRoot(`la${process.pid}`, tmp());
+      const root = tmp();
       const asDir = statusFileIn(root);
       fs.mkdirSync(asDir);
       fs.writeFileSync(path.join(asDir, "inside"), "x");
@@ -1092,10 +1170,6 @@ describe("helpers", () => {
       expect(await readRelayStatus(asLink, 300)).toBeUndefined();
       expect(fs.existsSync(asLink)).toBe(false); // the link itself goes
       expect(fs.readFileSync(target, "utf8")).toBe("keep");
-      // A restart's sweep leaves a directory with our name alone, too.
-      fs.writeFileSync(path.join(asDir, "inside2"), "y");
-      statusRoot(`la${process.pid}`, path.dirname(root));
-      expect(fs.existsSync(path.join(asDir, "inside2"))).toBe(true);
     });
 
     test("without a report, 128+N is the signal the daemon sent, never one it did not", () => {
@@ -1544,5 +1618,135 @@ describe("supervisor fails closed", () => {
     expect(() => supervisor.configureSandbox({ childIsolation: "home" })).toThrow(
       expect.objectContaining({ code: "daemon.invalid_request" }),
     );
+  });
+});
+
+describe("per-spawn temp and terminal", () => {
+  const darwin = (dir: string) =>
+    sandboxFor({
+      platform: "darwin",
+      probe: ok,
+      homes: [path.join(dir, "home")],
+      env: { HOME: path.join(dir, "home") },
+      install: [],
+      packageRoot: null,
+      sweepHelper: null,
+    });
+  const project = () => {
+    const dir = tmp();
+    fs.mkdirSync(path.join(dir, "home", "proj"), { recursive: true });
+    return { dir, cwd: path.join(dir, "home", "proj") };
+  };
+
+  test("two spawns get two private temp dirs; each goes, by exact path, when its spawn ends or fails", () => {
+    const { dir, cwd } = project();
+    const sandbox = darwin(dir);
+    const a = sandbox.wrap({ command: "/bin/echo", args: [], env: {}, cwd });
+    const b = sandbox.wrap({ command: "/bin/echo", args: [], env: {}, cwd });
+    expect(a.env.TMPDIR).not.toBe(b.env.TMPDIR);
+    expect(a.args[1]).not.toContain(`(subpath ${sbplString(b.env.TMPDIR!)})`);
+    fs.writeFileSync(path.join(a.env.TMPDIR!, "f"), "x");
+    fs.symlinkSync(cwd, path.join(a.env.TMPDIR!, "link")); // a link is removed, never followed
+    a.dispose?.();
+    expect(fs.existsSync(a.env.TMPDIR!)).toBe(false);
+    expect(fs.existsSync(cwd)).toBe(true);
+    expect(fs.existsSync(b.env.TMPDIR!)).toBe(true);
+    b.release?.(); // a spawn that never started
+    b.release?.(); // idempotent
+    expect(fs.existsSync(b.env.TMPDIR!)).toBe(false);
+  });
+
+  test("a spawn refused after its temp dir was made leaves no temp dir behind", () => {
+    const { dir } = project();
+    const odd = path.join(dir, "home", TTY_PLACEHOLDER);
+    fs.mkdirSync(odd);
+    const ours = () =>
+      fs
+        .readdirSync(os.tmpdir())
+        .filter((n) => n.startsWith(`vpd-sess-${process.pid}-`))
+        .sort();
+    const before = ours();
+    expect(() => darwin(dir).wrap({ command: "/bin/echo", args: [], env: {}, cwd: odd, terminal: true })).toThrow();
+    expect(ours()).toEqual(before);
+  });
+
+  test("macOS terminal sessions launch through the tty shim; a path spelling the placeholder is refused", () => {
+    const { dir, cwd } = project();
+    const sandbox = darwin(dir);
+    const w = sandbox.wrap({ command: "/bin/sh", args: ["-c", "x"], env: {}, cwd, terminal: true });
+    expect(w.command).toBe("/bin/bash");
+    expect(w.args.slice(0, 4)).toEqual(["-p", "-c", TTY_SHIM, "vpd-tty"]);
+    expect(w.args[4]).toContain(`(literal "${TTY_PLACEHOLDER}")\n  (literal "/dev/tty"))`);
+    expect(w.args.slice(5)).toEqual(["/bin/sh", "-c", "x"]);
+    w.release?.();
+    const odd = path.join(dir, "home", TTY_PLACEHOLDER);
+    fs.mkdirSync(odd);
+    expect(() => sandbox.wrap({ command: "/bin/sh", args: [], env: {}, cwd: odd, terminal: true })).toThrow(
+      /reserved name/,
+    );
+    // Pipe sessions have no terminal rule, so the same cwd is fine there.
+    sandbox.wrap({ command: "/bin/sh", args: [], env: {}, cwd: odd }).release?.();
+  });
+
+  test("Linux: TMPDIR is /tmp inside; the temp dir goes after the exit was read, or on release", async () => {
+    const dir = tmp();
+    const cwd = path.join(dir, "proj");
+    fs.mkdirSync(cwd, { recursive: true });
+    const sandbox = sandboxFor({
+      platform: "linux",
+      probe: () => ({ ok: true, bwrap: "/opt/bwrap" }),
+      node: "/opt/node",
+      homes: [path.join(dir, "home")],
+      env: { HOME: path.join(dir, "home") },
+      install: [],
+      packageRoot: null,
+    });
+    const own = (w: ReturnType<typeof sandbox.wrap>) => w.args[w.args.indexOf("/tmp") - 1]!;
+    const a = sandbox.wrap({ command: "/bin/sh", args: [], env: { TMPDIR: "/elsewhere" }, cwd });
+    expect(a.env).toMatchObject({ TMPDIR: "/tmp", TMP: "/tmp", TEMP: "/tmp" });
+    const status = a.args[a.args.indexOf("-e") + 2]!;
+    fs.writeFileSync(path.join(own(a), path.basename(status)), JSON.stringify({ code: 3, signal: null }));
+    a.dispose?.(); // the runners dispose before they read the exit: the status must still be there
+    expect(await a.resolveExit!({ exitCode: 3, signal: null }, new Set())).toEqual({ exitCode: 3, signal: null });
+    expect(fs.existsSync(own(a))).toBe(false);
+    const b = sandbox.wrap({ command: "/bin/sh", args: [], env: {}, cwd });
+    expect(own(b)).not.toBe(own(a));
+    b.release?.();
+    expect(fs.existsSync(own(b))).toBe(false);
+  });
+
+  test("leftovers: only a dead daemon's own dirs, unchanged for an hour, real dirs of this uid, by exact name", () => {
+    const base = tmp();
+    const old = Date.now() / 1000 - STALE_AFTER_MS / 1000 - 60;
+    const mk = (name: string, age = old) => {
+      const p = path.join(base, name);
+      fs.mkdirSync(p);
+      fs.utimesSync(p, age, age);
+      return p;
+    };
+    const dead = mk("vpd-mark-999991-abcDEF");
+    const deadSess = mk("vpd-sess-999991-a1b2c3");
+    fs.writeFileSync(path.join(deadSess, "f"), "x");
+    fs.utimesSync(deadSess, old, old);
+    const live = mk("vpd-sess-4242-a1b2c3");
+    const fresh = mk("vpd-mark-999992-a1b2c3", Date.now() / 1000);
+    const legacy = mk("vpd-mark-a1b2c3"); // an older daemon's: no pid in the name, left alone
+    const near = mk("vpd-mark-999993-a1b2c3x"); // not exactly ours
+    const outside = tmp();
+    fs.symlinkSync(outside, path.join(base, "vpd-sess-999994-a1b2c3"));
+    fs.utimesSync(base, old, old);
+    const removed = sweepLeftovers(base, Date.now(), () => new Set([4242]));
+    expect(removed.sort()).toEqual([dead, deadSess].sort());
+    for (const p of [live, fresh, legacy, near, outside]) expect(fs.existsSync(p), p).toBe(true);
+    expect(fs.lstatSync(path.join(base, "vpd-sess-999994-a1b2c3")).isSymbolicLink()).toBe(true);
+    // Without a process list nothing goes.
+    const again = mk("vpd-mark-999995-a1b2c3");
+    expect(sweepLeftovers(base, Date.now(), () => undefined)).toEqual([]);
+    expect(fs.existsSync(again)).toBe(true);
+    // Our own pid's dirs are never leftovers.
+    const mine = makeSessionTemp(base);
+    fs.utimesSync(mine, old, old);
+    expect(sweepLeftovers(base, Date.now(), () => new Set())).not.toContain(mine);
+    removeSessionTemp(mine);
   });
 });

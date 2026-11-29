@@ -142,6 +142,7 @@ export function startPty(pty: PtyModule, spec: PtySpec, io: RunnerIO): RunnerPro
     args: spec.args,
     env: { TERM: "xterm-256color", ...io.env },
     cwd: spec.cwd,
+    terminal: true, // the new pty is the one terminal device the sandbox leaves usable
   });
   if (typeof pty.spawn !== "function") {
     wrapped.release?.();

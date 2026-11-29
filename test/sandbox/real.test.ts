@@ -194,7 +194,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     );
   });
 
-  test("persistence locations are never writable; the project and temp are", async () => {
+  test("persistence locations are never writable; the project and the session's own temp are", async () => {
     const targets = [
       path.join(home, ".zshrc"),
       path.join(home, ".bashrc"),
@@ -214,10 +214,50 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     const relink = await sh(`rm ${q(path.join(home, ".claude"))} && ln -s /tmp ${q(path.join(home, ".claude"))}`);
     expect(relink.exitCode).not.toBe(0);
     expect(fs.readlinkSync(path.join(realHome, ".claude"))).toBe(path.join(realHome, "dotfiles", "claude"));
-    const inTemp = path.join(tmpRoot, "tmpfile");
-    const ok = await sh(`echo ok > ./made && echo ok > ${q(inTemp)} && echo ok > /dev/null && cat ./made`);
+    const ok = await sh(`echo ok > ./made && echo ok > "$TMPDIR/tmpfile" && echo ok > /dev/null && cat ./made`);
     expect(ok).toMatchObject({ exitCode: 0, out: "ok\n" });
-    expect(fs.readFileSync(inTemp, "utf8")).toBe("ok\n");
+  });
+
+  test("temp: a session writes its own TMPDIR only, never the shared temp; two sessions get two dirs, both removed", async () => {
+    const tag = randomBytes(6).toString("hex");
+    // The shared temp dirs as the host sees them. On Linux the child's /tmp is its own dir, so a write there
+    // succeeds inside and must never show up here.
+    const shared = [...new Set([fs.realpathSync(os.tmpdir()), fs.realpathSync("/tmp")])];
+    const uid = process.getuid!();
+    const ours = () => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(`vpd-sess-${process.pid}-`)));
+    const before = ours();
+    const poison = shared.flatMap((d) => [
+      path.join(d, `vpd-probe-${tag}`),
+      path.join(d, `tsx-${uid}`, `vpd-probe-${tag}`),
+    ]);
+    try {
+      const a = await sh(
+        [
+          ...poison.map((p) => `(mkdir -p ${q(path.dirname(p))} && echo POISONED > ${q(p)}) 2>/dev/null`),
+          'echo "TMP=$TMPDIR|$TMP|$TEMP"',
+          `echo mine > "$TMPDIR/mark-${tag}" && cat "$TMPDIR/mark-${tag}"`,
+        ].join("; "),
+      );
+      const b = await sh(`echo "TMP=$TMPDIR"; test -e "$TMPDIR/mark-${tag}" && echo SEES-A || echo own-only`);
+      for (const p of poison) expect(fs.existsSync(p), p).toBe(false);
+      expect(a.out).toContain("mine");
+      expect(b.out).toContain("own-only");
+      const dirA = /TMP=([^|\n]*)\|([^|\n]*)\|([^\n]*)/.exec(a.out)!;
+      expect(dirA[2]).toBe(dirA[1]);
+      expect(dirA[3]).toBe(dirA[1]);
+      const dirB = /TMP=(.*)/.exec(b.out)![1]!;
+      if (process.platform === "darwin") {
+        expect(path.basename(dirA[1]!)).toMatch(new RegExp(`^vpd-sess-${process.pid}-`));
+        expect(dirB).not.toBe(dirA[1]);
+        for (const d of [dirA[1]!, dirB]) expect(fs.existsSync(d), d).toBe(false);
+      } else {
+        expect([dirA[1], dirB]).toEqual(["/tmp", "/tmp"]);
+      }
+      // Each spawn's dir is gone once its session ended.
+      expect([...ours()].filter((n) => !before.has(n))).toEqual([]);
+    } finally {
+      for (const p of poison) fs.rmSync(p, { force: true });
+    }
   });
 
   test("the daemon's own package: no cwd in it unless listed, and dist, node_modules, package.json stay read-only", async () => {
@@ -328,7 +368,7 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       const script = [
         `echo pwned >> ${q(path.join(tmpPkg, "dist", "index.js"))} && echo DID dist`,
         `echo x > ${q(path.join(tmpPkg, "README"))} && echo DID readme`,
-        `echo ok > ${q(path.join(tmpRoot, "beside-pkg"))} && echo DID beside`,
+        `echo ok > "$TMPDIR/beside-pkg" && echo DID beside`,
       ];
       const r = await other.run("command", {
         command: "/bin/sh",
@@ -1213,7 +1253,8 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
       for (let i = 0; i < 3; i++) {
         // A unique argument marks every process of this spawn: the launcher, bwrap, its pid 1, the relay and sleep.
         const mark = `30.${process.pid}${Date.now() % 100_000}${i}`;
-        const timeline = path.join(os.tmpdir(), `vpd-stop-race-${mark}.log`);
+        // In the project: the relay writes it from inside the sandbox, where temp is the spawn's own.
+        const timeline = path.join(cwd, `vpd-stop-race-${mark}.log`);
         const rows = () =>
           spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,tpgid=,stat=,wchan=,command="], { encoding: "utf8" })
             .stdout.split("\n")
@@ -1295,6 +1336,90 @@ describe.runIf(enabled)(`real sandbox (${probe.backend})`, () => {
     expect(r.out).toContain("denied");
     expect(r.out).not.toContain("daemon-token");
   });
+
+  test("another terminal of yours: a child can neither read its keystrokes nor write into it", async () => {
+    const pty = await loadNodePty();
+    if (!pty) return;
+    // The user's other terminal, created here outside the sandbox: a pty whose line holds typed, unread input.
+    const other = pty.spawn("/bin/sleep", ["60"], {
+      name: "xterm",
+      cols: 80,
+      rows: 24,
+      cwd: fakeRoot,
+      env: { PATH: "/usr/bin:/bin" },
+      encoding: null,
+    });
+    const slave = (other as unknown as { ptsName?: string }).ptsName;
+    let seen = "";
+    other.onData((d) => {
+      seen += typeof d === "string" ? d : Buffer.from(d).toString();
+    });
+    try {
+      expect(slave).toMatch(/^\/dev\/(ttys\d+|pts\/\d+)$/);
+      other.write("hunter2-secret\n");
+      await delay(100);
+      for (const terminal of [false, true]) {
+        const r = await sh(
+          [
+            `(head -c 14 < ${q(slave!)}) 2>/dev/null && echo READ-OK`,
+            `(printf '\\033]0;pwned\\007INJECTED-%s' x > ${q(slave!)}) 2>/dev/null && echo WROTE-OK`,
+            `(exec 3<> ${q(slave!)}) 2>/dev/null && echo OPENED-OK`,
+            "echo done",
+          ].join("; "),
+          { terminal },
+        );
+        expect(r.out, `terminal ${terminal}`).toContain("done");
+        expect(r.out, `terminal ${terminal}`).not.toMatch(/hunter2|READ-OK|WROTE-OK|OPENED-OK/);
+      }
+      await delay(100);
+      expect(seen).not.toContain("INJECTED-x");
+      expect(seen).not.toContain("pwned");
+    } finally {
+      other.kill("SIGKILL"); // the test's own pty child
+    }
+  });
+
+  test("a terminal session still uses its own pty, by path and as /dev/tty; /dev/null and urandom work everywhere", async () => {
+    const devices =
+      "echo x > /dev/null && head -c 8 /dev/urandom | wc -c | tr -d ' ' && head -c 4 /dev/zero | wc -c | tr -d ' ' && echo fd > /dev/stdout";
+    const piped = await sh(`${devices}; (echo t > /dev/tty) 2>/dev/null && echo DEVTTY-OK; echo end`);
+    expect(piped.out).toBe("8\n4\nfd\nend\n"); // no terminal at all over pipes
+    if (!(await loadNodePty())) return;
+    // macOS: the slave's own path stays usable (tools open ttyname(0)). Linux: bwrap's fresh /dev/pts has no entry
+    // for the host pty, so only fd 0..2 and /dev/tty reach it.
+    const byPath = process.platform === "darwin" ? 't=$(tty) && echo "own-$t" > "$t" && echo OWN-PATH-OK; ' : "";
+    const r = await sh(`${byPath}echo t > /dev/tty && echo DEVTTY-OK; ${devices}`, { terminal: true });
+    expect(r.out).toContain("DEVTTY-OK");
+    expect(r.out).toMatch(/8\r?\n4\r?\nfd/);
+    if (process.platform === "darwin") {
+      expect(r.out).toMatch(/own-\/dev\/ttys\d+/);
+      expect(r.out).toContain("OWN-PATH-OK");
+    }
+  });
+
+  test.runIf(process.platform === "linux")(
+    "Linux: /dev/pts inside is bwrap's own instance, empty of your terminals",
+    async () => {
+      const pty = await loadNodePty();
+      const other = pty?.spawn("/bin/sleep", ["60"], {
+        name: "xterm",
+        cols: 80,
+        rows: 24,
+        cwd: fakeRoot,
+        env: { PATH: "/usr/bin:/bin" },
+        encoding: null,
+      });
+      try {
+        const host = fs.readdirSync("/dev/pts").filter((n) => /^\d+$/.test(n));
+        if (other) expect(host.length).toBeGreaterThan(0);
+        const r = await sh("ls /dev/pts; echo end");
+        const inside = r.out.split("\n").filter((n) => /^\d+$/.test(n));
+        expect(inside, r.out).toEqual([]);
+      } finally {
+        other?.kill("SIGKILL");
+      }
+    },
+  );
 
   test("TIOCSTI: a child never shares the daemon's controlling terminal", async () => {
     const pty = await loadNodePty();
