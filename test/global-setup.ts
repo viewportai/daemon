@@ -12,9 +12,12 @@ export default function setup(): () => void {
   const { dir, spellings } = runTempDir("vpdr-");
   const before = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
   process.env.TMPDIR = process.env.TMP = process.env.TEMP = dir;
-  // Daemons the tests start register their homes here, never in your real ~/.viewport/daemon-homes.
+  // Daemons the tests start register their homes here, never in your real ~/.viewport/daemon-homes. Not under the
+  // run's temp dir: the registry is a deny root, and on Linux that dir is under /tmp, a cwd many tests use.
+  // /var/tmp is no temp root and, as a system location, no allowed cwd contains it.
   const homesBefore = process.env.VIEWPORT_DAEMON_HOMES_DIR;
-  process.env.VIEWPORT_DAEMON_HOMES_DIR = path.join(dir, "daemon-homes");
+  const homesDir = fs.mkdtempSync(path.join("/var/tmp", "vpd-homes-"));
+  process.env.VIEWPORT_DAEMON_HOMES_DIR = path.join(homesDir, "daemon-homes");
   return () => {
     if (homesBefore === undefined) delete process.env.VIEWPORT_DAEMON_HOMES_DIR;
     else process.env.VIEWPORT_DAEMON_HOMES_DIR = homesBefore;
@@ -38,6 +41,7 @@ export default function setup(): () => void {
     }
     killLeftovers(left);
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(homesDir, { recursive: true, force: true });
     if (left.length > 0) {
       throw new Error(`processes started by tests were still running (now killed):\n${describeLeftovers(left)}`);
     }
