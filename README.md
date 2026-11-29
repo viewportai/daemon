@@ -105,7 +105,16 @@ with a different protocol; do not install them for this code.
 
 From the clone above, with no API keys and no `claude` binary.
 
-**Library.** Run the quickstart, then open [`examples/ts/quickstart/main.ts`](examples/ts/quickstart/main.ts) and
+**Library.** Packages are not on npm yet, so to use the library in your own project, pack the clone and install the
+tarball, or install straight from the path:
+
+```bash
+corepack pnpm exec tsup && npm pack          # in the clone: writes viewportai-daemon-<version>.tgz
+npm install /path/to/viewportai-daemon-<version>.tgz   # in your project
+# or: npm install /path/to/daemon
+```
+
+Run the quickstart, then open [`examples/ts/quickstart/main.ts`](examples/ts/quickstart/main.ts) and
 change the scripted steps or the approval policy:
 
 ```bash
@@ -250,6 +259,8 @@ package on Node 22.0.0), keyless, on loopback.
 
 ## Security
 
+> **Experimental: child isolation.** Child isolation (the macOS and Linux sandbox) is experimental and best-effort in 0.1.0. It is not a security boundary. Run agents you do not trust as a separate OS user. The hard boundary is the daemon's approvals, pairing and the encrypted channel: no tool call runs without an approval from a paired controller.
+
 The daemon trusts its OS user. It does not trust its children, the network or a relay. Viewers prove a paired key
 in every Noise handshake (IK and IKpsk1 on WebCrypto, tested against the official vectors); the local API is a 0600
 Unix socket with a 0600 token; approvals fail closed.
@@ -302,8 +313,8 @@ Known gaps, stated plainly:
 - **macOS command lines are visible**: a child can read the argv of your other processes, the daemon's included
   (no PID isolation; `KERN_PROCARGS2`), though not their environment. Never put a secret in a command line.
 
-The sandbox reduces risk; it is not a boundary for agents you do not trust. For those, run the daemon as a separate
-OS user, or in a VM or container. The full model, every rule and every gap: [docs/security.mdx](docs/security.mdx).
+The sandbox reduces risk; it is experimental in 0.1.0 and not a boundary for agents you do not trust. For those, run
+the daemon as a separate OS user, or in a VM or container. The full model, every rule and every gap: [docs/security.mdx](docs/security.mdx).
 Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 
 ## How it fits with Viewport

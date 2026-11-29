@@ -6,6 +6,8 @@ description: The daemon's trust model in v0.1, what is enforced, including the c
 The daemon trusts its OS user. It does not trust its children, the network, or a relay. The normative statement is
 [wire protocol section 7](./reference/wire-protocol.mdx); this page says what v0.1 enforces.
 
+> **Experimental: child isolation.** Child isolation (the macOS and Linux sandbox) is experimental and best-effort in 0.1.0. It is not a security boundary. Run agents you do not trust as a separate OS user. The hard boundary is the daemon's approvals, pairing and the encrypted channel: no tool call runs without an approval from a paired controller.
+
 ## Enforced
 
 - **Keys, not accounts.** Every viewer connection is a Noise IK handshake that proves a paired key; the daemon
@@ -80,9 +82,9 @@ over pipes and in a terminal, and every Claude Code process the Agent SDK starts
 `spawnClaudeCodeProcess` hook). Custom runners get the same sandbox as `io.sandbox` and must spawn what
 `io.sandbox.wrap()` returns. `hello` reports `child_isolation: "home"`.
 
-**The sandbox reduces risk; it is not a security boundary for agents you do not trust.** It keeps a misbehaving or
+**The sandbox reduces risk; it is experimental and best-effort in 0.1.0, and not a security boundary for agents you do not trust.** It keeps a misbehaving or
 prompt-injected agent away from the daemon's keys, your persistence locations and the local servers that would run
-code for it, and every escape class found in review has a regression test. But it runs as your OS user, on a
+code for it, and each escape found in review has a regression test, which does not mean none remain. But it runs as your OS user, on a
 deprecated macOS facility and on Linux user namespaces, and it leaves the network open. The real boundary is a
 separate OS user for the daemon (or a VM or container). Use one for untrusted agents.
 

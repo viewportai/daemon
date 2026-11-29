@@ -9,7 +9,7 @@
  * Against a real relay, set both variables (the relay must admit daemons and viewers with that one token):
  *
  *   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
- *     corepack pnpm exec tsx examples/ts/pair-relay/main.ts
+ *     corepack pnpm exec tsx --tsconfig examples/tsconfig.json examples/ts/pair-relay/main.ts
  *
  * Then the stand-in is skipped; pairing and streaming are checked the same way.
  */

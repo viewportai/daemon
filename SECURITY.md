@@ -1,5 +1,7 @@
 # Security policy
 
+> **Experimental: child isolation.** Child isolation (the macOS and Linux sandbox) is experimental and best-effort in 0.1.0. It is not a security boundary. Run agents you do not trust as a separate OS user. The hard boundary is the daemon's approvals, pairing and the encrypted channel: no tool call runs without an approval from a paired controller.
+
 `@viewportai/daemon` runs agents on your machines and carries their sessions over an end-to-end encrypted channel
 (Noise IK / IKpsk1 on WebCrypto, see [the wire protocol](docs/reference/wire-protocol.mdx)). We treat flaws in
 pairing, the channel, relay registration, local socket auth and approvals as security issues.
@@ -21,11 +23,43 @@ reporters in the release notes unless you prefer otherwise.
 Security fixes land on the latest minor release. `0.31.0` and earlier on npm are the previous codebase, with the
 pre-rebuild protocol, and are not supported.
 
-## Known limits
+## Known limits in 0.1.0
 
-These are known and accepted for this release. What the child sandbox does not protect is listed in
+> **Experimental: child isolation.** Child isolation (the macOS and Linux sandbox) is experimental and best-effort in 0.1.0. It is not a security boundary. Run agents you do not trust as a separate OS user. The hard boundary is the daemon's approvals, pairing and the encrypted channel: no tool call runs without an approval from a paired controller.
+
+The first eight limits are the ones that matter for security. Items 1 to 3 are fixed in 0.1.1.
+
+1. **macOS: a session can rename or replace its own write roots.** A running claude-code session can rename or
+   replace its config dir, its cwd and its session temp. Through a symlink swap during the daemon's seeding of the
+   claude-code config dir, it can make the daemon delete or change files in `~/.claude` or another directory you
+   own. It can also redirect a later session's cwd to another directory, or plant a subagent definition.
+   Mitigation: do not use child isolation with agents you do not trust; run them as a separate OS user. Fixed in
+   0.1.1.
+2. **macOS: a pid hopper can survive the stop sweep.** A process that forks and exits rapidly can outlive the
+   sweep. The sweep also stands down (signals nothing) when the attributed set is larger than 512 processes or more
+   than half of your processes, which an agent can trigger. Use a separate OS user for untrusted agents. Fixed in
+   0.1.1.
+3. **A deleted, registered daemon home can be recreated by an agent.** An agent whose cwd contains the deleted home
+   can recreate it with a `peers.json` that names the agent's key as a controller. If the owner later starts a
+   daemon on that home, the agent can approve its own tool calls. Do not reuse a deleted daemon home; use a fresh
+   path. Fixed in 0.1.1.
+4. **macOS: a temp root is accepted as a session cwd.** `$TMPDIR` or `/tmp` itself is accepted, and a session
+   there can write the whole shared temp, including tool caches that later run unsandboxed. Use a project
+   directory.
+5. **Other tools' code inside a session's cwd is writable by the agent.** A Console checkout or a project's own
+   `node_modules/.bin` may later run as you. The daemon protects only its own package and its runtime dependencies.
+6. **A check-then-use race on the session cwd.** A client that checks a cwd before starting a session can be raced
+   by an agent that swaps a path component for a symlink. Clients should not rely on their own pre-check in 0.1.0.
+7. **Claude Code managed settings are not confirmed live.** The managed-settings protections (managed-only hooks and
+   permission rules) and `permissionMode` precedence were read from the bundled CLI, not confirmed in a live run.
+   The owner's live check (`VIEWPORT_LIVE_CLAUDE=1 make live-claude`) confirms them.
+8. **Linux sandbox behavior is verified in CI** (GitHub's Ubuntu runners), not on other distributions.
+
+Also known and accepted for this release:
+
+What the child sandbox does not protect is listed in
 [docs/security.mdx, "What the sandbox does not protect"](docs/security.mdx#what-the-sandbox-does-not-protect).
-Beyond that:
+Beyond the numbered limits above:
 
 - **Listening on loopback, on Linux.** A pair link carries its secret in the URL fragment, and a browser sends the
   whole URL to the page that serves it, so whoever listens at the link's address reads the secret. Links use

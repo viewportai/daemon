@@ -148,7 +148,7 @@ with one token, set both variables; the stand-in is skipped and pairing and stre
 
 ```bash
 VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
-  corepack pnpm exec tsx examples/ts/pair-relay/main.ts
+  corepack pnpm exec tsx --tsconfig examples/tsconfig.json examples/ts/pair-relay/main.ts
 ```
 
 ## Revoking

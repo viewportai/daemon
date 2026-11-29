@@ -108,14 +108,27 @@ locally or remotely. Breaking: a new wire protocol (`viewport.daemon/v1`), new A
 - The Linux relay's status file moved from the shared `vpd-exit-<uid>-<key>` dir into the spawn's temp dir. Old
   `vpd-exit-*` dirs can be removed by hand while no daemon runs.
 
-### Known limits
+### Known limits in 0.1.0
 
 - After a long write outage, the first batch that is written again carries one placeholder `error` event
   (`daemon.store_corrupt`, `details.lost_seq`) per lost seq, all in that one batch, so a long outage makes one
   large write and a long run of placeholders for viewers.
 - No session retention: every session's record loads at open and event logs grow without limit. Remove old
   sessions under `<home>/sessions/` by hand while the daemon is stopped.
-- The limits in [SECURITY.md, Known limits](SECURITY.md#known-limits) and
+- The security limits of this release (a session can replace its own write roots on macOS, the stop sweep's gaps,
+  a recreated deleted daemon home, and more) are listed first in
+  [SECURITY.md, Known limits in 0.1.0](SECURITY.md#known-limits-in-010). Child isolation is experimental and
+  best-effort in 0.1.0 and not a security boundary; run agents you do not trust as a separate OS user.
+- pnpm installs: the top-level link `node_modules/@viewportai/daemon` is an ordinary project file an agent can
+  repoint.
+- Linux: when a dependency's npm scope dir is missing, the read-only placeholder can cover the whole scope,
+  blocking installs of other packages in that scope.
+- A fallback trash dir (`vpd-trash-<uid>-XXXXXX`) is not swept at startup.
+- The library quickstart has no install step, since the packages are not on npm yet. Use `npm pack` in the clone and
+  `npm install <tarball>`, or `npm install <path-to-clone>`.
+- The pair-relay example silently uses its in-process stand-in when `VIEWPORT_RELAY_URL` is set without
+  `VIEWPORT_RELAY_TOKEN`. Set both to test a real relay.
+- The other limits in [SECURITY.md](SECURITY.md#known-limits-in-010) and
   [docs/security.mdx](docs/security.mdx#what-the-sandbox-does-not-protect).
 
 ### Removed
