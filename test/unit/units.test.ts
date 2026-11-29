@@ -550,6 +550,49 @@ describe.runIf(process.platform !== "win32")("process groups and preflight", () 
     expect(await run(() => false, 3)).toEqual({ ok: true, sent: [], t: 0 });
   });
 
+  test("terminateGroup never probes or signals the leader's pid once its group is gone (pid reuse)", async () => {
+    // Group 4242 exists, takes SIGTERM and dies; the caller has not seen the exit yet (leader() is still true) and
+    // pid 4242 now belongs to an unrelated process, which answers every probe.
+    const calls: string[] = [];
+    let groupAlive = true;
+    let t = 0;
+    const ok = await terminateGroup(4242, 1_000, {
+      leader: () => true,
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+      },
+      kill: (target, signal) => {
+        calls.push(`${target} ${signal}`);
+        if (target === -4242) {
+          if (signal === "SIGTERM") groupAlive = false;
+          if (signal === 0 && !groupAlive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        }
+      },
+    });
+    expect(ok).toBe(true);
+    expect(calls.filter((c) => c.startsWith("4242 "))).toEqual([]);
+    expect(calls).toEqual(["-4242 0", "-4242 SIGTERM", "-4242 0"]);
+    // And when the group vanishes mid grace, nothing more is sent at all: no SIGKILL to anyone.
+    const late: string[] = [];
+    let probes = 0;
+    await terminateGroup(4243, 1_000, {
+      leader: () => true,
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+      },
+      kill: (target, signal) => {
+        late.push(`${target} ${signal}`);
+        if (target === -4243 && signal === 0 && ++probes > 3) {
+          throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        }
+      },
+    });
+    expect(late.filter((c) => c.startsWith("4243 "))).toEqual([]);
+    expect(late.filter((c) => c.endsWith("SIGKILL"))).toEqual([]);
+  });
+
   test("a PTY stopped before its child's setsid: the stop reaches the child and the session ends", async () => {
     // A fake node-pty child: pid 4242 exists but has no group yet; SIGTERM (default action) ends it.
     let onExit: ((e: { exitCode: number; signal?: number }) => void) | undefined;

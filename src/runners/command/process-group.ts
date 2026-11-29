@@ -58,16 +58,26 @@ function signalGroup(pid: number, sig: NodeJS.Signals, kill: NonNullable<GroupOp
 /**
  * SIGTERM the group, wait `graceMs`, then SIGKILL. Resolves `true` once the group is gone. With
  * {@link GroupOptions.leader}, a child that has not made its group yet is signalled by pid, so a stop right after
- * the spawn is never dropped.
+ * the spawn is never dropped. Once the group is gone, it stops: no further probe or signal reaches the leader's pid.
  */
 export async function terminateGroup(pid: number, graceMs = 2_000, options: GroupOptions = {}): Promise<boolean> {
   const kill = options.kill ?? sendSignal;
   const sleep = options.sleep ?? delay;
   const now = options.now ?? Date.now;
   // Where a signal goes now: the group, else (a leader before its setsid) the pid, else nowhere: it is over.
+  // Over is final: once the group was seen, or nothing answered, the pid is never probed or signalled again, since
+  // the kernel may already have given it to an unrelated process.
+  let groupSeen = false;
+  let over = false;
   const target = (): number | undefined => {
-    if (groupExists(pid, kill)) return -pid;
-    return options.leader?.() && exists(pid, kill) ? pid : undefined;
+    if (over) return undefined;
+    if (groupExists(pid, kill)) {
+      groupSeen = true;
+      return -pid;
+    }
+    if (!groupSeen && options.leader?.() && exists(pid, kill)) return pid;
+    over = true;
+    return undefined;
   };
   const first = target();
   if (first === undefined) return true;
